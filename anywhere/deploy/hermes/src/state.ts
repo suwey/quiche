@@ -62,7 +62,14 @@ export const 上行合包目标字节 = 20 * 1024;
 export const 上行队列最大字节 = 16 * 1024 * 1024;
 export const 上行队列最大条目 = 4096;
 
-export const 下行Grain包字节 = 32 * 1024;
+// Downlink grain packet size. 64KB halves the per-frame constant costs
+// (one SHA-256 per frame, promise/send-chain machinery, ws message count)
+// on downlink-heavy load. The XOR in 异步加密 is linear in bytes, so it does
+// NOT shrink — don't expect the CPU-limit events to vanish, only thin out.
+// Client side is size-agnostic: decode_frame is length-driven (varint +
+// zero-copy slice, no cap) and the io_loop read buffer is 256KB, so old
+// clients parse 64KB frames unchanged. Keep < 256KB.
+export const 下行Grain包字节 = 64 * 1024;
 export const 下行Grain尾部阈值 = 512;
 export const 下行Grain静默毫秒 = 0;
 

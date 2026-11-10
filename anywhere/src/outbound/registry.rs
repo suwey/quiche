@@ -31,6 +31,8 @@ use crate::relay::StreamRelay;
 /// - `outbound_duplicate_tag` — two entries share a tag
 /// - `urltest_child_not_found` — a urltest/select child references a tag
 ///   that is not defined anywhere
+/// - `urltest_group_cycle` — group children (which may reference other
+///   urltest/select groups) form a cycle
 ///
 /// The UI layer adds transport-level keys around these (`config_parse_error`,
 /// `config_read_error`, `config_write_error`, `no_config_path`,
@@ -165,6 +167,83 @@ impl OutboundRegistry {
     ) -> Result<(), ConfigError> {
         Self::validate_tags(&config.outbounds)?;
         Self::check_urltest_children(&config.outbounds)?;
+        Self::check_group_cycles(&config.outbounds)?;
+        Ok(())
+    }
+
+    /// Groups may reference other groups (urltest/select children that are
+    /// themselves urltest/select). The reference graph must stay acyclic:
+    /// `UrlTestOutboundClient::test_latency` recurses into group children,
+    /// so A -> B -> A would recurse forever on the first health-check
+    /// cycle. DFS from every group, rejecting on back-edge, with the path
+    /// spelled out sing-box style (`circular outbound dependency: A -> B -> A`).
+    fn check_group_cycles(
+        outbounds: &[OutboundConfig],
+    ) -> Result<(), ConfigError> {
+        use std::collections::HashMap;
+
+        let group_children: HashMap<&str, &[String]> = outbounds
+            .iter()
+            .filter(|o| Self::is_group_type(&o.type_))
+            .filter_map(|o| {
+                let tag = Self::tag(o).ok()?;
+                Some((tag, o.outbounds.as_deref()?))
+            })
+            .collect();
+
+        // 0 = unvisited, 1 = on the current DFS path, 2 = fully explored.
+        fn visit<'a>(
+            tag: &'a str, group_children: &HashMap<&'a str, &'a [String]>,
+            state: &mut HashMap<&'a str, u8>, path: &mut Vec<&'a str>,
+        ) -> Result<(), Vec<&'a str>> {
+            match state.get(tag) {
+                Some(&1) => {
+                    // Back-edge: slice the path from the first occurrence of
+                    // `tag` so the error shows the actual loop, not the
+                    // whole walk.
+                    let start =
+                        path.iter().position(|t| *t == tag).unwrap_or(0);
+                    let mut cycle: Vec<&str> = path[start..].to_vec();
+                    cycle.push(tag);
+                    return Err(cycle);
+                },
+                Some(&2) => return Ok(()),
+                _ => {},
+            }
+            state.insert(tag, 1);
+            path.push(tag);
+            if let Some(children) = group_children.get(tag) {
+                for child in children.iter() {
+                    if group_children.contains_key(child.as_str()) {
+                        visit(child, group_children, state, path)?;
+                    }
+                }
+            }
+            path.pop();
+            state.insert(tag, 2);
+            Ok(())
+        }
+
+        let mut state: HashMap<&str, u8> = HashMap::new();
+        for tag in group_children.keys() {
+            let mut path = Vec::new();
+            if let Err(cycle) = visit(tag, &group_children, &mut state, &mut path)
+            {
+                // `visit` already closes the loop: the path ends where it
+                // started (A -> B -> A).
+                return Err(ConfigError {
+                    key: "urltest_group_cycle",
+                    detail: format!(
+                        "circular group dependency: {}",
+                        cycle
+                            .iter()
+                            .map(|t| format!("'{t}'"))
+                            .collect::<Vec<_>>()
+                            .join(" -> ")
+                    ),
+                });
+            }
+        }
         Ok(())
     }
     /// Resolve `ech = true` into a concrete ECHConfigList for the TLS
@@ -206,6 +285,14 @@ impl OutboundRegistry {
         }
     }
 
+    /// Group outbound types: built by the dedicated urltest pass in
+    /// [`Self::from_config`] (which needs the full leaf registry to resolve
+    /// children), never by the leaf factory. Startup loops must skip these
+    /// like they skip `direct`.
+    fn is_group_type(type_: &str) -> bool {
+        type_ == "urltest" || type_ == "select"
+    }
+
     /// Construct a single outbound client from its config. The one
     /// construction path shared by startup ([`Self::from_config`]'s loop)
     /// and the deferred retry path ([`DeferredOutboundClient::ensure`]) —
@@ -241,6 +328,13 @@ impl OutboundRegistry {
             ) as Arc<dyn OutboundClient>,
             "direct" => Arc::new(DirectOutboundClient::new(tls_fragment))
                 as Arc<dyn OutboundClient>,
+            t if Self::is_group_type(t) => {
+                // Reached only when a caller forgot to skip group types;
+                // naming the pass beats a misleading "unknown type".
+                return Err("group outbound is built by the urltest pass, \
+                            not the leaf factory"
+                    .into());
+            },
             other => {
                 return Err(format!("unknown outbound type '{other}'").into());
             },
@@ -318,7 +412,11 @@ impl OutboundRegistry {
             std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
         > = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-        for cfg in config.outbounds.iter().filter(|o| o.type_ != "direct") {
+        for cfg in config
+            .outbounds
+            .iter()
+            .filter(|o| o.type_ != "direct" && !Self::is_group_type(&o.type_))
+        {
             let tag = Self::tag(cfg)?.to_string();
             match Self::construct_outbound(
                 cfg,
@@ -345,7 +443,11 @@ impl OutboundRegistry {
         // probe (fault recovery), instead of vanishing until the next
         // engine restart.
         let dns_direct = config.dns.direct.clone();
-        for cfg in config.outbounds.iter().filter(|o| o.type_ != "direct") {
+        for cfg in config
+            .outbounds
+            .iter()
+            .filter(|o| o.type_ != "direct" && !Self::is_group_type(&o.type_))
+        {
             let tag = Self::tag(cfg)?.to_string();
             clients.entry(tag).or_insert_with(|| {
                 Arc::new(DeferredOutboundClient::new(
@@ -437,10 +539,15 @@ impl OutboundRegistry {
         });
 
         // --- GLOBAL group ---
-        // Auto-created urltest(mode=seq) containing all leaf outbounds.
-        // In GLOBAL mode the rules engine routes all non-builtin traffic
-        // here.  Seq mode gives automatic failover by default; the user
-        // can pin a specific node via PUT /proxies/GLOBAL.
+        // Auto-created urltest(mode=seq) containing every outbound: leaves
+        // AND groups (urltest/select alike — `select` is a urltest mode, so
+        // both nest identically; GLOBAL is built last, after every group
+        // exists in `clients`). Dialing and probing through a group child
+        // transparently resolves to that group's current selection, matching
+        // sing-box's RealTag semantics. In GLOBAL mode the rules engine
+        // routes all non-builtin traffic here. Seq mode gives automatic
+        // failover by default; the user can pin a specific node or group
+        // via PUT /proxies/GLOBAL.
         //
         // Skip auto-creation if the user already configured an outbound
         // named "GLOBAL" — theirs wins.
@@ -449,7 +556,6 @@ impl OutboundRegistry {
                 .outbounds
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.type_ != "urltest")
                 .map(|(i, c)| c.tag_or_default(i))
                 .filter(|tag| tag != "direct" && tag != "reject")
                 .filter(|tag| clients.contains_key(tag))
@@ -464,7 +570,8 @@ impl OutboundRegistry {
                 );
 
                 // Derive pin from the last user rule (MATCH/catch-all).
-                // If its outbound is a leaf proxy in GLOBAL's children, pin to it.
+                // If its outbound is one of GLOBAL's children — leaf proxy
+                // or urltest/select group — pin to it.
                 let pin_tag = config.rules.iter().rev().find_map(|r| {
                     let is_catch_all = r.domain.is_none()
                         && r.domain_suffix.is_none()
@@ -826,5 +933,127 @@ mod tests {
             result.is_err(),
             "placeholder server cannot initialize — dial must surface the error"
         );
+    }
+
+    #[tokio::test]
+    async fn global_children_include_select_and_urltest_groups() {
+        // GLOBAL is the built-in top-level group: its children must contain
+        // every outbound — leaves and groups alike. `select` is urltest with
+        // mode=select, so both nest identically; the old filter dropped
+        // urltest groups while letting select ones leak in.
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"direct\"\n\
+             tag = \"leaf-1\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"urltest\"\n\
+             tag = \"auto\"\n\
+             outbounds = [\"leaf-1\"]\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"select\"\n\
+             tag = \"manual\"\n\
+             outbounds = [\"leaf-1\"]\n",
+        )
+        .unwrap();
+
+        let registry = OutboundRegistry::from_config(&config).await.unwrap();
+
+        let global = registry
+            .urltest_states
+            .get("GLOBAL")
+            .expect("GLOBAL must be auto-created");
+        for tag in ["leaf-1", "auto", "manual"] {
+            assert!(
+                global.children.iter().any(|c| c == tag),
+                "GLOBAL children must contain '{tag}': {:?}",
+                global.children
+            );
+        }
+        assert!(
+            !global.children.iter().any(|c| c == "GLOBAL"),
+            "GLOBAL must not contain itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn global_pins_to_urltest_group_from_catch_all_rule() {
+        // Catch-all rules commonly target a group ('auto'). With groups as
+        // GLOBAL children, the derived pin must accept them instead of
+        // warning "not a child, not pinning".
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"direct\"\n\
+             tag = \"leaf-1\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"urltest\"\n\
+             tag = \"auto\"\n\
+             outbounds = [\"leaf-1\"]\n\
+             \n\
+             [[rules]]\n\
+             outbound = \"auto\"\n",
+        )
+        .unwrap();
+
+        let registry = OutboundRegistry::from_config(&config).await.unwrap();
+
+        let global = registry.urltest_states.get("GLOBAL").unwrap();
+        assert_eq!(
+            global.fixed_name(),
+            "auto",
+            "catch-all → 'auto' must pin GLOBAL to the group"
+        );
+    }
+
+    #[test]
+    fn circular_group_dependency_is_rejected() {
+        // Group nesting is allowed, but a reference cycle would recurse
+        // forever in UrlTestOutboundClient::test_latency (each level tests
+        // its group children). Rejected at the shared config gate.
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"direct\"\n\
+             tag = \"leaf-1\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"urltest\"\n\
+             tag = \"outer\"\n\
+             outbounds = [\"inner\"]\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"select\"\n\
+             tag = \"inner\"\n\
+             outbounds = [\"outer\"]\n",
+        )
+        .unwrap();
+
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "urltest_group_cycle");
+        assert!(
+            err.to_string().contains("circular group dependency"),
+            "error should name the cycle: {err}"
+        );
+    }
+
+    #[test]
+    fn self_referencing_group_is_rejected() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"direct\"\n\
+             tag = \"leaf-1\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"urltest\"\n\
+             tag = \"auto\"\n\
+             outbounds = [\"leaf-1\", \"auto\"]\n",
+        )
+        .unwrap();
+
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "urltest_group_cycle");
     }
 }

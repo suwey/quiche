@@ -43,6 +43,17 @@ class MainActivity : ComponentActivity() {
     private var notices = mutableStateOf<List<Pair<String, String>>>(emptyList()) // (level, msg)
     private var uiPollThread: Thread? = null
 
+    // Full version (semver + engine git hash, e.g. "1.2.2+6085147f") straight
+    // from the package, so the main screen shows what's actually installed
+    // without opening the Web UI.
+    private val appVersion: String by lazy {
+        try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -65,6 +76,7 @@ class MainActivity : ComponentActivity() {
                         uiReady = uiReady.value,
                         startCountdown = startCountdown.value,
                         notices = notices.value,
+                        versionName = appVersion,
                         onStart = { startVpn() },
                         onStop = { stopVpn() },
                         onOpenUi = { url ->
@@ -298,6 +310,7 @@ private fun MainScreen(
     uiReady: Boolean,
     startCountdown: Int, // 0=idle, 1-30=counting, -1=failed
     notices: List<Pair<String, String>>, // (level, msg)
+    versionName: String,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onOpenUi: (String) -> Unit
@@ -338,6 +351,16 @@ private fun MainScreen(
                     style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
                 )
             }
+        }
+
+        if (versionName.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "v$versionName",
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                color = AnywhereWhite.copy(alpha = 0.35f)
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))

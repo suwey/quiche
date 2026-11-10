@@ -411,8 +411,17 @@ export class WebSocketSession {
 			}
 			const respHeader = new Uint8Array([version ?? 0, 0]);
 			log(`[流#${streamId}] TCP ${hostname}:${port}`);
+			// 提前应答（early answer）：在拨号上游之前先回 VLESS 响应头。
+			// 此前响应头挂在源站第一包下行数据上（见 grain.ts 附加响应头），
+			// 源站连不上/超时就永远没有头 —— 客户端只看到 CLOSE，把拨号记为
+			// unanswered，浏览器挂到自身超时才报错，还累积客户端的
+			// unanswered-dial 连击（误触发隧道退役）。先回头后拨号，失败时
+			// 客户端看到"已应答 + 立即 CLOSE"，浏览器秒级收到重置并可重试。
+			// 响应头经发送串行链发出，先于任何下行泵数据，顺序有保证；
+			// 下游 connectStreams 的 headerData 传 null，不再重复附加。
+			await 流WS.send(respHeader);
 			await forwardataTCP(
-				hostname, port, rawClientData, 流WS, respHeader,
+				hostname, port, rawClientData, 流WS, null,
 				流remoteConn, this.yourUUID, null, this.tcpConnector,
 			);
 			log(`[流#${streamId}] TCP 转发结束，关闭流`);

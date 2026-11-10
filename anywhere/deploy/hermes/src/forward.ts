@@ -101,7 +101,7 @@ export async function connectStreams(
 				readCount++;
 				totalBytesRead += value.byteLength;
 
-				if (value.byteLength <= 64) {
+				if (state.调试日志打印 && value.byteLength <= 64) {
 					const hex = Array.from(value).map(b => b.toString(16).padStart(2, '0')).join(' ');
 					log(`[connectStreams] hex#${readCount} (${value.byteLength}B): ${hex}`);
 				}
@@ -131,7 +131,7 @@ export async function connectStreams(
 				readCount++;
 				totalBytesRead += value.byteLength;
 
-				if (value.byteLength <= 64) {
+				if (state.调试日志打印 && value.byteLength <= 64) {
 					const hex = Array.from(value).map(b => b.toString(16).padStart(2, '0')).join(' ');
 					log(`[connectStreams] hex#${readCount} (${value.byteLength}B): ${hex}`);
 				}
