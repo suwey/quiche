@@ -23,6 +23,9 @@ use crate::protocol::vless::encode_request_bytes;
 use crate::relay::PacketRelay;
 use crate::relay::StreamRelay;
 use crate::tlsfragment::FragmentConfig;
+use crate::transport::DownlinkReader;
+use crate::transport::TransportSession;
+use crate::transport::UplinkWriter;
 use crate::transport::reality::RealityParams;
 use crate::transport::reality::connect_reality_stream;
 use crate::transport::ws::WsConnAsync;
@@ -113,6 +116,16 @@ pub(crate) fn validate_vless_config(
                     .to_string(),
             );
         }
+        if cfg.certificate.is_some()
+            || cfg.certificate_pin.as_ref().is_some_and(|p| !p.is_empty())
+        {
+            return Err(
+                "vless: reality cannot be combined with certificate / \
+                 certificate_pin — REALITY does its own certificate \
+                 authentication (§S1.3)"
+                    .to_string(),
+            );
+        }
     }
     Ok(())
 }
@@ -130,17 +143,35 @@ const DEFAULT_POOL_WATER_MARK: usize = 30;
 // VLESS Pool — pre-built transports ready for immediate VLESS handshake
 // ---------------------------------------------------------------------------
 
-/// Transport builder for one pool: WS (framed) or REALITY (raw TLS byte
-/// stream). Both share the water-mark management below.
+/// Transport builder for one pool: WS (framed), REALITY (raw TLS byte
+/// stream), or XHTTP (TransportSession from a pooled connection manager).
+/// All share the water-mark management below.
+/// WS early-data config (xray `max-early-data`): the connection's first
+/// write rides the upgrade header instead of a post-upgrade frame.
+#[derive(Clone)]
+struct VlessEarlyData {
+    max: usize,
+    header_name: String,
+}
+
 enum TransportBuilder {
     Ws {
         path: String,
         headers: HashMap<String, String>,
         /// ECH offer for the TLS handshake (config / grease / none).
         ech: crate::ech::EchOffer<'static>,
+        /// When set, connections are dialed lazily on the first write and
+        /// that write (vless header + payload) rides the upgrade header.
+        early: Option<VlessEarlyData>,
     },
     Reality {
         params: RealityParams,
+    },
+    Xhttp {
+        /// Destination-agnostic connection manager (xmux pool / h3 pool).
+        /// Sessions dial lazily — the POST starts only at `uplink()` — so
+        /// acquiring one from the pool is cheap.
+        mgr: Arc<dyn crate::connection::ConnectionManager>,
     },
 }
 
@@ -148,6 +179,7 @@ enum TransportBuilder {
 pub(crate) enum VlessStream {
     Ws(WsStreamAsync),
     Reality(AsyncTlsStream),
+    Xhttp(Box<dyn TransportSession>),
 }
 
 /// REALITY+VLESS servers reap inbound connections whose VLESS request has
@@ -164,15 +196,25 @@ const REALITY_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
 /// dead direct must not tax every dial); a success re-enables it instantly.
 const DIRECT_COOLDOWN_MS: u64 = 30_000;
 
-struct VlessPool {
-    ready: tokio::sync::Mutex<std::collections::VecDeque<(VlessStream, std::time::Instant)>>,
-    building: AtomicUsize,
-    addr: SocketAddr,
+/// TLS dial settings shared by the WS and REALITY build arms (parked on
+/// the pool so pre-built transports match the outbound's config).
+struct VlessDialSettings {
     /// TLS SNI — also the REALITY borrow-target name.
     tls_server: String,
     insecure: bool,
     tls_fp: bool,
     fragment: Option<FragmentConfig>,
+    /// certificate/certificate_pin trust config for the WS TLS dial
+    /// (None = system-root verification only). REALITY dials ignore it —
+    /// the validator rejects that combination outright.
+    trust: Option<Arc<crate::certpin::TrustConfig>>,
+}
+
+struct VlessPool {
+    ready: tokio::sync::Mutex<std::collections::VecDeque<(VlessStream, std::time::Instant)>>,
+    building: AtomicUsize,
+    addr: SocketAddr,
+    dial: VlessDialSettings,
     builder: TransportBuilder,
     /// Target pool size (water mark).
     water_mark: usize,
@@ -198,18 +240,14 @@ fn epoch_millis() -> u64 {
 
 impl VlessPool {
     fn new(
-        addr: SocketAddr, tls_server: String, insecure: bool, tls_fp: bool,
-        fragment: Option<FragmentConfig>, builder: TransportBuilder,
+        addr: SocketAddr, dial: VlessDialSettings, builder: TransportBuilder,
         water_mark: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             ready: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
             building: AtomicUsize::new(0),
             addr,
-            tls_server,
-            insecure,
-            tls_fp,
-            fragment,
+            dial,
             builder,
             water_mark,
             fail_streak: AtomicUsize::new(0),
@@ -223,6 +261,10 @@ impl VlessPool {
     async fn acquire(&self) -> Option<VlessStream> {
         let ttl = match self.builder {
             TransportBuilder::Reality { .. } => Some(REALITY_POOL_MAX_IDLE),
+            // XHTTP sessions are only pooled with water_mark 0 (xmux pools
+            // the underlying H2 connections itself), so this arm is
+            // effectively unreachable — kept for exhaustiveness.
+            TransportBuilder::Xhttp { .. } => None,
             TransportBuilder::Ws { .. } => None,
         };
         let mut ready = self.ready.lock().await;
@@ -236,7 +278,7 @@ impl VlessPool {
     }
 
     /// Build a fresh transport connection (TCP + optional TLS + WS upgrade,
-    /// or TCP + REALITY TLS), fully async.
+    /// TCP + REALITY TLS, or an XHTTP session), fully async.
     async fn build_one(&self) -> io::Result<VlessStream> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -244,35 +286,89 @@ impl VlessPool {
                 "vless pool closed",
             ));
         }
-        let tcp = connect_tcp_bypass(self.addr).await?;
         match &self.builder {
-            TransportBuilder::Ws { path, headers, ech } => {
+            TransportBuilder::Ws { path, headers, ech, .. } => {
+                let tcp = connect_tcp_bypass(self.addr).await?;
                 let params = WsDialParams {
-                    tls_server: &self.tls_server,
-                    insecure: self.insecure,
-                    tls_fp: self.tls_fp,
-                    fragment: self.fragment.as_ref(),
+                    tls_server: &self.dial.tls_server,
+                    insecure: self.dial.insecure,
+                    tls_fp: self.dial.tls_fp,
+                    fragment: self.dial.fragment.as_ref(),
                     ech: ech.clone(),
                     path,
                     headers,
+                    trust: self.dial.trust.as_deref(),
+                    // Pool pre-builds never carry early data: an early-data
+                    // connection is destination-specific by definition, so
+                    // those dials go through [`VlessPool::dial_ws_early`].
+                    early: None,
+                    early_header_name: "",
                 };
                 build_ws_async(tcp, params)
                     .await
                     .map(VlessStream::Ws)
             },
             TransportBuilder::Reality { params } => {
+                let tcp = connect_tcp_bypass(self.addr).await?;
                 // The session_id timestamp is derived at build time; pooled
                 // connections may age, but servers only check it when an
                 // explicit MaxTimeDiff is configured (§S1.1).
                 connect_reality_stream(
                     tcp,
-                    &self.tls_server,
+                    &self.dial.tls_server,
                     params,
-                    self.fragment.as_ref(),
+                    self.dial.fragment.as_ref(),
                 )
                 .await
                 .map(VlessStream::Reality)
             },
+            TransportBuilder::Xhttp { mgr } => {
+                // The manager dials its own connection (xmux dials
+                // host:port itself); the pre-connected TCP above would be
+                // wasted, so this arm never opens one.
+                mgr.acquire_uplink().await.map(VlessStream::Xhttp).map_err(
+                    |e| io::Error::other(format!("vless xhttp: {e}")),
+                )
+            },
+        }
+    }
+
+    /// Dial a WS transport carrying early data (xray `max-early-data`):
+    /// `early` (the vless request header plus first payload) is
+    /// base64url-encoded into the upgrade's early-data header, saving one
+    /// RTT. Only valid for the WS builder; bypasses the pool entirely —
+    /// an early-data connection is destination-specific, so there is
+    /// nothing to pre-warm or reuse.
+    async fn dial_ws_early(
+        &self, early: &[u8], header_name: &str,
+    ) -> io::Result<VlessStream> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "vless pool closed",
+            ));
+        }
+        match &self.builder {
+            TransportBuilder::Ws { path, headers, ech, .. } => {
+                let tcp = connect_tcp_bypass(self.addr).await?;
+                let params = WsDialParams {
+                    tls_server: &self.dial.tls_server,
+                    insecure: self.dial.insecure,
+                    tls_fp: self.dial.tls_fp,
+                    fragment: self.dial.fragment.as_ref(),
+                    ech: ech.clone(),
+                    path,
+                    headers,
+                    trust: self.dial.trust.as_deref(),
+                    early: Some(early),
+                    early_header_name: header_name,
+                };
+                build_ws_async(tcp, params).await.map(VlessStream::Ws)
+            },
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless: early data is only supported on the ws transport",
+            )),
         }
     }
 
@@ -395,6 +491,10 @@ pub struct VlessOutboundClient {
     /// while cooling, dials fall straight through to the WSS front instead
     /// of paying the full connect timeout against a dead server.
     direct_cooldown_until: AtomicU64,
+    /// WS early-data config (xray `max-early-data`), present iff the
+    /// transport is ws with `max_early_data` configured. Dials are then
+    /// deferred to the first write, which rides the upgrade header.
+    ws_early: Option<VlessEarlyData>,
     /// Test channel: dial fronts over plain TCP against a mock front.
     #[cfg(test)]
     plain_front_dial: bool,
@@ -465,6 +565,21 @@ impl VlessOutboundClient {
         let tls_fp = cfg.fp;
         let flow = cfg.flow.clone();
 
+        // certificate/certificate_pin → trust config for the WS TLS dial.
+        // Both knobs are inert under insecure (warned) and rejected with
+        // reality (validate_vless_config).
+        let trust = crate::certpin::TrustConfig::from_config(
+            cfg.certificate.as_deref(),
+            cfg.certificate_pin.as_deref(),
+        )
+        .map_err(|e| format!("vless: {e}"))?
+        .map(Arc::new);
+        if trust.is_some() && insecure {
+            log::warn!(
+                "vless: certificate/certificate_pin ignored (insecure = true)"
+            );
+        }
+
         let builder = if let Some(reality) = &cfg.reality {
             // REALITY transport: raw TLS byte stream, no WS framing.
             let params =
@@ -475,29 +590,150 @@ impl VlessOutboundClient {
                 .transport
                 .as_ref()
                 .ok_or("vless: missing [transport] config")?;
-            if transport.type_ != "ws" {
+            if transport.type_ == "xhttp" {
+                // XHTTP transport (xray splithttp wire format): mode and
+                // session/seq placement stay config-driven — the xray
+                // defaults (auto → packet-up, session in path) match this
+                // client's defaults. TLS is rustls-side (host/SNI =
+                // config.host), so fingerprint/ECH/fragment knobs are
+                // inert here.
+                let xc = transport
+                    .xhttp
+                    .as_ref()
+                    .ok_or("vless: missing [transport.xhttp] config")?;
+                let mut xhttp_config = xc.clone();
+                // Empty host = the transport dials the vless server itself:
+                // backfill host AND port from the server address. An
+                // explicit host (a different CDN front) keeps its own port
+                // unless it was left at 0.
+                if xhttp_config.host.is_empty() {
+                    xhttp_config.host = tls_server.clone();
+                    xhttp_config.port = addr.port();
+                } else if xhttp_config.port == 0 {
+                    xhttp_config.port = addr.port();
+                }
+                xhttp_config.insecure = insecure;
+                xhttp_config.trust = trust.clone();
+                // Cloudflare buffers the entire request body before the
+                // Worker sees a single byte (platform-wide, workers.dev and
+                // pages.dev alike). stream-one/stream-up keep the POST body
+                // open as the upstream pipe, so the Worker never gets the
+                // vless header until the body ends — and long-buffered
+                // requests get killed (403 block page / stream reset) on
+                // body EOF. Verified empirically against pages.dev: a
+                // held-open POST gets no response for its whole lifetime.
+                // On CF, use the ws transport; xhttp needs a real xray
+                // server (or another origin that streams request bodies).
+                let cf_worker_host = {
+                    let h = xhttp_config.host.to_lowercase();
+                    ["pages.dev", "workers.dev", "trycloudflare.com"]
+                        .iter()
+                        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+                };
+                if cf_worker_host
+                    && !matches!(
+                        xhttp_config.mode,
+                        crate::transport::xhttp::config::XhttpMode::PacketUp
+                    )
+                {
+                    log::warn!(
+                        "vless xhttp: {} looks like a Cloudflare worker domain \
+                         and CF buffers POST request bodies until they end — \
+                         stream-one/stream-up upstream cannot reach the worker \
+                         (it will hang and eventually reset). Use the ws \
+                         transport for CF, or a self-hosted xray server for \
+                         xhttp",
+                        xhttp_config.host
+                    );
+                }
+                if trust.as_ref().is_some_and(|t| t.has_pins())
+                    && xhttp_config.http_version
+                        == crate::transport::xhttp::config::HttpVersionPref::Http3
+                {
+                    log::warn!(
+                        "vless: certificate_pin has no effect on the xhttp \
+                         h3 transport yet (h2 only)"
+                    );
+                }
+                let xhttp_config = Arc::new(xhttp_config);
+                use crate::connection::ConnectionManager;
+                use crate::transport::xhttp::config::XmuxConfig;
+                use crate::transport::xhttp::xmux::XmuxConnectionManager;
+                let default_xmux = XmuxConfig::default();
+                let xmux_cfg = cfg.xmux.as_ref().unwrap_or(&default_xmux);
+                let mgr: Arc<dyn ConnectionManager> = if xhttp_config
+                    .http_version
+                    == crate::transport::xhttp::config::HttpVersionPref::Http3
+                {
+                    Arc::new(
+                        crate::transport::xhttp::h3::H3ConnectionManager::from_config(
+                            xhttp_config, xmux_cfg,
+                        )
+                        .await?,
+                    )
+                } else {
+                    Arc::new(
+                        XmuxConnectionManager::from_config(
+                            xhttp_config, xmux_cfg,
+                        )
+                        .await?,
+                    )
+                };
+                TransportBuilder::Xhttp { mgr }
+            } else if transport.type_ == "ws" {
+                let ws = transport
+                    .ws
+                    .as_ref()
+                    .ok_or("vless: missing [transport.ws] config")?;
+                let transport_path = ws.path.clone().unwrap_or_else(|| "/".to_string());
+                let mut transport_headers = ws.headers.clone().unwrap_or_default();
+                transport_headers
+                    .entry("Host".to_string())
+                    .or_insert_with(|| tls_server.clone());
+                let early = ws.max_early_data.map(|max| {
+                    // edgetunnel-family workers hard-cap early data at 8 KB
+                    // decoded and CLOSE the socket over the limit (unlike
+                    // xray, which has no cap) — warn above the safe range.
+                    if max as usize > 8192 {
+                        log::warn!(
+                            "vless: max_early_data = {max} exceeds the 8 KiB \
+                             cap of edgetunnel-family workers (oversized \
+                             handshakes get closed); keep it at or below 8192"
+                        );
+                    }
+                    VlessEarlyData {
+                        max: max as usize,
+                        header_name: ws
+                            .early_data_header_name
+                            .clone()
+                            .unwrap_or_else(|| {
+                                crate::transport::ws::DEFAULT_EARLY_DATA_HEADER
+                                    .to_string()
+                            }),
+                    }
+                });
+                TransportBuilder::Ws {
+                    path: transport_path,
+                    headers: transport_headers,
+                    ech: crate::ech::EchOffer::for_outbound(
+                        cfg.ech,
+                        cfg.ech_config.as_deref(),
+                    ),
+                    early,
+                }
+            } else {
+                if transport.ws.as_ref().is_some_and(|w| w.max_early_data.is_some())
+                {
+                    log::warn!(
+                        "vless: [transport.ws] max_early_data has no effect on                          the '{}' transport (ws only)",
+                        transport.type_
+                    );
+                }
                 return Err(format!(
                     "vless: unsupported transport type '{}'",
                     transport.type_
                 )
                 .into());
-            }
-            let ws = transport
-                .ws
-                .as_ref()
-                .ok_or("vless: missing [transport.ws] config")?;
-            let transport_path = ws.path.clone().unwrap_or_else(|| "/".to_string());
-            let mut transport_headers = ws.headers.clone().unwrap_or_default();
-            transport_headers
-                .entry("Host".to_string())
-                .or_insert_with(|| tls_server.clone());
-            TransportBuilder::Ws {
-                path: transport_path,
-                headers: transport_headers,
-                ech: crate::ech::EchOffer::for_outbound(
-                    cfg.ech,
-                    cfg.ech_config.as_deref(),
-                ),
             }
         };
         let fragment = if cfg.tls_fragment {
@@ -506,20 +742,33 @@ impl VlessOutboundClient {
             None
         };
 
-        // Pool size from [outbounds.xmux].pool_size (default: 30).
-        let water_mark = cfg
-            .xmux
-            .as_ref()
-            .and_then(|x| x.pool_size)
-            .unwrap_or(DEFAULT_POOL_WATER_MARK)
-            .max(1);
+        // Pool size from [outbounds.xmux].pool_size (default: 30). XHTTP
+        // pre-builds nothing: the xmux/h3 manager already pools the
+        // underlying connections, so a transport pool on top would double
+        // the idle connections.
+        let water_mark = if matches!(
+            builder,
+            TransportBuilder::Xhttp { .. }
+                | TransportBuilder::Ws { early: Some(_), .. }
+        ) {
+            0
+        } else {
+            cfg.xmux
+                .as_ref()
+                .and_then(|x| x.pool_size)
+                .unwrap_or(DEFAULT_POOL_WATER_MARK)
+                .max(1)
+        };
 
         let pool = VlessPool::new(
             addr,
-            tls_server.clone(),
-            insecure,
-            tls_fp,
-            fragment,
+            VlessDialSettings {
+                tls_server: tls_server.clone(),
+                insecure,
+                tls_fp,
+                fragment,
+                trust,
+            },
             builder,
             water_mark,
         );
@@ -610,6 +859,10 @@ impl VlessOutboundClient {
             _ => None,
         };
 
+        let ws_early = match &pool.builder {
+            TransportBuilder::Ws { early, .. } => early.clone(),
+            _ => None,
+        };
         Ok(Self {
             direct: pool,
             uuid,
@@ -619,6 +872,7 @@ impl VlessOutboundClient {
             tls_fp,
             reality_params,
             wss,
+            ws_early,
             active: tokio::sync::Mutex::new(None),
             activating: tokio::sync::Mutex::new(()),
             direct_cooldown_until: AtomicU64::new(0),
@@ -806,10 +1060,14 @@ impl VlessOutboundClient {
             //    would spend half the ticket before any real traffic.
             let pool = VlessPool::new(
                 session.bridge_addr,
-                self.tls_server.clone(),
-                self.insecure,
-                self.tls_fp,
-                None,
+                VlessDialSettings {
+                    tls_server: self.tls_server.clone(),
+                    insecure: self.insecure,
+                    tls_fp: self.tls_fp,
+                    fragment: None,
+                    // REALITY bridge leg: certpin rejected by the validator
+                    trust: None,
+                },
                 TransportBuilder::Reality { params: params.clone() },
                 1,
             );
@@ -886,10 +1144,16 @@ impl OutboundClient for VlessOutboundClient {
     async fn dial(
         &self, dest: &Destination,
     ) -> Result<Box<dyn StreamRelay>, Box<dyn std::error::Error>> {
-        let stream = self.obtain_stream().await?;
+        // Early-data mode dials lazily: the first write (vless header +
+        // payload) must exist BEFORE the WS upgrade to ride its header.
+        let stream = if self.ws_early.is_some() {
+            None
+        } else {
+            Some(self.obtain_stream().await?)
+        };
         let state =
             Arc::new(tokio::sync::Mutex::new(DeferredTcpState::Pending {
-                stream: Some(stream),
+                stream,
                 uuid: self.uuid,
                 dest: dest.clone(),
                 flow: self.flow.clone(),
@@ -897,6 +1161,8 @@ impl OutboundClient for VlessOutboundClient {
         Ok(Box::new(VlessDeferredStreamRelay {
             state,
             pending: Vec::new(),
+            ws_early: self.ws_early.clone(),
+            direct: self.direct.clone(),
         }))
     }
 
@@ -913,15 +1179,23 @@ impl OutboundClient for VlessOutboundClient {
             return Err(crate::outbound::common::ERR_UDP_NOT_SUPPORTED.into());
         }
 
-        let stream = self.obtain_stream().await?;
+        let stream = if self.ws_early.is_some() {
+            None
+        } else {
+            Some(self.obtain_stream().await?)
+        };
         let state =
             Arc::new(tokio::sync::Mutex::new(DeferredUdpState::Pending {
-                stream: Some(stream),
+                stream,
                 uuid: self.uuid,
                 dest: initial_dest.clone(),
                 flow: self.flow.clone(),
             }));
-        Ok(Box::new(VlessDeferredPacketRelay { state }))
+        Ok(Box::new(VlessDeferredPacketRelay {
+            state,
+            ws_early: self.ws_early.clone(),
+            direct: self.direct.clone(),
+        }))
     }
 }
 
@@ -1034,6 +1308,10 @@ struct VlessRelayRequest {
     flow: Option<String>,
     /// First payload bytes bundled into the handshake frame.
     first_payload: Vec<u8>,
+    /// True when the header (and first payload) already went out as WS
+    /// early data — the Ws handshake arm must not resend the request and
+    /// starts straight at the response. Only ever set on the ws transport.
+    pre_sent: bool,
 }
 
 /// Spawn an async relay for an established VLESS connection.
@@ -1053,6 +1331,7 @@ fn spawn_vless_relay(
         command,
         flow,
         first_payload,
+        pre_sent,
     } = request;
     tokio::spawn(async move {
         // 1. VLESS handshake: send header + first payload, read response.
@@ -1071,10 +1350,17 @@ fn spawn_vless_relay(
         let mut req = header.clone();
         req.extend_from_slice(&first_payload);
 
+        // XHTTP sessions park here for the lifetime of the relay (see the
+        // VlessStream::Xhttp arm). Never read — the underscore prefix only
+        // silences the unused-assignment lint; the binding keeps the
+        // session's connection state alive until the relay task ends.
+        let mut _xhttp_session: Option<Box<dyn TransportSession>> = None;
         let (reader, writer, initial) = match stream {
             VlessStream::Ws(ws) => {
                 let mut ws = ws;
-                if let Err(e) = ws.send(&req).await {
+                if !pre_sent
+                    && let Err(e) = ws.send(&req).await
+                {
                     log::error!("vless relay handshake send: {e}");
                     return;
                 }
@@ -1094,6 +1380,70 @@ fn spawn_vless_relay(
                 };
                 let (reader, writer) = ws.into_split();
                 (VlessReader::Ws(reader), VlessWriter::Ws(writer), initial)
+            },
+            VlessStream::Xhttp(mut session) => {
+                // VLESS request header (+ bundled first payload) rides the
+                // uplink (stream-one POST body / packet-up POSTs); the
+                // response header streams back on the downlink. flow is
+                // rejected at config time (requires reality), so no Vision
+                // handling here — plain byte-stream semantics.
+                let mut up = match session.uplink().await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        log::error!("vless xhttp relay uplink: {e}");
+                        return;
+                    },
+                };
+                if let Err(e) = up.write(&req).await {
+                    log::error!("vless xhttp relay handshake send: {e}");
+                    return;
+                }
+                let mut down = match session.downlink().await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        log::error!("vless xhttp relay downlink: {e}");
+                        return;
+                    },
+                };
+                // Byte-stream response header: version(1) + status(1); the
+                // remainder of the stream is the payload continuation.
+                let mut head = Vec::with_capacity(64);
+                let mut buf = [0u8; 8192];
+                while head.len() < 2 {
+                    match down.read(&mut buf).await {
+                        Ok(0) => {
+                            log::error!(
+                                "vless xhttp relay handshake: EOF before \
+                                 response header"
+                            );
+                            return;
+                        },
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                        Err(e) => {
+                            log::error!(
+                                "vless xhttp relay handshake recv: {e}"
+                            );
+                            return;
+                        },
+                    }
+                }
+                if head[1] != 0 {
+                    log::error!(
+                        "vless xhttp relay handshake: response status {}",
+                        head[1]
+                    );
+                    return;
+                }
+                let initial = head[2..].to_vec();
+                // Keep the session object alive for the whole relay: the
+                // stream-one downlink state and the h2/h3 connection
+                // handles hang off it (mless's io_loop does the same).
+                _xhttp_session = Some(session);
+                (
+                    VlessReader::Xhttp(down),
+                    VlessWriter::Xhttp(up),
+                    initial,
+                )
             },
             VlessStream::Reality(tls) => {
                 let mut tls = tls;
@@ -1277,36 +1627,21 @@ fn spawn_vless_relay(
                             },
                         }
                     },
-                    VlessReader::Reality(mut reader) => loop {
-                        let mut buf = vec![0u8; 16 * 1024];
-                        match reader.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if let Some(dfr) = udp_deframer.as_mut() {
-                                    let mut packets = Vec::new();
-                                    dfr.feed(&buf[..n], &mut packets);
-                                    let mut dead = false;
-                                    for packet in packets {
-                                        if data_tx.send(packet).is_err() {
-                                            dead = true;
-                                            break;
-                                        }
-                                    }
-                                    if dead {
-                                        break;
-                                    }
-                                } else if data_tx
-                                    .send(buf[..n].to_vec())
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            },
-                            Err(e) => {
-                                log::debug!("vless relay recv error: {e}");
-                                break;
-                            },
-                        }
+                    VlessReader::Reality(reader) => {
+                        byte_stream_read_loop(
+                            ByteReader::Reality(reader),
+                            udp_deframer,
+                            data_tx,
+                        )
+                        .await;
+                    },
+                    VlessReader::Xhttp(reader) => {
+                        byte_stream_read_loop(
+                            ByteReader::Xhttp(reader),
+                            udp_deframer,
+                            data_tx,
+                        )
+                        .await;
                     },
                     VlessReader::VisionReality(mut vr) => loop {
                         let mut buf = vec![0u8; 16 * 1024];
@@ -1373,8 +1708,9 @@ fn spawn_vless_relay(
                             Some(p) => {
                                 let ok = match &mut writer {
                                     VlessWriter::Ws(w) => w.send_pong(&p).await.is_ok(),
-                                    // Raw TLS streams have no control frames.
+                                    // Raw TLS / XHTTP streams have no control frames.
                                     VlessWriter::Reality(_) => true,
+                                    VlessWriter::Xhttp(_) => true,
                                     VlessWriter::VisionReality(_) => true,
                                 };
                                 if !ok {
@@ -1390,6 +1726,7 @@ fn spawn_vless_relay(
                                 let ok = match &mut writer {
                                     VlessWriter::Ws(w) => w.send(&d).await.is_ok(),
                                     VlessWriter::Reality(w) => w.write_all(&d).await.is_ok(),
+                                    VlessWriter::Xhttp(w) => w.write(&d).await.is_ok(),
                                     VlessWriter::VisionReality(w) => {
                                         // Frame the chunk (identity once
                                         // padding ended; still runs the
@@ -1438,6 +1775,7 @@ fn spawn_vless_relay(
             match &mut writer {
                 VlessWriter::Ws(w) => { let _ = w.close().await; },
                 VlessWriter::Reality(w) => { let _ = w.shutdown().await; },
+                VlessWriter::Xhttp(w) => { let _ = w.shutdown().await; },
                 VlessWriter::VisionReality(w) => {
                     // After the Direct switch the SSL stream is abandoned:
                     // a close_notify would inject a TLS record into the raw
@@ -1455,10 +1793,66 @@ fn spawn_vless_relay(
     });
 }
 
+/// Either byte-stream reader half: a split REALITY TLS stream or an XHTTP
+/// downlink. Both expose the same `read(buf) -> usize` shape, so one relay
+/// loop serves both.
+enum ByteReader {
+    Reality(ReadHalf<AsyncTlsStream>),
+    Xhttp(Box<dyn DownlinkReader>),
+}
+
+impl ByteReader {
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ByteReader::Reality(r) => r.read(buf).await,
+            ByteReader::Xhttp(r) => r.read(buf).await,
+        }
+    }
+}
+
+/// Shared read loop for the REALITY and XHTTP reader arms: feeds every
+/// read through the UDP deframer (when set) and forwards to the relay
+/// channel. Exits on EOF, read error, or a closed relay channel.
+async fn byte_stream_read_loop(
+    mut reader: ByteReader, mut udp_deframer: Option<UdpDeframer>,
+    data_tx: mpsc::UnboundedSender<Vec<u8>>,
+) {
+    loop {
+        let mut buf = vec![0u8; 16 * 1024];
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(dfr) = udp_deframer.as_mut() {
+                    let mut packets = Vec::new();
+                    dfr.feed(&buf[..n], &mut packets);
+                    let mut dead = false;
+                    for packet in packets {
+                        if data_tx.send(packet).is_err() {
+                            dead = true;
+                            break;
+                        }
+                    }
+                    if dead {
+                        break;
+                    }
+                } else if data_tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            },
+            Err(e) => {
+                log::debug!("vless relay recv error: {e}");
+                break;
+            },
+        }
+    }
+}
+
 /// Read half of a [`VlessStream`] after splitting.
 enum VlessReader {
     Ws(WsStreamAsyncReader),
     Reality(ReadHalf<AsyncTlsStream>),
+    /// XHTTP downlink (byte-stream reader).
+    Xhttp(Box<dyn DownlinkReader>),
     /// REALITY + flow=xtls-rprx-vision: Vision padding phase with the
     /// Direct-phase raw-socket splice (§S2.6).
     VisionReality(VisionRelayReader),
@@ -1468,6 +1862,8 @@ enum VlessReader {
 enum VlessWriter {
     Ws(WsStreamAsyncWriter),
     Reality(WriteHalf<AsyncTlsStream>),
+    /// XHTTP uplink.
+    Xhttp(Box<dyn UplinkWriter>),
     /// REALITY + flow=xtls-rprx-vision (see [`VlessReader::VisionReality`]).
     VisionReality(VisionRelayWriter),
 }
@@ -1636,6 +2032,14 @@ pub(crate) struct WsDialParams<'a> {
     pub(crate) ech: crate::ech::EchOffer<'a>,
     pub(crate) path: &'a str,
     pub(crate) headers: &'a HashMap<String, String>,
+    /// certificate/certificate_pin trust config (None = plain system-root
+    /// verification; plain-WS dials never see it).
+    pub(crate) trust: Option<&'a crate::certpin::TrustConfig>,
+    /// Early-data bytes (xray `max-early-data`): sent base64url-encoded in
+    /// `early_header_name` on the upgrade request instead of a post-upgrade
+    /// frame. The consumer of this dial must NOT resend them.
+    pub(crate) early: Option<&'a [u8]>,
+    pub(crate) early_header_name: &'a str,
 }
 
 /// Build an async WebSocket connection over TCP (optional TLS).
@@ -1653,12 +2057,19 @@ pub(crate) async fn build_ws_async(
         ech,
         path,
         headers,
+        trust,
+        early,
+        early_header_name,
     } = params;
     let host = tls_server;
-    let hdrs: Vec<(&str, &str)> = headers
+    let mut hdrs: Vec<(&str, &str)> = headers
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    let early_value = early.map(crate::transport::ws::encode_early_data);
+    if let Some(v) = &early_value {
+        hdrs.push((early_header_name, v.as_str()));
+    }
     if tls_server.is_empty() {
         // Plain WS — no TLS
         let ws = WsConnAsync::upgrade(tcp, path, host, &hdrs).await?;
@@ -1666,7 +2077,7 @@ pub(crate) async fn build_ws_async(
     }
     // TLS fragment is now supported via AsyncFragmentStream in create_tls_stream_async.
     let ssl_stream = crate::outbound::common::create_tls_stream_async(
-        tcp, host, tls_fp, insecure, fragment, &ech,
+        tcp, host, tls_fp, insecure, fragment, &ech, trust,
     )
     .await?;
     let ws = WsConnAsync::upgrade(ssl_stream, path, host, &hdrs).await?;
@@ -1676,7 +2087,11 @@ pub(crate) async fn build_ws_async(
     // after the handshake) are in by now. This re-capture — not the
     // post-handshake one inside create_tls_stream_async — is what makes
     // the NEXT dial resume instead of paying a full handshake again.
-    let resume_key = crate::tlsresume::cache_key(host, tls_fp, insecure);
+    let trust_id = trust
+        .map(crate::certpin::TrustConfig::resume_identity)
+        .unwrap_or_default();
+    let resume_key =
+        crate::tlsresume::cache_key(host, tls_fp, insecure, &trust_id);
     if let Some(session) = ws.inner.ssl().session() {
         crate::tlsresume::store(&resume_key, session);
     }
@@ -1736,6 +2151,11 @@ enum DeferredTcpState {
 pub struct VlessDeferredStreamRelay {
     state: Arc<tokio::sync::Mutex<DeferredTcpState>>,
     pending: Vec<u8>,
+    /// WS early-data config; `Some` means the dial is deferred to the
+    /// first write so it can ride the upgrade header.
+    ws_early: Option<VlessEarlyData>,
+    /// Pool handle for the deferred plain dial (first write over the cap).
+    direct: Arc<VlessPool>,
 }
 
 #[async_trait]
@@ -1781,11 +2201,42 @@ impl StreamRelay for VlessDeferredStreamRelay {
         if let DeferredTcpState::Pending { stream, uuid, dest, flow } =
             &mut *guard
         {
-            let stream = stream.take().expect("stream already taken");
             let uuid = *uuid;
             let dest = dest.clone();
             let flow = flow.clone();
             let first = buf.to_vec();
+            // Early-data mode: the stream was never dialed. Build the vless
+            // header here (dest is known), and if header + first write fit
+            // the cap, dial with the whole thing riding the upgrade header
+            // (xray: first write over the cap skips early data entirely —
+            // no split). Otherwise dial plain and send header + payload
+            // post-upgrade as usual.
+            let (stream, pre_sent, first_payload) = match (&self.ws_early, stream.take()) {
+                (Some(early), None) => {
+                    let header = encode_request_bytes(
+                        &uuid,
+                        flow.as_deref(),
+                        VlessCommand::Tcp,
+                        &dest,
+                    );
+                    if header.len() + first.len() <= early.max {
+                        let mut early_bytes = header;
+                        early_bytes.extend_from_slice(&first);
+                        let stream = self
+                            .direct
+                            .dial_ws_early(&early_bytes, &early.header_name)
+                            .await?;
+                        (stream, true, Vec::new())
+                    } else {
+                        let stream = self.direct.build_one().await?;
+                        (stream, false, first)
+                    }
+                },
+                (_, stream) => {
+                    let stream = stream.expect("stream already taken");
+                    (stream, false, first)
+                },
+            };
             let (data_tx, data_rx) = mpsc::unbounded_channel();
             let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
             spawn_vless_relay(
@@ -1795,7 +2246,8 @@ impl StreamRelay for VlessDeferredStreamRelay {
                     dest,
                     command: VlessCommand::Tcp,
                     flow,
-                    first_payload: first,
+                    first_payload,
+                    pre_sent,
                 },
                 data_tx,
                 outbound_rx,
@@ -1883,6 +2335,10 @@ enum DeferredUdpState {
 
 pub struct VlessDeferredPacketRelay {
     state: Arc<tokio::sync::Mutex<DeferredUdpState>>,
+    /// WS early-data config; `Some` defers the dial to the first packet.
+    ws_early: Option<VlessEarlyData>,
+    /// Pool handle for the deferred plain dial (first packet over cap).
+    direct: Arc<VlessPool>,
 }
 
 #[async_trait]
@@ -1927,11 +2383,39 @@ impl PacketRelay for VlessDeferredPacketRelay {
         if let DeferredUdpState::Pending { stream, uuid, dest, flow } =
             &mut *guard
         {
-            let stream = stream.take().expect("stream already taken");
             let uuid = *uuid;
             let dest = dest.clone();
             let flow = flow.clone();
             let first = udp_frame_packet(buf);
+            // Early-data mode (see the TCP write path): dial on the first
+            // packet with header + framed packet riding the upgrade header
+            // when they fit the cap.
+            let (stream, pre_sent, first_payload) = match (&self.ws_early, stream.take()) {
+                (Some(early), None) => {
+                    let header = encode_request_bytes(
+                        &uuid,
+                        None,
+                        VlessCommand::Udp,
+                        &dest,
+                    );
+                    if header.len() + first.len() <= early.max {
+                        let mut early_bytes = header;
+                        early_bytes.extend_from_slice(&first);
+                        let stream = self
+                            .direct
+                            .dial_ws_early(&early_bytes, &early.header_name)
+                            .await?;
+                        (stream, true, Vec::new())
+                    } else {
+                        let stream = self.direct.build_one().await?;
+                        (stream, false, first)
+                    }
+                },
+                (_, stream) => {
+                    let stream = stream.expect("stream already taken");
+                    (stream, false, first)
+                },
+            };
             let (data_tx, data_rx) = mpsc::unbounded_channel();
             let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
             spawn_vless_relay(
@@ -1941,7 +2425,8 @@ impl PacketRelay for VlessDeferredPacketRelay {
                     dest,
                     command: VlessCommand::Udp,
                     flow,
-                    first_payload: first,
+                    first_payload,
+                    pre_sent,
                 },
                 data_tx,
                 outbound_rx,
@@ -2497,7 +2982,12 @@ mod tests {
             reality,
             transport: transport.then(|| crate::config::TransportConfig {
                 type_: "ws".to_string(),
-                ws: Some(crate::config::WsConfig { path: None, headers: None }),
+                ws: Some(crate::config::WsConfig {
+                    path: None,
+                    headers: None,
+                    max_early_data: None,
+                    early_data_header_name: None,
+                }),
                 xhttp: None,
             }),
             insecure,

@@ -11,6 +11,7 @@
 //! TCP/UDP paths are all exercised over an actual TLS+ws connection.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anywhere::inbound::Destination;
@@ -203,7 +204,7 @@ async fn wait_listening(port: u16) {
 
 /// Boot a mless inbound (TLS + ws on /ws) + relay loop and return a
 /// matching outbound client (single-multiplexer pool).
-async fn setup(udp_upstream: Option<String>) -> MlessOutboundClient {
+async fn setup(udp_upstream: Option<String>) -> Arc<MlessOutboundClient> {
     let _ = env_logger::try_init();
     let tmp = std::env::temp_dir().join(format!(
         "anywhere-mless-loopback-{}-{}",
@@ -260,10 +261,9 @@ pool_size = 1
     tokio::spawn(run_relay_loop(inbound, udp_upstream));
     wait_listening(listen_port).await;
 
-    let client = MlessOutboundClient::from_config(vec![&config.outbounds[0]])
+    MlessOutboundClient::from_config(vec![&config.outbounds[0]])
         .await
-        .expect("mless outbound from config");
-    client
+        .expect("mless outbound from config")
 }
 
 /// Write `payload` in 16 KB chunks (the real relay uses 16 KB chunks; the

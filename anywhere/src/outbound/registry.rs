@@ -784,6 +784,8 @@ mod tests {
             tls_fragment_config: None,
             uot: false,
             mode: None,
+            certificate: None,
+            certificate_pin: None,
         }
     }
 

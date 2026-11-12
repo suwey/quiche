@@ -1047,6 +1047,8 @@ mod tests {
             tls_fragment_config: None,
             uot: false,
             mode: None,
+            certificate: None,
+            certificate_pin: None,
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1084,6 +1086,8 @@ mod tests {
             tls_fragment_config: None,
             uot: false,
             mode: None,
+            certificate: None,
+            certificate_pin: None,
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1121,6 +1125,8 @@ mod tests {
             tls_fragment_config: None,
             uot: false,
             mode: None,
+            certificate: None,
+            certificate_pin: None,
         };
         // from_config does NOT fail on spawn failure or port timeout — it
         // logs a warning and returns the client.

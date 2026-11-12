@@ -152,6 +152,21 @@ impl MlessOutboundClient {
             .map(|range| range.rand_usize())
             .unwrap_or(0);
 
+        // certificate/certificate_pin → trust config for the WS/xhttp TLS
+        // dial. Inert under insecure (warned); mless has no REALITY mode,
+        // so no validator conflict here.
+        let trust = crate::certpin::TrustConfig::from_config(
+            cfg.certificate.as_deref(),
+            cfg.certificate_pin.as_deref(),
+        )
+        .map_err(|e| format!("mless: {e}"))?
+        .map(Arc::new);
+        if trust.is_some() && cfg.insecure {
+            log::warn!(
+                "mless: certificate/certificate_pin ignored (insecure = true)"
+            );
+        }
+
         // Build connection manager(s) from the nested [transport] config.
         //
         // Hermes 老版本把隧道按 DO 分片，WS 路径带 `_hslot=<slot>` 标记；
@@ -189,6 +204,7 @@ impl MlessOutboundClient {
                     } else {
                         None
                     },
+                    trust: trust.clone(),
                 })
             },
             _ => None,
@@ -213,6 +229,15 @@ impl MlessOutboundClient {
                         xhttp_config.port = addr.port();
                     }
                     xhttp_config.insecure = cfg.insecure;
+                    xhttp_config.trust = trust.clone();
+                    if trust.as_ref().is_some_and(|t| t.has_pins())
+                        && xhttp_config.http_version == HttpVersionPref::Http3
+                    {
+                        log::warn!(
+                            "mless: certificate_pin has no effect on the \
+                             xhttp h3 transport yet (h2 only)"
+                        );
+                    }
                     // mless requires a bidirectional streaming transport (uplink POST
                     // body + downlink response body). Force stream-one regardless of
                     // the user's mode setting, since packet-up/stream-up would break

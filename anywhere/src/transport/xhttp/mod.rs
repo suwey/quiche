@@ -88,6 +88,13 @@ pub struct XhttpSession {
     /// (when `downlink_target` is configured). `None` in symmetric mode.
     downlink_send_req: Option<HttpSendRequest>,
 
+    /// True when the underlying connection is HTTP/1.1: H1 has no native
+    /// request framing, so the streaming POST needs an explicit
+    /// `Transfer-Encoding: chunked`. On H2/H3 that header is a
+    /// protocol-mandated malformation (RFC 7540 §8.1.2.2 — receivers
+    /// treat it as PROTOCOL_ERROR) and must never be sent.
+    h1: bool,
+
     /// H3 session handle (when using HTTP/3). `None` for H2/H1 mode.
     /// When set, all TransportSession methods delegate to this H3 session.
     h3_session: Option<H3Session>,
@@ -112,6 +119,7 @@ impl XhttpSession {
     pub fn from_send_request(
         config: Arc<XhttpConfig>, send_req: HttpSendRequest,
     ) -> Self {
+        let h1 = matches!(send_req, HttpSendRequest::H1(_));
         let padding = config.padding.clone().map(XPaddingMiddleware::new);
         let placement = PlacementConfig {
             session_id_placement: config.session_id_placement,
@@ -130,6 +138,7 @@ impl XhttpSession {
             response_rx: None,
             padding,
             placement,
+            h1,
         }
     }
 
@@ -174,6 +183,7 @@ impl XhttpSession {
                             response_rx: None,
                             padding,
                             placement,
+                            h1: false,
                         })
                     },
                     Err(e) => {
@@ -187,6 +197,7 @@ impl XhttpSession {
                             &config.host,
                             config.insecure,
                             HttpVersionPref::Http2,
+                            config.trust.as_deref(),
                         )
                         .await?;
                         Ok(Self::from_send_request(config, send_req))
@@ -201,6 +212,7 @@ impl XhttpSession {
                     &config.host,
                     config.insecure,
                     http_version,
+                    config.trust.as_deref(),
                 )
                 .await?;
                 Ok(Self::from_send_request(config, send_req))
@@ -223,6 +235,7 @@ impl XhttpSession {
             &uplink_config.host,
             uplink_config.insecure,
             uplink_http_version,
+            uplink_config.trust.as_deref(),
         )
         .await?;
 
@@ -237,6 +250,7 @@ impl XhttpSession {
                 &downlink_config.host,
                 downlink_config.insecure,
                 downlink_http_version,
+                downlink_config.trust.as_deref(),
             )
             .await?;
             Some(dl_send_req)
@@ -285,8 +299,12 @@ impl XhttpSession {
         // HTTP/1.1 requires Transfer-Encoding: chunked for streaming
         // request bodies. hyper's H1 client does not auto-add it for
         // custom Body types, causing the server to wait for body EOF.
-        // H2 will strip this header (per RFC 7540 §8.1.2.2).
-        builder = builder.header("Transfer-Encoding", "chunked");
+        // H2/H3 must NOT carry it (RFC 7540 §8.1.2.2) — note hyper's own
+        // h2 client also strips this header in strip_connection_headers,
+        // so sending it on H2 is harmless but misleading; keep it H1-only.
+        if self.h1 {
+            builder = builder.header("Transfer-Encoding", "chunked");
+        }
         // Note: no_sse_header controls the server-side SSE response header
         // (Content-Type: text/event-stream), not a client request header.
         // X-Accel-Buffering is a server response header, not a request header.
@@ -702,7 +720,38 @@ impl DownlinkReader for StreamDownlinkReader {
                     .map_err(|e| {
                         io::Error::new(io::ErrorKind::ConnectionReset, e)
                     })?;
-                log::debug!("xhttp: response status={}", response.status());
+                let status = response.status();
+                log::debug!("xhttp: response status={status}");
+                // A non-200 on the data stream means the server/edge
+                // rejected the request (worker auth, CDN WAF/bot page, …).
+                // Log the body prefix so the blocker is identifiable —
+                // Cloudflare block pages are HTML with a cf-ray header.
+                if status != 200 {
+                    let headers = response.headers().clone();
+                    let body = http_body_util::BodyExt::collect(response.into_body())
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    let prefix = String::from_utf8_lossy(&body[..body.len().min(160)])
+                        .replace('\n', " ")
+                        .replace('\r', "");
+                    let server = headers
+                        .get("server")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-");
+                    let cf_ray = headers
+                        .get("cf-ray")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-");
+                    log::warn!(
+                        "xhttp: data stream rejected with {status} \
+                         (server={server} cf-ray={cf_ray}) body: {prefix}"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("xhttp: server returned {status}"),
+                    ));
+                }
                 if let Some(pad) = &padding
                     && !pad.validate_response(response.headers()) {
                         log::warn!("xhttp: response XPadding validation failed");

@@ -1,0 +1,60 @@
+# vless + XHTTP 客户端配置示例（对接 xray / edgetunnel 系服务端）
+#
+# ⚠ Cloudflare Workers/Pages（*.workers.dev、*.pages.dev）不可用 stream-one/stream-up：
+#   CF 平台会缓冲整个 POST 请求体（Worker 收不到流式字节），上游流永远到不了
+#   worker——表现为无响应、最终连接被重置。CF 上请用 ws 传输；xhttp 只对接
+#   自建 xray 等支持流式请求体的源站。
+#
+# XHTTP 的 TLS 由 rustls 栈处理：出站层的指纹（fp）/ECH/tls_fragment 旋钮
+# 在此传输下不生效，无需配置；certificate / certificate_pin 正常生效（h2）。
+#
+# 模式选择（mode）：
+#   "stream-one" —— 单 POST 单响应双向流。自建 xray 用这个
+#   "auto"       —— 缺省，解析为 packet-up（xray 非 REALITY 默认；需 h2）
+#   "stream-up"  —— h2 全双工单流（需服务端支持）
+#
+# host / port 缺省回填：host ← sni，port ← server 端口，通常不必写。
+# 自定义 host（如 worker 域名与 sni 分离）时 port 也需显式给出。
+
+[dns]
+fakeip = "198.18.0.0/15"
+
+[[inbounds]]
+type = "tun"
+tag = "tun-in"
+local_direct = false
+
+[[inbounds]]
+type = "socks5"
+listen = "127.0.0.1:1080"
+
+[[outbounds]]
+type = "vless"
+tag = "vl-xhttp"
+server = "your-worker.example.com:443"
+password = ""                            # vless uuid
+sni = "your-worker.example.com"
+insecure = false
+
+[outbounds.transport]
+type = "xhttp"
+
+[outbounds.transport.xhttp]
+path = "/xhttp"
+mode = "stream-one"                      # 自建 xray 用 stream-one；CF 不可用（见顶部说明）
+# 对 edgetunnel 系 worker 必须开：anywhere 缺省会带 Content-Type: application/grpc
+# （xray 兼容伪装头），openclaw 按这个头把请求分进 gRPC 处理器，CF 边缘还会
+# 对 grpc 请求直接拦 403。xray 服务端不在意该头，开了也不影响。
+no_grpc_header = true
+# host = "your-worker.example.com"
+# port = 443
+# http_version = "auto"                  # auto→h2；"h3" 走 QUIC（证书固定暂不支持 h3）
+# insecure = false                       # 缺省继承出站层的 insecure
+# headers = { X-Custom = "value" }
+
+# 自建源站证书固定（CF 前置不要 pin，边缘证书会轮换）：
+# certificate = "/path/to/ca-or-cert.pem"   # 内联 PEM 或文件路径
+# certificate_pin = "<sha256-hex>"          # openssl x509 -fingerprint -sha256
+
+[[rules]]
+outbound = "vl-xhttp"

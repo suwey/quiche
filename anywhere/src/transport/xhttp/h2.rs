@@ -83,9 +83,15 @@ pub type H2SendRequest = http2::SendRequest<ReqBody>;
 // ---------------------------------------------------------------------------
 
 /// Build a rustls `ClientConfig` with the given ALPN protocols.
+///
+/// `trust` (certificate/certificate_pin) extends the webpki roots with the
+/// configured anchors and — with pins set — wraps the webpki verifier with
+/// a leaf pin check. `insecure` keeps the accept-all verifier and ignores
+/// the trust config entirely (warned at the outbound layer).
 fn build_tls_config(
     insecure: bool, alpn: Vec<Vec<u8>>,
-) -> Arc<rustls::ClientConfig> {
+    trust: Option<&crate::certpin::TrustConfig>,
+) -> io::Result<Arc<rustls::ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = if insecure {
         rustls::ClientConfig::builder_with_provider(provider)
@@ -97,14 +103,28 @@ fn build_tls_config(
     } else {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(provider)
+        if let Some(trust) = trust {
+            crate::certpin::add_rustls_roots(&mut roots, trust)?;
+        }
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+            .unwrap();
+        if let Some(pins) = trust.filter(|t| t.has_pins()).map(|t| t.pins.clone())
+        {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(
+                    crate::certpin::PinningVerifier::new(roots, pins)?,
+                )
+                .with_no_client_auth()
+        } else {
+            builder
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        }
     };
     config.alpn_protocols = alpn;
-    Arc::new(config)
+    Ok(Arc::new(config))
 }
 
 /// A `ServerCertVerifier` that accepts any certificate (insecure mode).
@@ -159,6 +179,7 @@ impl rustls::client::danger::ServerCertVerifier for NoCertVerifier {
 pub async fn connect(
     addr: std::net::SocketAddr, host: &str, insecure: bool,
     http_version: HttpVersionPref,
+    trust: Option<&crate::certpin::TrustConfig>,
 ) -> io::Result<HttpSendRequest> {
     // 1. TCP connect (bypasses TUN via SO_MARK / VpnService.protect)
     let tcp = crate::outbound::common::connect_tcp_bypass(addr).await?;
@@ -181,7 +202,7 @@ pub async fn connect(
     };
 
     // 3. TLS handshake with ALPN
-    let tls_config = build_tls_config(insecure, alpn);
+    let tls_config = build_tls_config(insecure, alpn, trust)?;
     let connector = TlsConnector::from(tls_config);
     let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidInput, e.to_string())

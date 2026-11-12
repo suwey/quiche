@@ -15,7 +15,6 @@ use anywhere::inbound::InboundConn;
 use anywhere::inbound::vless::VlessInbound;
 use anywhere::outbound::OutboundClient;
 use anywhere::outbound::vless::VlessOutboundClient;
-use anywhere::relay::StreamRelay;
 use anywhere::relay::TcpRelay;
 use anywhere::relay::bidirectional_relay;
 use anywhere::transport::reality_server;

@@ -47,11 +47,17 @@ const MAX_SESSIONS_PER_KEY: usize = 4;
 static SESSIONS: LazyLock<Mutex<HashMap<String, Vec<Arc<SslSession>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Cache key for a client dial: same SNI + fingerprint + verify mode share
-/// tickets (one server's tickets are useless to another endpoint, and the
-/// fingerprint/verify shaping must stay per-config).
-pub(crate) fn cache_key(sni: &str, fp: bool, insecure: bool) -> String {
-    format!("{sni}|{fp}|{insecure}")
+/// Cache key for a client dial: same SNI + fingerprint + verify mode + trust
+/// config share tickets (one server's tickets are useless to another
+/// endpoint, and the fingerprint/verify shaping must stay per-config).
+///
+/// `trust_id` is the certpin identity (`""` when unpinned). A resumed
+/// session skips certificate verification entirely — no cert flight — so a
+/// changed pin/CA must never share tickets with the old config.
+pub(crate) fn cache_key(
+    sni: &str, fp: bool, insecure: bool, trust_id: &str,
+) -> String {
+    format!("{sni}|{fp}|{insecure}|{trust_id}")
 }
 
 fn now_epoch() -> u64 {
@@ -201,7 +207,7 @@ mod tests {
 
     #[test]
     fn stores_and_pops_resumable_session() {
-        let key = cache_key("resume-test.invalid", false, true);
+        let key = cache_key("resume-test.invalid", false, true, "");
         let session = loopback_session();
         assert!(
             is_resumable(&session, now_epoch()),
@@ -217,7 +223,7 @@ mod tests {
 
     #[test]
     fn ring_is_bounded_and_fifo() {
-        let key = cache_key("ring-test.invalid", false, true);
+        let key = cache_key("ring-test.invalid", false, true, "");
         for _ in 0..(MAX_SESSIONS_PER_KEY + 2) {
             let session = loopback_session();
             store(&key, &session);
@@ -273,7 +279,7 @@ mod tests {
         let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
         builder.set_verify(SslVerifyMode::NONE);
         let connector = builder.build();
-        let key = cache_key("localhost", false, true);
+        let key = cache_key("localhost", false, true, "");
 
         let tcp = std::net::TcpStream::connect(addr).unwrap();
         let mut tls = connector.connect("localhost", tcp).unwrap();

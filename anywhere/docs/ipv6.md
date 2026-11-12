@@ -29,6 +29,7 @@
 | `dns.fakeip` | `198.18.0.0/15` | fake-ip v4 池 |
 | `dns.fakeip_inet6_range` | `fdfe:dcba:9876::/64` | fake-ip v6 池；::1 保留给 TUN，::2 起分配；/1…/126 可配 |
 | `dns.domain_strategy` | `prefer_ipv4` | `prefer_ipv4` / `prefer_ipv6`（DoH 引导 AAAA 优先）/ `ipv4_only`（AAAA 一律空，只查 A） |
+| `dns.fakeip_persist` | `true` | fake-ip 表持久化到 cache.db：同域名跨重启/热重载拿到同一 fake-ip，客户端 DNS 缓存里的旧 fake-ip 不会错配到别的域名；池 CIDR 变更时旧条目自动丢弃。`false` 回到重启即清空的旧行为 |
 | `dns.hosts` | 无 | 静态表，双族支持；v4 答 A、v6 答 AAAA；**跨族命中答空**（防 `0.0.0.0`/`::` 屏蔽被另一族绕过）；优先于规则/缓存/上游/策略 |
 
 完整示例：`config/vless-client-v6.toml`（双栈启用版）与

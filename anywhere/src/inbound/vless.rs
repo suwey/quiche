@@ -119,6 +119,11 @@ pub(crate) struct WsServerStream<T: VlessIo> {
     buf: Vec<u8>,
     /// Decoded binary payload waiting to be handed to the caller.
     payload: Vec<u8>,
+    /// Early data decoded from the upgrade's `Sec-WebSocket-Protocol`
+    /// header (xray `max-early-data`): served as the stream's first bytes,
+    /// before any frame. Empty when the client sent none.
+    early: Vec<u8>,
+    early_pos: usize,
 }
 
 /// Read one CRLF-terminated HTTP header line (byte-wise, so nothing past the
@@ -164,6 +169,8 @@ impl<T: VlessIo> WsServerStream<T> {
         let mut version_ok = false;
         let mut key: Option<String> = None;
         let mut host: Option<String> = None;
+        let mut early: Option<Vec<u8>> = None;
+        let mut early_echo = String::new();
         loop {
             let line = read_http_line(&mut inner, &mut total)?;
             if line.is_empty() {
@@ -192,6 +199,15 @@ impl<T: VlessIo> WsServerStream<T> {
             }
             if let Some(v) = header_value(&line, "host") {
                 host = Some(v.to_string());
+            }
+            // xray `max-early-data`: the client's first bytes ride this
+            // header, base64url-encoded. Decoded unconditionally (xray's
+            // hub.go does the same, regardless of server config); on
+            // decode failure the connection simply proceeds without the
+            // prefix — the vless request parse will reject garbage.
+            if let Some(v) = header_value(&line, "sec-websocket-protocol") {
+                early = crate::transport::ws::decode_early_data(v);
+                early_echo = v.to_string();
             }
         }
 
@@ -228,11 +244,18 @@ impl<T: VlessIo> WsServerStream<T> {
         }
 
         let accept = compute_accept(key.as_deref().unwrap_or_default());
+        // Echo the protocol header like xray's hub when early data rides it.
+        let early_line = if early.is_some() && !early_echo.is_empty() {
+            format!("Sec-WebSocket-Protocol: {early_echo}\r\n")
+        } else {
+            String::new()
+        };
         let response = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Accept: {accept}\r\n\
+             {early_line}\
              \r\n"
         );
         inner.write_all(response.as_bytes())?;
@@ -241,6 +264,8 @@ impl<T: VlessIo> WsServerStream<T> {
             inner,
             buf: Vec::new(),
             payload: Vec::new(),
+            early: early.unwrap_or_default(),
+            early_pos: 0,
         })
     }
 
@@ -287,6 +312,14 @@ impl<T: VlessIo> WsServerStream<T> {
 
 impl<T: VlessIo> Read for WsServerStream<T> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        // Early data (xray `max-early-data`): the upgrade header's decoded
+        // payload is the stream's first bytes, ahead of every WS frame.
+        if self.early_pos < self.early.len() {
+            let n = (self.early.len() - self.early_pos).min(out.len());
+            out[..n].copy_from_slice(&self.early[self.early_pos..self.early_pos + n]);
+            self.early_pos += n;
+            return Ok(n);
+        }
         if !self.payload.is_empty() {
             let n = self.payload.len().min(out.len());
             out[..n].copy_from_slice(&self.payload[..n]);

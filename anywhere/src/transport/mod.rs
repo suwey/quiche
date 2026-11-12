@@ -56,6 +56,9 @@ pub struct TransportContext {
     pub path: String,
     pub headers: HashMap<String, String>,
     pub fragment: Option<crate::tlsfragment::FragmentConfig>,
+    /// certificate/certificate_pin trust config (None = system-root
+    /// verification only).
+    pub trust: Option<std::sync::Arc<crate::certpin::TrustConfig>>,
 }
 
 /// 传输层工厂 trait（M0 定义但不使用）

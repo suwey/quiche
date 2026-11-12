@@ -881,18 +881,6 @@ impl PacketRelay for TunUdpSessionRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddrV4;
-
-    fn sa(ip: [u8; 4], port: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
-            port,
-        ))
-    }
-
-    fn new_nat() -> Arc<Mutex<TCPNat>> {
-        Arc::new(Mutex::new(TCPNat::new(Duration::from_secs(30))))
-    }
 
     #[test]
     fn tun_addrs_recognize_local_addresses_per_family() {

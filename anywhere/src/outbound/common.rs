@@ -1046,9 +1046,16 @@ pub type TlsStream = SslStream<FragmentTcpStream<std::net::TcpStream>>;
 /// If `fragment` is Some, the underlying TCP stream is wrapped with
 /// `FragmentTcpStream` before TLS handshake, causing the ClientHello to be
 /// split across multiple TCP segments to evade DPI SNI matching.
+///
+/// `trust` (certificate/certificate_pin config) opts the handshake into
+/// verification: this sync path historically left BoringSSL's default
+/// `SSL_VERIFY_NONE` in place unless `insecure` was false — without a pin
+/// callback, plain `insecure = false` now also verifies (PEER + system
+/// roots), matching the async path's connector behavior.
 pub fn create_tls_stream(
     tcp: std::net::TcpStream, sni: &str, fp: bool, insecure: bool,
     fragment: Option<&FragmentConfig>, ech: &crate::ech::EchOffer<'_>,
+    trust: Option<&crate::certpin::TrustConfig>,
 ) -> io::Result<TlsStream> {
     let mut builder = SslContextBuilder::new(SslMethod::tls())
         .map_err(io::Error::other)?;
@@ -1057,6 +1064,23 @@ pub fn create_tls_stream(
     }
     if insecure {
         builder.set_verify(SslVerifyMode::NONE);
+    } else {
+        // SslContextBuilder::new leaves SSL_VERIFY_NONE (unlike
+        // SslConnector::builder, which presets PEER + default paths) — the
+        // verify mode and roots must be set explicitly here.
+        builder.set_verify(SslVerifyMode::PEER);
+        builder
+            .set_default_verify_paths()
+            .map_err(io::Error::other)?;
+    }
+    if let Some(trust) = trust {
+        if insecure {
+            log::warn!(
+                "certpin: certificate/certificate_pin ignored (insecure = true)"
+            );
+        } else {
+            crate::certpin::apply_to_builder(&mut builder, sni, trust)?;
+        }
     }
     let ctx = builder.build();
     let mut ssl =
@@ -1064,8 +1088,23 @@ pub fn create_tls_stream(
     if !sni.is_empty() {
         ssl.set_hostname(sni)
             .map_err(io::Error::other)?;
+        if !insecure {
+            // Hostname verification parity with the connector path (which
+            // does this in ConnectConfiguration::into_ssl): IP SNI → set_ip,
+            // DNS → set_host. set_hostname above is SNI-only.
+            use boring::x509::verify::X509CheckFlags;
+            let param = ssl.param_mut();
+            param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            let _ = match sni.parse() {
+                Ok(ip) => param.set_ip(ip),
+                Err(_) => param.set_host(sni),
+            };
+        }
     }
-    let resume_key = crate::tlsresume::cache_key(sni, fp, insecure);
+    let trust_id = trust
+        .map(crate::certpin::TrustConfig::resume_identity)
+        .unwrap_or_default();
+    let resume_key = crate::tlsresume::cache_key(sni, fp, insecure, &trust_id);
     crate::tlsresume::try_resume(&mut ssl, &resume_key);
     crate::ech::apply_ech_offer(&mut ssl, ech)
         .map_err(io::Error::other)?;
@@ -1110,6 +1149,7 @@ pub type AsyncTlsStream = tokio_boring::SslStream<
 pub async fn create_tls_stream_async(
     tcp: tokio::net::TcpStream, sni: &str, fp: bool, insecure: bool,
     fragment: Option<&FragmentConfig>, ech: &crate::ech::EchOffer<'_>,
+    trust: Option<&crate::certpin::TrustConfig>,
 ) -> io::Result<AsyncTlsStream> {
     use crate::obfuscation::fragment::AsyncFragmentStream;
     use boring::ssl::SslConnector;
@@ -1129,11 +1169,30 @@ pub async fn create_tls_stream_async(
         #[cfg(target_os = "windows")]
         load_windows_system_roots(&mut builder);
     }
+    if let Some(trust) = trust {
+        log::debug!(
+            "certpin: applying trust (anchors={}, pins={}) sni={sni}",
+            trust.extra_certs.len(),
+            trust.pins.len()
+        );
+        if insecure {
+            log::warn!(
+                "certpin: certificate/certificate_pin ignored (insecure = true)"
+            );
+        } else {
+            crate::certpin::apply_to_builder(&mut builder, sni, trust)?;
+        }
+    } else {
+        log::debug!("certpin: no trust config for sni={sni}");
+    }
     let connector = builder.build();
     let mut config = connector
         .configure()
         .map_err(io::Error::other)?;
-    let resume_key = crate::tlsresume::cache_key(sni, fp, insecure);
+    let trust_id = trust
+        .map(crate::certpin::TrustConfig::resume_identity)
+        .unwrap_or_default();
+    let resume_key = crate::tlsresume::cache_key(sni, fp, insecure, &trust_id);
     crate::tlsresume::try_resume(&mut config, &resume_key);
     crate::ech::apply_ech_offer(&mut config, ech)
         .map_err(io::Error::other)?;
@@ -1505,6 +1564,7 @@ mod ech_offer_tests {
             true,
             None,
             &EchOffer::Grease,
+            None,
         )
         .await
         .expect("grease offer must not break an ordinary TLS server");
@@ -1526,7 +1586,8 @@ mod ech_offer_tests {
                 false,
                 true,
                 None,
-                &offer
+                &offer,
+                None,
             )
             .await
             .is_err(),

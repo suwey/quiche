@@ -7,6 +7,7 @@ pub const VERSION: &str =
 
 pub mod android;
 pub mod cache;
+pub mod certpin;
 pub mod command;
 pub mod config;
 pub mod connection;

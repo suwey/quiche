@@ -210,6 +210,14 @@ async fn wait_listening(port: u16) {
 async fn setup(
     udp_upstream: Option<String>, plain: bool,
 ) -> VlessOutboundClient {
+    setup_with(udp_upstream, plain, None).await
+}
+
+/// `ws_early_max` sets `[transport.ws] max_early_data` on the outbound
+/// (xray WS early-data extension) for the TLS variant.
+async fn setup_with(
+    udp_upstream: Option<String>, plain: bool, ws_early_max: Option<u32>,
+) -> VlessOutboundClient {
     let _ = env_logger::try_init();
     let tmp = std::env::temp_dir().join(format!(
         "anywhere-vless-loopback-{}-{}",
@@ -219,6 +227,10 @@ async fn setup(
     std::fs::create_dir_all(&tmp).unwrap();
 
     let listen_port = free_port();
+    // TLS-variant outbound's ws early-data lines (xray max-early-data).
+    let early_lines = ws_early_max
+        .map(|n| format!("max_early_data = {n}\n"))
+        .unwrap_or_default();
     let (inbound_toml, outbound_toml) = if plain {
         (
             format!(
@@ -290,7 +302,7 @@ type = "ws"
 
 [outbounds.transport.ws]
 path = "/ws"
-
+{early_lines}
 [outbounds.xmux]
 pool_size = 1
 "#
@@ -319,10 +331,9 @@ password = "{TEST_UUID}"
     tokio::spawn(run_relay_loop(inbound, udp_upstream));
     wait_listening(listen_port).await;
 
-    let client = VlessOutboundClient::from_config(vec![&config.outbounds[0]])
+    VlessOutboundClient::from_config(vec![&config.outbounds[0]])
         .await
-        .expect("vless outbound from config");
-    client
+        .expect("vless outbound from config")
 }
 
 /// Write `payload` in 16 KB chunks (the real relay uses 16 KB chunks) and
@@ -447,4 +458,89 @@ async fn ws_udp_roundtrip() {
         let _ = relay.close().await;
     });
     guard.await.expect("ws_udp_roundtrip timed out");
+}
+
+// ---- WS early-data (xray max-early-data) --------------------------------
+
+/// Early-path roundtrip: the first write (1024B ≤ cap 2048, plus the 26B
+/// vless header) rides the upgrade's Sec-WebSocket-Protocol header; the
+/// remaining 63KB flows post-upgrade through the same stream.
+#[tokio::test]
+async fn ws_early_tcp_roundtrip() {
+    let guard = tokio::time::timeout(Duration::from_secs(60), async {
+        let client = setup_with(None, false, Some(2048)).await;
+        let echo_port = spawn_echo_server().await;
+        let dest =
+            Destination::from_str(&format!("127.0.0.1:{echo_port}")).unwrap();
+        let mut relay = client.dial(&dest).await.expect("dial");
+        let payload: Vec<u8> =
+            (0..64 * 1024u32).map(|i| (i * 11 % 251) as u8).collect();
+        // First write within the early cap.
+        relay.write(&payload[..1024]).await.expect("first write");
+        for chunk in payload[1024..].chunks(16 * 1024) {
+            relay.write(chunk).await.expect("write");
+        }
+        // Read the echo before shutting the write side down.
+        let mut received = 0usize;
+        let mut buf = vec![0u8; 16 * 1024];
+        while received < payload.len() {
+            let n = relay
+                .read(&mut buf)
+                .await
+                .unwrap_or_else(|e| panic!("read echo after {received}: {e}"));
+            if n == 0 {
+                break;
+            }
+            received += n;
+        }
+        assert_eq!(received, payload.len());
+        relay.shutdown().await.unwrap();
+    });
+    guard.await.expect("ws_early_tcp_roundtrip timed out");
+}
+
+/// UDP: the first framed packet rides the early-data header.
+#[tokio::test]
+async fn ws_early_udp_roundtrip() {
+    let guard = tokio::time::timeout(Duration::from_secs(60), async {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65535];
+            loop {
+                let Ok((n, from)) = echo.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+
+        let client = setup_with(Some(echo_addr), false, Some(2048)).await;
+        let dest = Destination::from_str("127.0.0.1:53").unwrap();
+        let mut relay = client.dial_udp(&dest).await.expect("dial_udp");
+        for k in 0..8u32 {
+            let msg = format!("datagram-{k}").into_bytes();
+            relay.write_packet(&msg, &dest).await.expect("write_packet");
+            let mut buf = vec![0u8; 4096];
+            let (n, _) = relay.read_packet(&mut buf).await.expect("read_packet");
+            assert!(n > 0, "empty datagram");
+            assert_eq!(&buf[..n], &msg, "datagram {k} echoed verbatim");
+        }
+    });
+    guard.await.expect("ws_early_udp_roundtrip timed out");
+}
+
+/// First write over the cap: xray semantics — early data skipped
+/// entirely (no split), plain dial + post-upgrade write must work.
+#[tokio::test]
+async fn ws_early_oversized_first_write_roundtrip() {
+    let guard = tokio::time::timeout(Duration::from_secs(60), async {
+        let client = setup_with(None, false, Some(64)).await;
+        let echo_port = spawn_echo_server().await;
+        let dest =
+            Destination::from_str(&format!("127.0.0.1:{echo_port}")).unwrap();
+        let mut relay = client.dial(&dest).await.expect("dial");
+        transfer_roundtrip(relay.as_mut(), vec![0x5au8; 64 * 1024]).await;
+    });
+    guard.await.expect("ws_early_oversized_first_write_roundtrip timed out");
 }

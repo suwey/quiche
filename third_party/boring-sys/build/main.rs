@@ -714,7 +714,14 @@ fn emit_link_directives(config: &Config) {
             .map(|s| dir.join(s))
             .filter(|d| d.exists())
             .unwrap_or(dir);
-        println!("cargo:rustc-link-search=native={}", dir.display());
+        // Only emit search dirs that actually exist: the BoringSSL build
+        // layout varies by target (some cross builds put everything in
+        // `lib/`), and a nonexistent `-L` path makes rustc warn at link
+        // time on every dependent crate ("unable to open library
+        // directory"). A missing dir contributes nothing to linking.
+        if subdir.is_empty() || dir.exists() {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+        }
     }
 
     if config.features.fips_link_precompiled {

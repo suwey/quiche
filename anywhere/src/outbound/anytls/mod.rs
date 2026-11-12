@@ -933,6 +933,9 @@ struct SessionParams {
     /// ECH offer for TLS handshakes (config / grease / none, derived from
     /// `ech` + registry-resolved `ech_config`).
     ech: crate::ech::EchOffer<'static>,
+    /// certificate/certificate_pin trust config (None = system-root
+    /// verification; inert under insecure).
+    trust: Option<Arc<crate::certpin::TrustConfig>>,
     /// Cached padding scheme shared across TCP and UDP sessions.
     padding_cache: Arc<StdMutex<PaddingCache>>,
 }
@@ -968,6 +971,17 @@ impl AnyTlsOutboundClient {
             config.ech,
             config.ech_config.as_deref(),
         );
+        let trust = crate::certpin::TrustConfig::from_config(
+            config.certificate.as_deref(),
+            config.certificate_pin.as_deref(),
+        )
+        .map_err(|e| format!("anytls: {e}"))?
+        .map(Arc::new);
+        if trust.is_some() && config.insecure {
+            log::warn!(
+                "anytls: certificate/certificate_pin ignored (insecure = true)"
+            );
+        }
         let params = Arc::new(SessionParams {
             addr,
             sni,
@@ -976,6 +990,7 @@ impl AnyTlsOutboundClient {
             insecure: config.insecure,
             fragment,
             ech,
+            trust,
             padding_cache: padding_cache.clone(),
         });
 
@@ -1057,6 +1072,7 @@ impl AnyTlsOutboundClient {
         let insecure = params.insecure;
         let frag = params.fragment.clone();
         let ech = params.ech.clone();
+        let trust = params.trust.clone();
         let padding_cache = params.padding_cache.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -1070,7 +1086,7 @@ impl AnyTlsOutboundClient {
                 },
             };
             let mut stream =
-                match create_tls_stream(tcp, &sni, fp, insecure, frag.as_ref(), &ech) {
+                match create_tls_stream(tcp, &sni, fp, insecure, frag.as_ref(), &ech, trust.as_deref()) {
                     Ok(s) => s,
                     Err(e) => {
                         log::error!("anytls tls: {e}");

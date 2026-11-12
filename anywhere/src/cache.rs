@@ -282,6 +282,92 @@ impl CacheStore {
             }
         }
     }
+
+    // -- FakeIP persistence ----------------------------------------------------
+
+    /// redb key prefix for fake-ip domain entries: `fakeip:d/{domain}`.
+    /// (Domains never contain a `/`-free `d/` prefix collision with the
+    /// meta keys below, which use a `#` that is not legal in a DNS name.)
+    const FAKEIP_PREFIX: &str = "fakeip:d/";
+    /// redb keys for the fake-ip allocation counters (`fakeip:#next4` /
+    /// `fakeip:#next6`).
+    const FAKEIP_NEXT4: &str = "fakeip:#next4";
+    const FAKEIP_NEXT6: &str = "fakeip:#next6";
+
+    /// Load persisted fake-ip entries plus the allocation counters.
+    ///
+    /// Entries are `(domain, value)` pairs — `value` is opaque here, the
+    /// dns module owns the encoding. Restores must tolerate junk values
+    /// (config CIDR changes, older formats): parsing happens on the
+    /// caller's side.
+    pub fn load_fakeip(&self) -> (Vec<(String, String)>, Option<u32>, Option<u64>) {
+        let mut entries = Vec::new();
+        let (mut next4, mut next6) = (None, None);
+        if let Some(db) = &self.db {
+            let table_def: redb::TableDefinition<&str, &str> =
+                redb::TableDefinition::new("state");
+            if let Ok(txn) = db.begin_read()
+                && let Ok(table) = txn.open_table(table_def)
+                && let Ok(iter) = table.range::<&str>(..)
+            {
+                for (k, v) in iter.flatten() {
+                    let key = k.value();
+                    if let Some(domain) = key.strip_prefix(Self::FAKEIP_PREFIX)
+                    {
+                        entries
+                            .push((domain.to_string(), v.value().to_string()));
+                    } else if key == Self::FAKEIP_NEXT4 {
+                        next4 = v.value().parse().ok();
+                    } else if key == Self::FAKEIP_NEXT6 {
+                        next6 = v.value().parse().ok();
+                    }
+                }
+            }
+        }
+        (entries, next4, next6)
+    }
+
+    /// Write-through one fake-ip allocation: the domain entry plus both
+    /// allocation counters, in a single transaction.
+    ///
+    /// `value` is the opaque per-domain record owned by the dns module.
+    pub fn save_fakeip(
+        &self, domain: &str, value: &str, next4: u32, next6: u64,
+    ) {
+        if let Some(db) = &self.db {
+            let table_def: redb::TableDefinition<&str, &str> =
+                redb::TableDefinition::new("state");
+            if let Ok(txn) = db.begin_write() {
+                if let Ok(mut table) = txn.open_table(table_def) {
+                    let key = format!("{}{domain}", Self::FAKEIP_PREFIX);
+                    let next4_s = next4.to_string();
+                    let next6_s = next6.to_string();
+                    let _ = table.insert(key.as_str(), value);
+                    let _ =
+                        table.insert(Self::FAKEIP_NEXT4, next4_s.as_str());
+                    let _ =
+                        table.insert(Self::FAKEIP_NEXT6, next6_s.as_str());
+                }
+                let _ = txn.commit();
+            }
+        }
+    }
+
+    /// Remove a persisted fake-ip entry (LRU eviction propagation —
+    /// without this the fake-ip table would grow without bound).
+    pub fn delete_fakeip(&self, domain: &str) {
+        if let Some(db) = &self.db {
+            let table_def: redb::TableDefinition<&str, &str> =
+                redb::TableDefinition::new("state");
+            if let Ok(txn) = db.begin_write() {
+                if let Ok(mut table) = txn.open_table(table_def) {
+                    let key = format!("{}{domain}", Self::FAKEIP_PREFIX);
+                    let _ = table.remove(key.as_str());
+                }
+                let _ = txn.commit();
+            }
+        }
+    }
 }
 
 impl StatusSink for CacheStore {
@@ -342,3 +428,67 @@ impl StatusSink for CacheStore {
 
 /// Convenience: Arc<dyn StatusSink> that modules hold.
 pub type SharedSink = Arc<dyn StatusSink>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Open a CacheStore on a process-unique tempdir redb file.
+    fn test_store(tag: &str) -> (CacheStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "anywhere-cache-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            CacheStore::open(&dir.join("cache.db"), None).unwrap();
+        (store, dir)
+    }
+
+    #[test]
+    fn fakeip_save_load_delete_roundtrip() {
+        let (store, dir) = test_store("fakeip");
+        store.save_fakeip("a.test", "1|198.18.0.1|fdfe:dcba:9876::2", 2, 1);
+        store.save_fakeip("b.test", "2|198.18.0.2|fdfe:dcba:9876::3", 3, 2);
+
+        let (entries, next4, next6) = store.load_fakeip();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&("a.test".into(), "1|198.18.0.1|fdfe:dcba:9876::2".into())));
+        assert_eq!(next4, Some(3));
+        assert_eq!(next6, Some(2));
+
+        // Delete only removes the domain entry, not the counters.
+        store.delete_fakeip("a.test");
+        let (entries, next4, next6) = store.load_fakeip();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "b.test");
+        assert_eq!(next4, Some(3));
+        assert_eq!(next6, Some(2));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fakeip_load_on_fresh_store_is_empty() {
+        let (store, dir) = test_store("fresh");
+        let (entries, next4, next6) = store.load_fakeip();
+        assert!(entries.is_empty());
+        assert_eq!(next4, None);
+        assert_eq!(next6, None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fakeip_ephemeral_store_is_a_noop() {
+        let store = CacheStore::ephemeral();
+        store.save_fakeip("a.test", "1|198.18.0.1|fdfe:dcba:9876::2", 2, 1);
+        let (entries, next4, next6) = store.load_fakeip();
+        assert!(entries.is_empty());
+        assert_eq!(next4, None);
+        assert_eq!(next6, None);
+    }
+}

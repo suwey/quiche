@@ -517,6 +517,12 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
         let mut last_guard = None;
         let mut last_lifecycle = None;
 
+        // FakeIP persistence: only the first TUN inbound gets the store —
+        // two pools sharing one persisted table would overwrite each
+        // other's counters (single-TUN is the only supported shape today).
+        let mut fakeip_store_pending =
+            dns_cfg.fakeip.is_some() && dns_cfg.fakeip_persist;
+
         for cfg in config.inbounds_by_type("tun") {
             let tun_config = match TunConfig::from_inbound_config(cfg) {
                 Ok(c) => c,
@@ -535,6 +541,10 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
             let dns_cfg_for_builder = dns_cfg.clone();
             let rules_for_builder = rules.clone();
             let registry_clients = registry.clients_arc();
+            // Consumed by the first TUN only (see fakeip_store_pending).
+            let fakeip_store_for_builder = fakeip_store_pending
+                .then(|| cache.clone());
+            fakeip_store_pending = false;
             let dns_builder: Box<
                 dyn FnOnce(
                         crate::inbound::tun::TunWriter,
@@ -550,9 +560,12 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
                     local_direct,
                     rules_for_builder,
                     registry_clients,
-                    writer,
-                    reverse_cache,
-                    shutdown,
+                    crate::dns::DnsHijackIo {
+                        writer,
+                        reverse_cache,
+                        shutdown,
+                        fakeip_store: fakeip_store_for_builder,
+                    },
                 )
                 .expect("invalid dns upstream")
             });

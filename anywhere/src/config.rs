@@ -218,6 +218,18 @@ fn default_local_direct() -> bool {
 pub struct WsConfig {
     pub path: Option<String>,
     pub headers: Option<HashMap<String, String>>,
+    /// xray `max-early-data` (bytes): when set, the connection's first
+    /// write (the vless request header plus first payload) rides the WS
+    /// upgrade request header instead of a post-upgrade frame — saves one
+    /// RTT per connection on CDN/worker frontends that support it
+    /// (edgetunnel-family). A first write larger than the cap skips early
+    /// data entirely (xray semantics — no split). WS transport only.
+    #[serde(default)]
+    pub max_early_data: Option<u32>,
+    /// Header carrying the early data (default `Sec-WebSocket-Protocol`).
+    /// Note: xray servers only ever read `Sec-WebSocket-Protocol`.
+    #[serde(default)]
+    pub early_data_header_name: Option<String>,
 }
 
 /// One OpenRung WSS CDN front (`[[outbounds.wss_fronts]]`) — mirrors the
@@ -368,6 +380,22 @@ pub struct OutboundConfig {
     /// Disable TLS certificate verification.
     #[serde(default)]
     pub insecure: bool,
+    /// Trust-anchor certificate for outbound TLS: inline PEM (a
+    /// `-----BEGIN CERTIFICATE-----` block, TOML multi-line string) or a
+    /// path to a PEM file (relative paths resolve against the config file
+    /// directory). Adds the anchor(s) on top of the system roots. Ignored
+    /// (with a warning) when `insecure` is set, and rejected together with
+    /// the `reality` section.
+    #[serde(default)]
+    pub certificate: Option<String>,
+    /// Certificate pins for outbound TLS: SHA-256 of the leaf certificate
+    /// DER, hex (`openssl x509 -fingerprint -sha256`) or base64. A
+    /// handshake requires chain validation to pass AND the leaf to match
+    /// one of the pins. Accepts a single string or an array. Ignored (with
+    /// a warning) when `insecure` is set, and rejected together with the
+    /// `reality` section.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub certificate_pin: Option<Vec<String>>,
     /// Nested transport config.
     #[serde(default)]
     pub transport: Option<TransportConfig>,
@@ -480,6 +508,18 @@ impl Config {
         for inbound in &mut config.inbounds {
             resolve_path(base_dir, &mut inbound.cert);
             resolve_path(base_dir, &mut inbound.key);
+        }
+
+        // Resolve outbound certificate paths the same way — inline PEM
+        // content is left untouched.
+        for outbound in &mut config.outbounds {
+            let inline_pem = outbound
+                .certificate
+                .as_deref()
+                .is_some_and(|c| c.contains("-----BEGIN"));
+            if !inline_pem {
+                resolve_path(base_dir, &mut outbound.certificate);
+            }
         }
 
         // Resolve relative serve_path relative to the config file directory.

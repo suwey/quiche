@@ -102,6 +102,11 @@ pub struct TransportConfig {
     pub type_: String,
     pub ws_path: Option<String>,
     pub ws_headers: Option<HashMap<String, String>>,
+    /// clash `ws-opts.max-early-data` (xray WS early-data extension).
+    pub ws_max_early_data: Option<u32>,
+    /// clash `ws-opts.early-data-header-name` (default
+    /// Sec-WebSocket-Protocol; only honored by peers that support it).
+    pub ws_early_data_header_name: Option<String>,
 }
 
 /// `[outbounds.reality]` section — its presence enables the REALITY transport.
@@ -257,6 +262,15 @@ fn outbounds_to_toml(outbounds: &[TomlOutbound]) -> String {
             if let Some(p) = &t.ws_path {
                 out.push_str("\n[outbounds.transport.ws]\n");
                 out.push_str(&format!("path = \"{}\"\n", escape_toml_str(p)));
+                if let Some(ed) = t.ws_max_early_data {
+                    out.push_str(&format!("max_early_data = {ed}\n"));
+                }
+                if let Some(name) = &t.ws_early_data_header_name {
+                    out.push_str(&format!(
+                        "early_data_header_name = \"{}\"\n",
+                        escape_toml_str(name)
+                    ));
+                }
                 if let Some(h) = &t.ws_headers {
                     out.push_str("headers = { ");
                     let entries: Vec<String> = h
@@ -708,11 +722,23 @@ fn parse_clash_vless(proxy: &noyalib::Value, name: &str) -> Option<TomlOutbound>
             type_: "ws".to_string(),
             ws_path: None,
             ws_headers: None,
+            ws_max_early_data: None,
+            ws_early_data_header_name: None,
         };
 
         if let Some(ws_opts) = proxy.get("ws-opts").and_then(|v| v.as_mapping()) {
             if let Some(path) = ws_opts.get("path").and_then(|v| v.as_str()) {
                 transport.ws_path = Some(path.to_string());
+            }
+            if let Some(ed) = ws_opts.get("max-early-data").and_then(|v| v.as_u64())
+            {
+                transport.ws_max_early_data = Some(ed as u32);
+            }
+            if let Some(name) = ws_opts
+                .get("early-data-header-name")
+                .and_then(|v| v.as_str())
+            {
+                transport.ws_early_data_header_name = Some(name.to_string());
             }
             if let Some(headers) =
                 ws_opts.get("headers").and_then(|v| v.as_mapping())
@@ -1200,6 +1226,8 @@ fn parse_singbox_vless(
                 type_: "ws".to_string(),
                 ws_path: None,
                 ws_headers: None,
+                ws_max_early_data: None,
+                ws_early_data_header_name: None,
             };
             if let Some(path) = transport.get("path").and_then(|v| v.as_str()) {
                 t.ws_path = Some(path.to_string());
@@ -1216,6 +1244,17 @@ fn parse_singbox_vless(
                 if !h.is_empty() {
                     t.ws_headers = Some(h);
                 }
+            }
+            // xray WS early-data extension (sing-box shares the field names).
+            if let Some(ed) = transport.get("max_early_data").and_then(|v| v.as_u64())
+            {
+                t.ws_max_early_data = Some(ed as u32);
+            }
+            if let Some(name) = transport
+                .get("early_data_header_name")
+                .and_then(|v| v.as_str())
+            {
+                t.ws_early_data_header_name = Some(name.to_string());
             }
             out.set_transport(t);
         }
@@ -1397,6 +1436,8 @@ fn parse_vless_uri(uri: &str, idx: &mut usize) -> Option<TomlOutbound> {
         type_: "ws".to_string(),
         ws_path: None,
         ws_headers: None,
+        ws_max_early_data: None,
+        ws_early_data_header_name: None,
     };
     // Query params collected in one pass; applied afterwards because `type=`
     // may appear before or after the reality params.
@@ -1657,6 +1698,62 @@ pub async fn run_subscription(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn clash_ws_opts_early_data_roundtrip() {
+        let mut skips = Vec::new();
+        let yaml = r#"
+proxies:
+  - name: ed-tunnel
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    servername: worker.example.com
+    network: ws
+    ws-opts:
+      path: /votez
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+"#;
+        let toml = convert_subscription(yaml.as_bytes(), &mut skips).unwrap();
+        assert!(toml.contains("max_early_data = 2048"), "toml: {toml}");
+        assert!(
+            toml.contains("early_data_header_name = \"Sec-WebSocket-Protocol\""),
+            "toml: {toml}"
+        );
+        assert!(skips.is_empty(), "skips: {skips:?}");
+    }
+
+    #[test]
+    fn singbox_ws_transport_early_data_parsed() {
+        let mut skips = Vec::new();
+        let json = r#"{
+            "outbounds": [{
+                "type": "vless",
+                "tag": "pq-node",
+                "server": "5.6.7.8",
+                "server_port": 443,
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "tls": { "enabled": true, "server_name": "worker.example.com" },
+                "transport": {
+                    "type": "ws",
+                    "path": "/votez",
+                    "max_early_data": 2048,
+                    "early_data_header_name": "Sec-WebSocket-Protocol"
+                }
+            }]
+        }"#;
+        let toml = convert_subscription(json.as_bytes(), &mut skips).unwrap();
+        assert!(toml.contains("max_early_data = 2048"), "toml: {toml}");
+        assert!(
+            toml.contains("early_data_header_name = \"Sec-WebSocket-Protocol\""),
+            "toml: {toml}"
+        );
+        assert!(skips.is_empty(), "skips: {skips:?}");
+    }
+
     use super::*;
 
     #[test]

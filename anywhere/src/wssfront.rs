@@ -1315,6 +1315,9 @@ async fn connect_front_tls(
     } else {
         crate::outbound::common::create_tls_stream_async(
             tcp, host, false, false, None, &crate::ech::EchOffer::None,
+            // WSS fronts are CDN endpoints, not the pinned relay origin —
+            // the outbound's certificate/certificate_pin never applies here.
+            None,
         )
         .await
         .map(FrontTlsStream::Fragmented)

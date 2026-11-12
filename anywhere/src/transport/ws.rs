@@ -417,6 +417,43 @@ pub struct WsConnAsync<T: AsyncRead + AsyncWrite + Unpin> {
     pub(crate) recv_buf: Vec<u8>,
 }
 
+/// Default early-data header. xray's server side hardcodes this name
+/// (hub.go reads `Sec-WebSocket-Protocol` regardless of config), so a
+/// custom `early_data_header_name` only works against peers that honor it.
+pub const DEFAULT_EARLY_DATA_HEADER: &str = "Sec-WebSocket-Protocol";
+
+/// Encode early-data bytes for the upgrade request header: base64url
+/// without padding (xray `base64.RawURLEncoding.EncodeToString`).
+pub fn encode_early_data(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+/// Decode an early-data header value. Mirrors xray's hub.go replacer:
+/// standard-base64 input is normalized to base64url (`+`→`-`, `/`→`_`,
+/// padding stripped) before decoding. Errors and empty payloads yield
+/// `None` — xray silently proceeds without early data in that case.
+pub fn decode_early_data(value: &str) -> Option<Vec<u8>> {
+    let normalized: String = value
+        .trim()
+        .chars()
+        .filter(|c| *c != '=')
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            other => other,
+        })
+        .collect();
+    if normalized.is_empty() {
+        return None;
+    }
+    let data =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(normalized).ok()?;
+    if data.is_empty() {
+        return None;
+    }
+    Some(data)
+}
+
 impl<T: AsyncRead + AsyncWrite + Unpin> WsConnAsync<T> {
     /// Send a raw WebSocket frame with the given opcode.
     /// Client frames are always masked.
@@ -840,6 +877,45 @@ pub(crate) async fn read_line_async<T: AsyncRead + Unpin>(
 }
 
 // ========== Tests (sync WsConn) ==========
+
+#[cfg(test)]
+mod early_data_tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let data = b"early payload \x00\x01\xff";
+        let encoded = encode_early_data(data);
+        assert!(!encoded.contains('='));
+        assert_eq!(decode_early_data(&encoded).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn decode_tolerates_standard_base64() {
+        // xray hub normalizes +/ and strips = before RawURL decoding —
+        // a client that sent STANDARD base64 still works.
+        let data = b"\xfa\xff\xfb\xbf\x10\x82"; // standard b64 yields +/ chars
+        let standard = base64::engine::general_purpose::STANDARD.encode(data);
+        assert_eq!(decode_early_data(&standard).as_deref(), Some(data.as_slice()));
+        // Padded URL-safe input also decodes (padding stripped).
+        let padded = base64::engine::general_purpose::URL_SAFE.encode(data);
+        assert_eq!(decode_early_data(&padded).as_deref(), Some(data.as_slice()));
+    }
+
+    #[test]
+    fn decode_rejects_garbage_and_empty() {
+        assert!(decode_early_data("").is_none());
+        // Valid base64url chars but invalid length.
+        assert!(decode_early_data("a").is_none());
+        // Non-base64 characters.
+        assert!(decode_early_data("不是base64!").is_none());
+    }
+
+    #[test]
+    fn default_header_matches_xray_server() {
+        assert_eq!(DEFAULT_EARLY_DATA_HEADER, "Sec-WebSocket-Protocol");
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1409,6 +1485,10 @@ impl TransportFactory for WsTransportFactory {
             ech: crate::ech::EchOffer::None,
             path: &ctx.path,
             headers: &ctx.headers,
+            trust: ctx.trust.as_deref(),
+            // mless dials carry no early data (its frames start post-upgrade).
+            early: None,
+            early_header_name: "",
         };
         let ws = crate::outbound::vless::build_ws_async(tcp, params)
             .await

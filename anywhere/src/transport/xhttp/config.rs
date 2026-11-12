@@ -192,6 +192,9 @@ pub struct XmuxConfig {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct XhttpConfig {
     /// Target server hostname (also used for TLS SNI and Host header).
+    /// When empty, the outbound's server/SNI fills it in at build time
+    /// (vless/mless both backfill).
+    #[serde(default)]
     pub host: String,
 
     /// Target server port (default: 443).
@@ -267,6 +270,12 @@ pub struct XhttpConfig {
     /// data in the XHTTP transport.
     #[serde(default)]
     pub obfuscation: Option<ObfuscationChainConfig>,
+
+    /// certificate/certificate_pin trust config, injected at outbound
+    /// build time (vless/mless copy it from the outbound config, the same
+    /// way `insecure` is backfilled). Never parsed from TOML.
+    #[serde(skip)]
+    pub trust: Option<std::sync::Arc<crate::certpin::TrustConfig>>,
 }
 
 fn default_port() -> u16 {
@@ -323,6 +332,7 @@ impl Default for XhttpConfig {
             uplink: UplinkDataConfig::default(),
             throttle: ThrottleConfig::default(),
             obfuscation: None,
+            trust: None,
         }
     }
 }

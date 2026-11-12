@@ -153,6 +153,15 @@ pub struct DnsConfig {
     /// "0.0.0.0", "v6.nas.lan" = "fd00::10" }`
     #[serde(default)]
     pub hosts: Option<HashMap<String, String>>,
+
+    /// Persist the fake-ip table to cache.db so the same domain keeps the
+    /// same fake-ip across engine restarts and in-process reloads. Without
+    /// this a restart resets the allocation counters and wipes the mapping:
+    /// client-side DNS caches then hold fake-ips that the TUN restore path
+    /// resolves to a *different* domain — silent cross-domain misrouting.
+    /// Default true. Set to `false` for the legacy wipe-on-restart behavior.
+    #[serde(default = "default_true")]
+    pub fakeip_persist: bool,
 }
 
 impl Default for DnsConfig {
@@ -165,6 +174,7 @@ impl Default for DnsConfig {
             domain_strategy: DomainStrategy::default(),
             fakeip_filter: None,
             hosts: None,
+            fakeip_persist: true,
         }
     }
 }
@@ -239,6 +249,10 @@ pub(crate) const DEFAULT_FAKEIP_V6_RANGE: &str = "fdfe:dcba:9876::/64";
 
 fn default_fakeip_inet6_range() -> Option<String> {
     Some(DEFAULT_FAKEIP_V6_RANGE.to_string())
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Deserialize fakeip field: accept a CIDR string (enabled), `false`
@@ -336,6 +350,10 @@ struct FakeIpPool {
     /// Domain → allocated address pair, so repeated queries for the same
     /// domain return the same FakeIPs instead of burning new addresses.
     domain_map: Arc<tokio::sync::Mutex<lru::LruCache<String, FakeIpPair>>>,
+    /// Write-through persistence sink (cache.db). When set, every new
+    /// allocation is saved and LRU evictions are removed, so the same
+    /// domain keeps the same fake-ip across restarts/reloads.
+    store: Option<Arc<crate::cache::CacheStore>>,
 }
 
 /// Parse the fake-ip v6 pool CIDR. Returns the network address masked to the
@@ -397,7 +415,26 @@ impl FakeIpPool {
             domain_map: Arc::new(tokio::sync::Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(4096).unwrap(),
             ))),
+            store: None,
         })
+    }
+
+    /// Attach the persistence sink (cache.db). Called at pool construction,
+    /// before any allocation — after this, allocations write through and
+    /// evictions propagate.
+    fn with_store(mut self, store: Arc<crate::cache::CacheStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Test-only: shrink the domain LRU so eviction paths are unit-testable
+    /// without allocating 4097 domains.
+    #[cfg(test)]
+    fn with_map_capacity(mut self, cap: usize) -> Self {
+        self.domain_map = Arc::new(tokio::sync::Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(cap).unwrap(),
+        )));
+        self
     }
 
     /// True when `ip` falls within this pool's v4 CIDR range.
@@ -422,8 +459,10 @@ impl FakeIpPool {
     /// a fake-ip equal to the TUN address would be dropped by the handler's
     /// re-injection guard instead of being proxied.
     async fn allocate(&self, domain: &str) -> FakeIpPair {
-        // Check existing mapping first.
-        if let Some(pair) = self.domain_map.lock().await.get(domain).copied() {
+        // Single lock scope for the dedup check and the insert: two
+        // concurrent allocates for the same domain must not both save.
+        let mut map = self.domain_map.lock().await;
+        if let Some(pair) = map.get(domain).copied() {
             return pair;
         }
         // Allocate new addresses (both families together — AAAA often
@@ -446,8 +485,92 @@ impl FakeIpPool {
         octets[8..].copy_from_slice(&host6.to_be_bytes());
         let v6 = std::net::Ipv6Addr::from(octets);
         let pair = FakeIpPair { v4, v6 };
-        self.domain_map.lock().await.put(domain.to_string(), pair);
+        // The dedup check above ran under this same lock guard, so with a
+        // full map this insert evicts the LRU entry — it must leave the
+        // store too, or the persisted table grows without bound.
+        let evicted_domain = (map.len() >= map.cap().get())
+            .then(|| map.pop_lru())
+            .flatten()
+            .map(|(domain, _)| domain);
+        map.put(domain.to_string(), pair);
+        if let Some(store) = &self.store {
+            // Write-through: domain record (seq-prefixed for restore
+            // ordering) plus both counters, one transaction.
+            let value = format!("{n}|{v4}|{v6}");
+            store.save_fakeip(
+                domain,
+                &value,
+                self.next.load(std::sync::atomic::Ordering::Relaxed),
+                self.v6_next.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            if let Some(evicted_domain) = evicted_domain {
+                store.delete_fakeip(&evicted_domain);
+            }
+        }
         pair
+    }
+
+    /// Re-seed the pool from persisted entries so the same domain keeps the
+    /// same fake-ip across restarts and in-process reloads. Entries outside
+    /// the configured pools (the fakeip CIDR changed since the last run)
+    /// are dropped, and the counters are only restored when at least one
+    /// entry survived that check.
+    ///
+    /// Returns the accepted `(pair, domain)` pairs for reverse-cache
+    /// population. Called at pool construction, so the map lock is free —
+    /// a `try_lock` failure skips the restore instead of blocking.
+    fn restore(
+        &self, entries: Vec<(String, String)>, next4: Option<u32>,
+        next6: Option<u64>,
+    ) -> Vec<(FakeIpPair, String)> {
+        let mut parsed: Vec<(u32, String, FakeIpPair)> = entries
+            .into_iter()
+            .filter_map(|(domain, value)| {
+                // Stored record: `{v4_seq}|{v4}|{v6}` (see allocate).
+                let mut parts = value.splitn(3, '|');
+                let seq: u32 = parts.next()?.parse().ok()?;
+                let v4: std::net::Ipv4Addr = parts.next()?.parse().ok()?;
+                let v6: std::net::Ipv6Addr = parts.next()?.parse().ok()?;
+                if !self.contains_v4(v4) || !self.contains_v6(v6) {
+                    return None;
+                }
+                Some((seq, domain, FakeIpPair { v4, v6 }))
+            })
+            .collect();
+        // Oldest allocation first: when the map exceeds its capacity the
+        // LRU then keeps the newest entries, matching live behavior.
+        parsed.sort_by_key(|(seq, _, _)| *seq);
+        let mut restored = Vec::with_capacity(parsed.len());
+        match self.domain_map.try_lock() {
+            Ok(mut map) => {
+                for (_, domain, pair) in parsed {
+                    map.put(domain.clone(), pair);
+                    restored.push((pair, domain));
+                }
+            },
+            Err(_) => {
+                log::warn!(
+                    "DNS: fake-ip pool map busy, skipping persistence restore"
+                );
+                return restored;
+            },
+        }
+        if restored.is_empty() {
+            // Nothing survived validation — most likely the fakeip CIDR
+            // changed; keep the fresh-pool counters.
+            return restored;
+        }
+        // Counters are persisted alongside the entries and are modulo-safe
+        // for any value, so restore them verbatim for allocation
+        // continuity (a restored counter avoids re-issuing addresses that
+        // client DNS caches may still hold under a different domain).
+        if let Some(next4) = next4 {
+            self.next.store(next4, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(next6) = next6 {
+            self.v6_next.store(next6, std::sync::atomic::Ordering::Relaxed);
+        }
+        restored
     }
 }
 
@@ -552,6 +675,18 @@ fn fakeip_answerable_qtype(qtype: u16) -> bool {
     qtype == 1 || qtype == 28
 }
 
+/// TUN-side wiring handed to [`DnsHijack::new`] by the builder closure:
+/// the packet writer, the reverse cache the TUN handler shares, the shared
+/// shutdown token, and the optional fake-ip persistence sink.
+pub struct DnsHijackIo {
+    pub writer: TunWriter,
+    pub reverse_cache: Arc<ReverseDnsCache>,
+    pub shutdown: CancellationToken,
+    /// FakeIP persistence (cache.db) — only the first TUN inbound gets a
+    /// store (see runner.rs).
+    pub fakeip_store: Option<Arc<crate::cache::CacheStore>>,
+}
+
 /// DNS hijack handler. One instance per TUN inbound, shared by reference.
 pub struct DnsHijack {
     remote_upstreams: Vec<Upstream>,
@@ -613,10 +748,14 @@ impl DnsHijack {
 
     pub fn new(
         config: &DnsConfig, local_direct: bool, rules: Arc<Rules>,
-        registry: Arc<HashMap<String, Arc<dyn OutboundClient>>>,
-        writer: TunWriter, reverse_cache: Arc<ReverseDnsCache>,
-        shutdown: CancellationToken,
+        registry: Arc<HashMap<String, Arc<dyn OutboundClient>>>, io: DnsHijackIo,
     ) -> Result<Self, String> {
+        let DnsHijackIo {
+            writer,
+            reverse_cache,
+            shutdown,
+            fakeip_store,
+        } = io;
         // Bootstrap rule shared with the ECH config lookup
         // (dns::https_record::with_plain_bootstrap): DoH needs a plain UDP
         // resolver for its own hostname, and the same address doubles as the
@@ -695,7 +834,30 @@ impl DnsHijack {
                     .fakeip_inet6_range
                     .as_deref()
                     .unwrap_or(DEFAULT_FAKEIP_V6_RANGE);
-                Some(FakeIpPool::parse(cidr, v6_range)?)
+                let mut pool = FakeIpPool::parse(cidr, v6_range)?;
+                if let Some(store) = &fakeip_store {
+                    pool = pool.with_store(store.clone());
+                    let (entries, next4, next6) = store.load_fakeip();
+                    let restored = pool.restore(entries, next4, next6);
+                    if !restored.is_empty() {
+                        log::info!(
+                            "DNS: restored {} fake-ip mapping(s) from cache",
+                            restored.len()
+                        );
+                        // Re-seed the reverse cache so connections made with
+                        // a fake-ip that a client cached before the restart
+                        // restore to the right domain on their first packet.
+                        let rc = reverse_cache.clone();
+                        tokio::spawn(async move {
+                            for (pair, domain) in restored {
+                                rc.insert(IpAddr::V4(pair.v4), domain.clone())
+                                    .await;
+                                rc.insert(IpAddr::V6(pair.v6), domain).await;
+                            }
+                        });
+                    }
+                }
+                Some(pool)
             },
             None => None,
         };
@@ -1836,5 +1998,129 @@ mod tests {
                 "qtype={qtype} tag={tag:?}"
             );
         }
+    }
+
+    // ---- FakeIP persistence ------------------------------------------------
+
+    /// Open a fresh CacheStore on a process-unique tempdir redb file.
+    fn fakeip_test_store(tag: &str) -> (Arc<crate::cache::CacheStore>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "anywhere-fakeip-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            crate::cache::CacheStore::open(&dir.join("cache.db"), None)
+                .unwrap(),
+        );
+        (store, dir)
+    }
+
+    fn fakeip_pool(
+        store: Option<Arc<crate::cache::CacheStore>>,
+    ) -> FakeIpPool {
+        let pool = FakeIpPool::parse("198.18.0.0/15", DEFAULT_FAKEIP_V6_RANGE)
+            .unwrap();
+        match store {
+            Some(s) => pool.with_store(s),
+            None => pool,
+        }
+    }
+
+    #[tokio::test]
+    async fn fakeip_persist_roundtrip_and_counter_continuity() {
+        let (store, dir) = fakeip_test_store("roundtrip");
+        let pool = fakeip_pool(Some(store.clone()));
+        let a = pool.allocate("a.test").await;
+        let b = pool.allocate("b.test").await;
+        drop(pool);
+        drop(store);
+
+        // Restart: fresh CacheStore + fresh pool over the same file.
+        let store2 = Arc::new(
+            crate::cache::CacheStore::open(&dir.join("cache.db"), None)
+                .unwrap(),
+        );
+        let (entries, next4, next6) = store2.load_fakeip();
+        assert_eq!(entries.len(), 2, "both allocations must persist");
+        assert!(next4.is_some() && next6.is_some(), "counters persist");
+
+        let pool2 = fakeip_pool(Some(store2.clone()));
+        let restored = pool2.restore(entries, next4, next6);
+        assert_eq!(restored.len(), 2);
+
+        // Same domains → the exact same pairs as before the restart.
+        assert_eq!(pool2.allocate("a.test").await, a);
+        assert_eq!(pool2.allocate("b.test").await, b);
+
+        // Counters continued: a fresh domain gets an address no restored
+        // domain holds (no cross-domain reuse after restart).
+        let c = pool2.allocate("c.test").await;
+        assert_ne!(c.v4, a.v4);
+        assert_ne!(c.v4, b.v4);
+        assert_ne!(c.v6, a.v6);
+        assert_ne!(c.v6, b.v6);
+
+        drop(pool2);
+        drop(store2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fakeip_restore_drops_entries_after_cidr_change() {
+        let (store, dir) = fakeip_test_store("cidr-change");
+        let pool = fakeip_pool(Some(store.clone()));
+        let old = pool.allocate("a.test").await;
+        drop(pool);
+
+        // Config changed the v4 pool: every saved entry is now out of range.
+        let (entries, next4, next6) = store.load_fakeip();
+        let pool2 = FakeIpPool::parse("198.19.0.0/15", DEFAULT_FAKEIP_V6_RANGE)
+            .unwrap()
+            .with_store(store.clone());
+        let restored = pool2.restore(entries, next4, next6);
+        assert!(
+            restored.is_empty(),
+            "out-of-pool entries must be dropped, got {restored:?}"
+        );
+
+        // Fresh allocation starts from the top of the new pool...
+        let fresh = pool2.allocate("a.test").await;
+        assert!(pool2.contains_v4(fresh.v4) && pool2.contains_v6(fresh.v6));
+        assert_ne!(fresh.v4, old.v4);
+        drop(pool2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fakeip_lru_eviction_propagates_to_store() {
+        let (store, dir) = fakeip_test_store("eviction");
+        let pool = fakeip_pool(Some(store.clone())).with_map_capacity(2);
+        pool.allocate("a.test").await;
+        pool.allocate("b.test").await;
+        // Third allocation in a capacity-2 map evicts "a" — the store must
+        // drop it too or the persisted table grows without bound.
+        pool.allocate("c.test").await;
+        drop(pool);
+
+        let (entries, _, _) = store.load_fakeip();
+        let domains: Vec<&str> =
+            entries.iter().map(|(d, _)| d.as_str()).collect();
+        assert!(
+            !domains.contains(&"a.test"),
+            "evicted entry must be deleted from the store: {domains:?}"
+        );
+        assert!(domains.contains(&"b.test") && domains.contains(&"c.test"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_config_fakeip_persist_defaults_true() {
+        let cfg: DnsConfig = toml::from_str("direct = '8.8.8.8'").unwrap();
+        assert!(cfg.fakeip_persist);
     }
 }

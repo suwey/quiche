@@ -215,8 +215,14 @@ fn ca_verify(leaf: &boring::x509::X509, ssl_ref: &SslRef, sni: &str) -> Result<(
     }
 
     let mut ctx = X509StoreContext::new().map_err(|_| fail())?;
-    ctx.init(&store, leaf, &intermediates, |ctx| ctx.verify_cert())
-        .map_err(|_| fail())?;
+    // verify_cert returns Ok(bool) — Ok(false) is a failed verification,
+    // not a success (X509_verify_cert returns 0 on reject).
+    if !ctx
+        .init(&store, leaf, &intermediates, |ctx| ctx.verify_cert())
+        .map_err(|_| fail())?
+    {
+        return Err(fail());
+    }
     Ok(())
 }
 

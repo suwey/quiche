@@ -250,6 +250,7 @@ impl XmuxConnectionManager {
                 &self.config.host,
                 self.config.insecure,
                 version,
+                self.config.trust.as_deref(),
             )
             .await
             .map_err(|e| ConnError::CreateFailed(e.to_string()))?;
@@ -285,6 +286,7 @@ impl XmuxConnectionManager {
             &self.config.host,
             self.config.insecure,
             version,
+            self.config.trust.as_deref(),
         )
         .await
         .map_err(|e| ConnError::CreateFailed(e.to_string()))?;
@@ -863,4 +865,112 @@ mod tests {
             "running should be 0 after release"
         );
     }
+    #[tokio::test]
+    async fn stream_one_h2_post_has_no_transfer_encoding() {
+        // RFC 7540 §8.1.2.2: Transfer-Encoding on an H2 request is a
+        // malformation — CF/reset-on-POST regressions traced to hyper
+        // emitting it verbatim (the old "H2 strips it" assumption was
+        // wrong). The H2 stream-one POST must never carry it.
+        use std::sync::Mutex as StdMutex;
+
+        struct CapturedParts {
+            method: String,
+            path: String,
+            te: Option<String>,
+            content_type: Option<String>,
+        }
+        let captured: Arc<StdMutex<Option<CapturedParts>>> =
+            Arc::new(StdMutex::new(None));
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_for_server = captured.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = captured_for_server.clone();
+                let io = TokioIo::new(tcp);
+                let exec = TokioExecutor::new();
+                let _ = http2::Builder::new(exec)
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let captured = captured.clone();
+                            async move {
+                                *captured.lock().unwrap() = Some(CapturedParts {
+                                    method: req.method().to_string(),
+                                    path: req.uri().path().to_string(),
+                                    te: req
+                                        .headers()
+                                        .get("transfer-encoding")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string),
+                                    content_type: req
+                                        .headers()
+                                        .get("content-type")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string),
+                                });
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(bytes::Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let send_req = connect_plain_h2(addr).await;
+        let config = Arc::new(XhttpConfig {
+            host: "localhost".to_string(),
+            path: "/xhttp".to_string(),
+            mode: crate::transport::xhttp::config::XhttpMode::StreamOne,
+            // edgetunnel 系 worker 形态：不伪装 gRPC 头，避免被分进 gRPC 处理器
+            no_grpc_header: true,
+            ..Default::default()
+        });
+        let mgr = XmuxConnectionManager::new(config, &Default::default(), addr);
+        inject_connection(&mgr, send_req);
+
+        let mut session = mgr.acquire_uplink().await.unwrap();
+        let mut writer = session.uplink().await.unwrap();
+        let _ = writer.write(b"probe").await;
+
+        for _ in 0..50 {
+            if captured.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let req = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("request captured");
+        assert_eq!(req.method, "POST");
+        assert!(
+            req.path.starts_with("/xhttp"),
+            "stream-one session id rides the path: {}",
+            req.path
+        );
+        assert!(
+            req.te.is_none(),
+            "H2 POST must not carry Transfer-Encoding, got {:?}",
+            req.te
+        );
+        assert!(
+            req.content_type.is_none(),
+            "no_grpc_header=true must omit Content-Type, got {:?}",
+            req.content_type
+        );
+    }
+
+
 }
