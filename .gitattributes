@@ -1,0 +1,3 @@
+# Batch files must keep CRLF — cmd.exe misparses LF-only batch scripts
+# (line starts get truncated: 'setlocal' -> 'tlocal' etc.).
+*.bat text eol=crlf

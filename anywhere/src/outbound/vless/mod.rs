@@ -187,9 +187,16 @@ pub(crate) enum VlessStream {
 /// `features/policy/default.go` SessionDefault → Timeouts.Handshake). A
 /// pre-built transport older than half of that window is therefore already
 /// dead on the server side; `VlessPool::acquire` discards such entries and
-/// lets the replenisher rebuild. WS transports have no equivalent server
-/// contract and keep the old age-unbounded behavior.
+/// lets the replenisher rebuild.
 const REALITY_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
+
+/// WS pooled connections also go stale while parked: CDN edges
+/// (Cloudflare in particular) close idle WebSockets server-side without
+/// any in-band notification, so a parked entry reemerges as a healthy
+/// socket whose first read ends in `ws: peer closed mid-frame`. Discard
+/// entries parked longer than half of the usual ~60s edge idle window —
+/// safely below it for nginx-fronted xray (60s read timeout) too.
+const WS_POOL_MAX_IDLE: Duration = Duration::from_secs(30);
 
 /// Direct-path circuit breaker window. After one failed direct dial the leg
 /// is skipped for this long (connectcore's recovery budget, engine.go: a
@@ -261,11 +268,11 @@ impl VlessPool {
     async fn acquire(&self) -> Option<VlessStream> {
         let ttl = match self.builder {
             TransportBuilder::Reality { .. } => Some(REALITY_POOL_MAX_IDLE),
+            TransportBuilder::Ws { .. } => Some(WS_POOL_MAX_IDLE),
             // XHTTP sessions are only pooled with water_mark 0 (xmux pools
             // the underlying H2 connections itself), so this arm is
             // effectively unreachable — kept for exhaustiveness.
             TransportBuilder::Xhttp { .. } => None,
-            TransportBuilder::Ws { .. } => None,
         };
         let mut ready = self.ready.lock().await;
         while let Some((stream, born)) = ready.pop_front() {
