@@ -142,11 +142,28 @@ fn raise_fd_limit() {
     }
 }
 
+/// Windows: raise the system timer resolution to 1ms for the process
+/// lifetime. The default ~15.6ms interrupt granularity rounds every
+/// `tokio::time::sleep` up (tokio never calls timeBeginPeriod itself; only
+/// std's `Thread::sleep` does, transiently), which inflated tls-fragment
+/// inter-segment delays and dial timeouts measurably.
+#[cfg(target_os = "windows")]
+fn raise_windows_timer_resolution() {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+    }
+    // TIMERR_NOERROR == 0; nothing sane to recover — keep OS defaults.
+    unsafe { timeBeginPeriod(1) };
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Raise fd limit before any I/O starts. Most critical on macOS (launchd
     // caps soft at 256), but harmless on other Unix platforms.
     raise_fd_limit();
+    #[cfg(target_os = "windows")]
+    raise_windows_timer_resolution();
 
     let args = Args::parse();
 

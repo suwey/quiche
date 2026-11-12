@@ -1072,6 +1072,12 @@ pub fn create_tls_stream(
         builder
             .set_default_verify_paths()
             .map_err(io::Error::other)?;
+        // set_default_verify_paths probes /etc/ssl, which does not exist on
+        // Windows/Android — an empty trust store breaks verified dials.
+        // Load the platform trust store like the async path does (cached
+        // after the first call). No-op elsewhere.
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        load_platform_system_roots(&mut builder);
     }
     if let Some(trust) = trust {
         if insecure {
@@ -1221,33 +1227,69 @@ pub async fn create_tls_stream_async(
 /// then fails with CERTIFICATE_VERIFY_FAILED ("unable to get local issuer
 /// certificate"). Load the system store explicitly.
 #[cfg(target_os = "android")]
+/// conscrypt CA directories are read once and cached process-wide (file I/O
+/// over ~150 PEMs per dial is wasteful); only the cheap from_pem + add_cert
+/// stays per connection — boring's X509 is not Send, so parsed certs cannot
+/// be shared across threads.
+#[cfg(target_os = "android")]
+static ANDROID_SYSTEM_CERT_PEMS: std::sync::OnceLock<Vec<Vec<u8>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn android_system_cert_pems() -> &'static [Vec<u8>] {
+    ANDROID_SYSTEM_CERT_PEMS.get_or_init(|| {
+        let dirs = [
+            "/apex/com.android.conscrypt/cacerts", // Android 14+
+            "/system/etc/security/cacerts",        // Android 13 and older
+        ];
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut pems = Vec::new();
+            for entry in entries.flatten() {
+                if let Ok(pem) = std::fs::read(entry.path()) {
+                    pems.push(pem);
+                }
+            }
+            if !pems.is_empty() {
+                log::info!(
+                    "TLS: cached {} Android system CA certs from {dir} (one-time read)",
+                    pems.len()
+                );
+                return pems;
+            }
+        }
+        Vec::new()
+    })
+}
+
+#[cfg(target_os = "android")]
 pub(crate) fn load_android_system_roots(builder: &mut SslContextBuilder) {
-    let dirs = [
-        "/apex/com.android.conscrypt/cacerts", // Android 14+
-        "/system/etc/security/cacerts",        // Android 13 and older
-    ];
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut loaded = 0usize;
-        for entry in entries.flatten() {
-            let Ok(pem) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let Ok(cert) = boring::x509::X509::from_pem(&pem) else {
-                continue;
-            };
+    let pems = android_system_cert_pems();
+    let mut loaded = 0usize;
+    for pem in pems {
+        if let Ok(cert) = boring::x509::X509::from_pem(pem) {
             if builder.cert_store_mut().add_cert(cert).is_ok() {
                 loaded += 1;
             }
         }
-        if loaded > 0 {
-            log::info!("TLS: loaded {loaded} system CA certs from {dir}");
-            return;
-        }
     }
-    log::warn!("TLS: no Android system CA directory readable; verified TLS will fail");
+    if pems.is_empty() {
+        log::warn!("TLS: no Android system CA directory readable; verified TLS will fail");
+    } else {
+        log::debug!("TLS: added {loaded} cached Android system CA certs to trust store");
+    }
+}
+
+/// Platform trust store for targets where the classic OpenSSL default paths
+/// (/etc/ssl) do not exist: Windows CryptoAPI stores, Android conscrypt dirs.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+pub(crate) fn load_platform_system_roots(builder: &mut SslContextBuilder) {
+    #[cfg(target_os = "android")]
+    load_android_system_roots(builder);
+    #[cfg(target_os = "windows")]
+    load_windows_system_roots(builder);
 }
 
 /// Windows keeps its trusted root CAs in CryptoAPI certificate stores
@@ -1257,72 +1299,98 @@ pub(crate) fn load_android_system_roots(builder: &mut SslContextBuilder) {
 /// every verified TLS handshake then fails with CERTIFICATE_VERIFY_FAILED
 /// ("unable to get local issuer certificate"). Export the system stores
 /// into the boring context instead.
+///
+/// The CryptoAPI enumeration is slow (tens of ms contending with concurrent
+/// dials) and showed up directly in per-connection dial latency, so the DER
+/// bytes are cached process-wide. Only the cheap from_der + add_cert stays
+/// per connection — boring's X509 is not Send, so parsed certs cannot be
+/// shared across threads.
+#[cfg(target_os = "windows")]
+static WINDOWS_SYSTEM_CERT_DERS: std::sync::OnceLock<Vec<Vec<u8>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn windows_system_cert_ders() -> &'static [Vec<u8>] {
+    WINDOWS_SYSTEM_CERT_DERS.get_or_init(|| {
+        // Partial CERT_CONTEXT (cryptoapi layout); only the fields we read.
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct CertContext {
+            dw_cert_encoding_type: u32,
+            pb_cert_encoded: *mut u8,
+            cb_cert_encoded: u32,
+            p_cert_info: *mut std::ffi::c_void,
+            h_cert_store: *mut std::ffi::c_void,
+        }
+
+        #[link(name = "crypt32")]
+        unsafe extern "system" {
+            fn CertOpenSystemStoreW(
+                hprov: *mut std::ffi::c_void, sz_subsystem_protocol: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn CertEnumCertificatesInStore(
+                h_cert_store: *mut std::ffi::c_void,
+                p_prev_cert_context: *const CertContext,
+            ) -> *const CertContext;
+            fn CertCloseStore(
+                h_cert_store: *mut std::ffi::c_void, dw_flags: u32,
+            ) -> i32;
+        }
+
+        let mut ders = Vec::new();
+        // UTF-16 store names: "ROOT", "CA" (null-terminated; padded to [u16; 5]).
+        for name in [
+            [0x0052u16, 0x004F, 0x004F, 0x0054, 0x0000],
+            [0x0043u16, 0x0041, 0x0000, 0x0000, 0x0000],
+        ] {
+            let store = unsafe {
+                CertOpenSystemStoreW(std::ptr::null_mut(), name.as_ptr())
+            };
+            if store.is_null() {
+                continue;
+            }
+            let mut prev: *const CertContext = std::ptr::null();
+            // CertEnumCertificatesInStore frees the previous context on each
+            // call, so copy the DER bytes out before the next iteration.
+            loop {
+                let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
+                if ctx.is_null() {
+                    break;
+                }
+                prev = ctx;
+                let der = unsafe {
+                    std::slice::from_raw_parts(
+                        (*ctx).pb_cert_encoded,
+                        (*ctx).cb_cert_encoded as usize,
+                    )
+                };
+                ders.push(der.to_vec());
+            }
+            unsafe { CertCloseStore(store, 0) };
+        }
+        log::info!(
+            "TLS: cached {} Windows system CA certs (one-time enumeration)",
+            ders.len()
+        );
+        ders
+    })
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn load_windows_system_roots(builder: &mut SslContextBuilder) {
-    // Partial CERT_CONTEXT (cryptoapi layout); only the fields we read.
-    #[repr(C)]
-    #[allow(dead_code)]
-    struct CertContext {
-        dw_cert_encoding_type: u32,
-        pb_cert_encoded: *mut u8,
-        cb_cert_encoded: u32,
-        p_cert_info: *mut std::ffi::c_void,
-        h_cert_store: *mut std::ffi::c_void,
-    }
-
-    #[link(name = "crypt32")]
-    unsafe extern "system" {
-        fn CertOpenSystemStoreW(
-            hprov: *mut std::ffi::c_void, sz_subsystem_protocol: *const u16,
-        ) -> *mut std::ffi::c_void;
-        fn CertEnumCertificatesInStore(
-            h_cert_store: *mut std::ffi::c_void,
-            p_prev_cert_context: *const CertContext,
-        ) -> *const CertContext;
-        fn CertCloseStore(
-            h_cert_store: *mut std::ffi::c_void, dw_flags: u32,
-        ) -> i32;
-    }
-
+    let ders = windows_system_cert_ders();
     let mut loaded = 0usize;
-    // UTF-16 store names: "ROOT", "CA" (null-terminated; padded to [u16; 5]).
-    for name in [
-        [0x0052u16, 0x004F, 0x004F, 0x0054, 0x0000],
-        [0x0043u16, 0x0041, 0x0000, 0x0000, 0x0000],
-    ] {
-        let store = unsafe {
-            CertOpenSystemStoreW(std::ptr::null_mut(), name.as_ptr())
-        };
-        if store.is_null() {
-            continue;
-        }
-        let mut prev: *const CertContext = std::ptr::null();
-        // CertEnumCertificatesInStore frees the previous context on each
-        // call, so copy the DER bytes out before the next iteration.
-        loop {
-            let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
-            if ctx.is_null() {
-                break;
-            }
-            prev = ctx;
-            let der = unsafe {
-                std::slice::from_raw_parts(
-                    (*ctx).pb_cert_encoded,
-                    (*ctx).cb_cert_encoded as usize,
-                )
-            };
-            if let Ok(cert) = boring::x509::X509::from_der(der) {
-                if builder.cert_store_mut().add_cert(cert).is_ok() {
-                    loaded += 1;
-                }
+    for der in ders {
+        if let Ok(cert) = boring::x509::X509::from_der(der) {
+            if builder.cert_store_mut().add_cert(cert).is_ok() {
+                loaded += 1;
             }
         }
-        unsafe { CertCloseStore(store, 0) };
     }
-    if loaded > 0 {
-        log::info!("TLS: loaded {loaded} system CA certs from Windows cert stores");
-    } else {
+    if ders.is_empty() {
         log::warn!("TLS: no Windows system CA certs found; verified TLS will fail");
+    } else {
+        log::debug!("TLS: added {loaded} cached Windows system CA certs to trust store");
     }
 }
 
