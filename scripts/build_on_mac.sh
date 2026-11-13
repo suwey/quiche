@@ -16,6 +16,15 @@
 #   --apk                         android    debug    no       yes
 #   --all                         all 5      debug    no       yes
 #
+#   --win-crash [platform...]     windows    release  yes      no
+#     Windows-only diagnostic build: the exe ships UNSTRIPPED so crash.log
+#     module+offset frames symbolize against the deployed binary (see
+#     anywhere/src/crash_report.rs). Implies --release and --pack, and
+#     narrows to windows-x64-gnu when no platform is named. The artifact is
+#     named anywhere-v<version>-windows-x64-gnu-crash.tgz so it can never be
+#     mistaken for a daily release. Without this flag the Windows exe is
+#     stripped as before.
+#
 #   A full release upload is: --release --pack --all
 #
 # Details:
@@ -93,6 +102,7 @@ usage() {
 BUILD_APK=false
 PACK=false
 RELEASE_PROFILE=false
+WIN_CRASH=false
 # --apk means "android APK only": it turns the APK on and, when no platform was
 # named, narrows the whole run to android-arm64.
 APK_ONLY=false
@@ -100,6 +110,7 @@ SELECTED=()
 for arg in "$@"; do
     case "$arg" in
         -h|--help) usage; exit 0 ;;
+        --win-crash|win-crash) WIN_CRASH=true ;;
         --apk) BUILD_APK=true; APK_ONLY=true ;;
         # Everything in scope, APK included.
         --all) BUILD_APK=true ;;
@@ -125,6 +136,16 @@ done
 
 if [[ "$APK_ONLY" == "true" && "${#SELECTED[@]}" -eq 0 ]]; then
     SELECTED=("android-arm64")
+fi
+
+# --win-crash implies the diagnostic shape: release profile, packed, windows
+# only (unless other platforms were named explicitly).
+if [[ "$WIN_CRASH" == "true" ]]; then
+    PACK=true
+    RELEASE_PROFILE=true
+    if [[ "${#SELECTED[@]}" -eq 0 ]]; then
+        SELECTED=("windows-x64-gnu")
+    fi
 fi
 
 # Cargo profile for the selected builds. Debug keeps a small tweak off the
@@ -242,7 +263,28 @@ if wants windows-x64-gnu && [[ -n "$(command -v x86_64-w64-mingw32-gcc 2>/dev/nu
     # 140k+ symbols and mingw ld dies with "export ordinal too large"
     # (>65535). Re-add it here; host build units never receive RUSTFLAGS, so
     # the flag stays on windows-target compilations only.
-    RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--exclude-all-symbols" \
+    # Ship the Windows exe UNSTRIPPED only for --win-crash builds: crash.log
+    # reports carry module+0xrva frames (see anywhere/src/crash_report.rs)
+    # that must symbolize against the deployed exe itself. cargo's
+    # strip=true changes the mingw ld layout, so a stripped binary cannot be
+    # matched against a symbolized rebuild. Daily releases stay stripped.
+    #
+    # CARGO_PROFILE_RELEASE_STRIP is NOT part of cargo's fingerprint: after
+    # switching modes the cached exe would silently carry the previous
+    # strip state. Track the mode on disk and touch a source file to force
+    # an anywhere-only relink when it flips (deps stay cached).
+    WIN_STATE_DIR="$SCRIPT_DIR/../target/x86_64-pc-windows-gnu"
+    mkdir -p "$WIN_STATE_DIR"
+    WIN_STATE_FILE="$WIN_STATE_DIR/.win_strip_state"
+    WANT_STATE=$([[ $WIN_CRASH == true ]] && echo unstripped || echo stripped)
+    if [[ -f "$WIN_STATE_FILE" ]] && [[ "$(cat "$WIN_STATE_FILE")" != "$WANT_STATE" ]]; then
+        echo "  strip mode flipped ($WANT_STATE): forcing anywhere relink"
+        touch "$RUST_PROJECT/src/main.rs"
+    fi
+    echo "$WANT_STATE" > "$WIN_STATE_FILE"
+    STRIP_ENV=""
+    if $WIN_CRASH; then STRIP_ENV="CARGO_PROFILE_RELEASE_STRIP=false"; fi
+    env $STRIP_ENV RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--exclude-all-symbols" \
         cargo build --target x86_64-pc-windows-gnu $PROFILE_FLAG --bin anywhere
     cd "$SCRIPT_DIR/.."
     echo "  Product: target/x86_64-pc-windows-gnu/$PROFILE_DIR/anywhere.exe"
@@ -498,6 +540,14 @@ if [[ "$PACK" == "true" ]]; then
         echo "  ✅ anywhere-v${VERSION}-ui.tgz"
     else
         echo "  ⚠ UI assets not found at $UI_SRC, ui artifact skipped"
+    fi
+
+    # --win-crash: rename the windows archive so the diagnostic build can
+    # never be mistaken for a daily release.
+    if $WIN_CRASH && wants windows-x64-gnu; then
+        mv "$REL_DIR/anywhere-v${VERSION}-windows-x64-gnu.tgz" \
+           "$REL_DIR/anywhere-v${VERSION}-windows-x64-gnu-crash.tgz"
+        echo "  ✅ renamed -> anywhere-v${VERSION}-windows-x64-gnu-crash.tgz"
     fi
 
     echo ""

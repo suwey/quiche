@@ -457,7 +457,10 @@ impl TunInbound {
         let mtu = config.mtu;
         let name = &config.name;
 
-        // 1. Create TUN device.
+        // 1. Create TUN device. Stage markers bracket the wintun/driver
+        // interaction so crash.log shows whether a startup crash happened
+        // during device creation (the adapter open/create race window).
+        crate::crash_report::set_stage("tun device create started");
         #[cfg(target_os = "linux")]
         let device = {
             let mut tun_config = tun::Configuration::default();
@@ -512,6 +515,8 @@ impl TunInbound {
             let device = tun::create_as_async(&tun_config)?;
             Arc::new(device)
         };
+
+        crate::crash_report::set_stage("tun device created");
 
         // macOS: read the actual interface name assigned by the kernel.
         #[cfg(target_os = "macos")]

@@ -3,7 +3,7 @@
 
 import { log } from './state';
 import { 帧首帧标记, 帧关闭标记, WS早期数据最大字节, WS早期数据最大头长度 } from './state';
-import { 编码帧, 解码Varint, 数据转Uint8Array, 拼接字节数据, isSpeedTestSite, closeSocketQuietly } from './utils';
+import { 编码帧, 编码Varint, 解码Varint, 数据转Uint8Array, 拼接字节数据, isSpeedTestSite, closeSocketQuietly, xorKeystreamInPlace } from './utils';
 import { 解析魏烈思请求, 解码WS早期数据 } from './protocol';
 import { forwardataTCP, forwardataudp, 创建请求TCP连接器 } from './forward';
 import type { RemoteConnWrapper, 中止状态 } from './forward';
@@ -139,17 +139,16 @@ export class WebSocketSession {
 		// 加密本身（await crypto.subtle.digest）可与其他流并行。
 		// 只有最后的 serverSock.send 需要按 counter 顺序串行，所以串行链
 		// await 的是"密文 ready"这个 promise，而不是整个加密过程。
-		let ciphertextPromise: Promise<Uint8Array>;
+		let framePromise: Promise<Uint8Array>;
 		if (payload.byteLength > 0) {
 			const counter = this.发送计数器++;
-			ciphertextPromise = this.异步加密(counter, payload);
+			framePromise = this.异步加密帧(counter, payload, streamId, flags);
 		} else {
-			ciphertextPromise = Promise.resolve(payload);
+			framePromise = Promise.resolve(编码帧(streamId, flags, new Uint8Array(0)));
 		}
 
 		const 本次任务 = this.发送串行链.then(async () => {
-			const enc = await ciphertextPromise;
-			const frame = 编码帧(streamId, flags, enc);
+			const frame = await framePromise;
 			try {
 				this.serverSock.send(frame);
 				this.累计发送字节 += frame.byteLength;
@@ -184,8 +183,10 @@ export class WebSocketSession {
 		return 本次任务;
 	}
 
-	private async 异步加密(
-		counter: bigint, payload: Uint8Array,
+	// 加密直接在目标帧内完成：一次分配（帧），一次融合 XOR 写入，省掉
+	// 密文中转缓冲 + 编码帧 的两次整帧拷贝。
+	private async 异步加密帧(
+		counter: bigint, payload: Uint8Array, streamId: number, flags: number,
 	): Promise<Uint8Array> {
 		const counterBytes = new Uint8Array(8);
 		new DataView(counterBytes.buffer).setBigUint64(0, counter, true);
@@ -195,11 +196,15 @@ export class WebSocketSession {
 				new Uint8Array([...this.混淆密钥, ...counterBytes]),
 			),
 		);
-		const enc = new Uint8Array(payload.byteLength);
-		for (let i = 0; i < payload.byteLength; i++) {
-			enc[i] = payload[i] ^ hash[i % 32];
-		}
-		return enc;
+		const sid = 编码Varint(streamId);
+		const len = 编码Varint(payload.byteLength);
+		const frame = new Uint8Array(sid.length + 1 + len.length + payload.byteLength);
+		frame.set(sid, 0);
+		frame[sid.length] = flags;
+		frame.set(len, sid.length + 1);
+		frame.set(payload, sid.length + 1 + len.length);
+		xorKeystreamInPlace(frame.subarray(sid.length + 1 + len.length), hash);
+		return frame;
 	}
 
 	private 发送帧到客户端(
@@ -328,11 +333,9 @@ export class WebSocketSession {
 				new Uint8Array([...this.混淆密钥, ...counterBytes]),
 			),
 		);
-		const dec = new Uint8Array(payload.byteLength);
-		for (let i = 0; i < payload.byteLength; i++) {
-			dec[i] = payload[i] ^ hash[i % 32];
-		}
-		return dec;
+		// 原地解密：payload 是 WS 消息的子数组，密文此后无人使用，零分配。
+		xorKeystreamInPlace(payload, hash);
+		return payload;
 	}
 
 	private async 处理首帧(

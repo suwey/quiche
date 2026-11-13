@@ -64,8 +64,9 @@ export const 上行队列最大条目 = 4096;
 
 // Downlink grain packet size. 64KB halves the per-frame constant costs
 // (one SHA-256 per frame, promise/send-chain machinery, ws message count)
-// on downlink-heavy load. The XOR in 异步加密 is linear in bytes, so it does
-// NOT shrink — don't expect the CPU-limit events to vanish, only thin out.
+// on downlink-heavy load. The XOR (异步加密帧) is linear in bytes but now
+// word-wise (utils.xorKeystreamInPlace, 7.3x over the old byte loop), so
+// the CPU-limit events thin out substantially instead of only marginally.
 // Client side is size-agnostic: decode_frame is length-driven (varint +
 // zero-copy slice, no cap) and the io_loop read buffer is 256KB, so old
 // clients parse 64KB frames unchanged. Keep < 256KB.

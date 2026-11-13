@@ -165,6 +165,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     raise_windows_timer_resolution();
 
+    // Crash reporting (crash.log): SIGABRT + unhandled-exception + panic
+    // hooks. Installed before anything else so early crashes are captured.
+    anywhere::crash_report::install();
+    // Self-test: ANYWHERE_CRASH_TEST=abort|panic triggers an immediate crash
+    // right after install to validate the crash.log pipeline end to end.
+    match std::env::var("ANYWHERE_CRASH_TEST").as_deref() {
+        // abort: UCRT abort -> SIGABRT hook -> crash.log (interceptable path)
+        Ok("abort") => anywhere::crash_report::abort_via_crt(),
+        // fastfail: std::process::abort raises int 0x29 directly — no
+        // in-process hook can see it; only the OS WER dump records it.
+        Ok("fastfail") => std::process::abort(),
+        Ok("panic") => panic!("crash_report self-test panic"),
+        _ => {},
+    }
+
     let args = Args::parse();
 
     // -V: build identity (crate version + git hash, -dirty when the tree

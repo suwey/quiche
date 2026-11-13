@@ -114,6 +114,8 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    // Crash reports follow the cache dir (crash.log next to cache.db).
+    crate::crash_report::set_output_dir(&cache_dir_path);
     let db_path = cache_dir_path.join("cache.db");
     let json_dir = if cfg!(target_os = "android") {
         Some(cache_dir_path.clone())
@@ -305,6 +307,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     log::info!("Config loaded");
+    crate::crash_report::set_stage("config loaded");
     sink.emit(cache::StatusEvent::Phase(cache::EnginePhase::LoadingRules));
 
     if !tz_str.is_empty() {
@@ -401,6 +404,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
         cache::EnginePhase::StartingInbound,
     ));
     log::info!("All rules initialized");
+    crate::crash_report::set_stage("rules initialized");
 
     let mut tasks = Vec::new();
 

@@ -247,3 +247,33 @@ export function 编码帧(streamId: number, flags: number, payload: Uint8Array):
 	frame.set(payload, sid.length + 1 + len.length);
 	return frame;
 }
+
+
+/**
+ * 原地：buf[i] ^= hash[i % 32]。
+ *
+ * 处理消息子数组（byteOffset 任意）时的字级原语：头/尾最多 3 字节逐字节，
+ * 中段按内存 4 字节对齐词整词 XOR——密钥流词从 hash 按 (bodyStart+4t)%32
+ * 旋转预计算（rot[k] 按字节 LE 打包，任意偏移都成立）。零分配、零拷贝。
+ */
+export function xorKeystreamInPlace(buf: Uint8Array, hash: Uint8Array): void {
+	const n = buf.byteLength;
+	if (n === 0) return;
+	const base = buf.byteOffset;
+	const delta = (4 - (base & 3)) & 3;
+	const head = Math.min(n, delta);
+	for (let i = 0; i < head; i++) buf[i] ^= hash[i % 32];
+	if (n <= delta) return;
+	const bodyStart = delta;
+	const words = (n - bodyStart) >> 2;
+	if (words > 0) {
+		const rot = new Uint32Array(8);
+		for (let k = 0; k < 8; k++) {
+			const o = (bodyStart + 4 * k) % 32;
+			rot[k] = (hash[o]) | (hash[(o + 1) % 32] << 8) | (hash[(o + 2) % 32] << 16) | (hash[(o + 3) % 32] << 24);
+		}
+		const view = new Uint32Array(buf.buffer, base + bodyStart, words);
+		for (let t = 0; t < words; t++) view[t] ^= rot[t & 7];
+	}
+	for (let i = bodyStart + 4 * words; i < n; i++) buf[i] ^= hash[i % 32];
+}

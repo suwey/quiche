@@ -11,6 +11,7 @@ pub mod certpin;
 pub mod command;
 pub mod config;
 pub mod connection;
+pub mod crash_report;
 pub mod context;
 pub mod crypto;
 pub mod dns;
