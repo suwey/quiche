@@ -309,22 +309,27 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     let sink: cache::SharedSink = cache.clone();
     sink.emit(cache::StatusEvent::Phase(cache::EnginePhase::Starting));
 
-    // --- Stale routing cleanup (Linux + Windows) ---
-    #[cfg(target_os = "linux")]
-    {
+    // --- Stale routing cleanup (Linux + macOS + Windows) ---
+    //
+    // Only meaningful when a TUN inbound is about to install routing: a
+    // socks-only engine (the harness matrix, non-root) has no business
+    // touching netlink/iphlpapi — without root those calls just log
+    // RTNETLINK "Operation not permitted" noise, and on Windows they attempt
+    // route deletes the user cannot perform. Crash leftovers from a previous
+    // TUN run stay stale until the next TUN run sweeps them (the platform
+    // setup_routing paths clean their own prefixes anyway), which is the
+    // correct trade-off for keeping socks mode fully unprivileged.
+    if !config.inbounds_by_type("tun").is_empty() {
+        #[cfg(target_os = "linux")]
         crate::inbound::tun::cleanup_stale_routing();
-    }
 
-    #[cfg(target_os = "macos")]
-    {
+        #[cfg(target_os = "macos")]
         // A crash / SIGKILL bypasses every Drop-based cleanup: capture and
         // guard routes, the fdfe::/16 aggregate, NDP leftovers and a disabled
         // pf all survive the process. Sweep them before anything dials.
         crate::inbound::tun::cleanup_stale_routing();
-    }
 
-    #[cfg(target_os = "windows")]
-    {
+        #[cfg(target_os = "windows")]
         crate::inbound::tun::cleanup_stale_routing();
     }
 

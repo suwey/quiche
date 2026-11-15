@@ -247,23 +247,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tunnel that silently drops every packet (2026-11-16 Foker: the
     // manually-launched instance lost all v6 capture routes when the
     // scheduled one exited 38 s later; the browser then spent 17 minutes
-    // sending traffic to the physical NIC). Windows uses a named mutex,
-    // Unix an flock on a per-user lockfile. Refusing the second instance
-    // outright is simpler and safer than trying to scope route deletion
-    // per-owner.
+    // sending traffic to the physical NIC).
+    //
+    // Scope is MACHINE-WIDE on the desktop: the TUN adapter, capture routes
+    // and the ::/1 funnel are global resources, so cross-user double runs
+    // corrupt each other exactly like same-user ones. Android stays
+    // per-app-sandbox (jni.rs) — clone/profile instances have separate
+    // sandboxes and the system arbitrates the VPN itself.
     #[cfg(target_os = "windows")]
     {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
         use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::System::Threading::CreateMutexW;
+        // Machine-wide mutex via the Global\ namespace. Creating one needs
+        // SeCreateGlobalPrivilege (admins/services have it — the TUN engine
+        // runs elevated); a standard user without it falls back to the
+        // per-session Local\ namespace. Opening an existing Global mutex
+        // needs no privilege, so the standard-user instance still sees the
+        // elevated one's mutex.
         // SAFETY: CreateMutexW with a static name; the returned handle is
         // deliberately leaked so the mutex lives for the whole process —
         // the kernel releases it when the process exits.
         let handle = unsafe {
-            let name: Vec<u16> = "Local\\anywhere-engine-singleton\0"
+            let global: Vec<u16> = "Global\\anywhere-engine-singleton\0"
                 .encode_utf16()
                 .collect();
-            CreateMutexW(std::ptr::null(), 0, name.as_ptr())
+            let h = CreateMutexW(std::ptr::null(), 0, global.as_ptr());
+            if h.is_null() && GetLastError() == ERROR_ACCESS_DENIED {
+                let local: Vec<u16> = "Local\\anywhere-engine-singleton\0"
+                    .encode_utf16()
+                    .collect();
+                CreateMutexW(std::ptr::null(), 0, local.as_ptr())
+            } else {
+                h
+            }
         };
         if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS
         {
@@ -278,29 +296,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(all(unix, not(target_os = "android")))]
     {
-        let lock_path = std::env::temp_dir().join("anywhere-engine.lock");
-        if let Ok(file) = std::fs::OpenOptions::new()
+        // Machine-wide flock on /tmp (shared on macOS and Linux — do NOT use
+        // temp_dir(): macOS's is per-user, which would let two users run
+        // concurrently against one global route table).
+        //
+        // Permission trap handled: a sudo run leaves a root-owned lock file;
+        // flock only needs a READABLE fd, so the fallback opens read-only —
+        // a dead holder's lock is acquirable (file stays root-owned, the
+        // user's lock now protects it) and a live one conflicts as usual.
+        // Only a 0600 root-owned file that even read() denies refuses the
+        // start, with instructions.
+        let lock_path = std::path::PathBuf::from("/tmp/anywhere-engine.lock");
+        let rw = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(&lock_path)
-        {
-            use std::os::fd::AsRawFd;
-            let acquired = unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
-            } == 0;
-            if !acquired {
+            .read(true)
+            .open(&lock_path);
+        let open = rw.or_else(|_| {
+            std::fs::OpenOptions::new().read(true).open(&lock_path)
+        });
+        match open {
+            Ok(file) => {
+                use std::os::fd::AsRawFd;
+                let acquired = unsafe {
+                    libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                } == 0;
+                if !acquired {
+                    eprintln!(
+                        "another anywhere instance is already running (lock \
+                         held: {}) — stop it first; two engines sharing one \
+                         TUN adapter corrupt each other's routes on exit",
+                        lock_path.display()
+                    );
+                    std::process::exit(1);
+                }
+                // Deliberately leaked: the fd (and thus the flock) must live
+                // for the whole process; the kernel releases it on exit.
+                std::mem::forget(file);
+            },
+            Err(e) => {
                 eprintln!(
-                    "another anywhere instance is already running (lock \
-                     held: {}) — stop it first; two engines sharing one \
-                     TUN adapter corrupt each other's routes on exit",
+                    "cannot open the machine-wide singleton lock {} ({e}) — \
+                     stop the instance that owns it or remove the file \
+                     (sudo rm {}) before starting this one",
+                    lock_path.display(),
                     lock_path.display()
                 );
                 std::process::exit(1);
-            }
-            // Deliberately leaked: the fd (and thus the flock) must live
-            // for the whole process; the kernel releases it on exit.
-            std::mem::forget(file);
+            },
         }
     }
 

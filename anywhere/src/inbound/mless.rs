@@ -559,6 +559,21 @@ fn handle_mless_session(
                 continue;
             }
 
+            // sid=0 is the multiplexer control lane: the outbound's downlink
+            // credit frames live here. They are plaintext on the wire in BOTH
+            // directions — the client sends them straight through its
+            // transport without touching its send counter (see the outbound
+            // io_loop's credit path), and the Workers server skips them too.
+            // Decrypting one here would advance this side's receive counter
+            // without a matching client-side advance, and every later frame
+            // on the connection would decrypt to garbage from the first
+            // credit on (512 KiB of downlink). The Rust inbound has no send
+            // window yet, so the credit is parsed-and-ignored; dropping it
+            // without decrypting keeps both counters aligned.
+            if stream_id == 0 {
+                continue;
+            }
+
             if crypto.is_none() {
                 // Session handshake: the first frame authenticates the
                 // client and selects the per-user obfuscation key.
@@ -857,6 +872,52 @@ mod tests {
 
     const ALICE: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
     const BOB: &str = "23af8f9c-1e3f-4a7d-9b2e-6c5d4e3f2a1b";
+
+    #[test]
+    fn sid0_credit_frames_do_not_desync_the_inbound_recv_counter() {
+        // Wire sequence produced by the outbound's io_loop: an encrypted
+        // uplink frame, then the interleaved [downlink-credit (sid=0,
+        // FLAG_DATA, 4-byte LE, PLAINTEXT) + encrypted uplink frame] pair.
+        // The credit bypasses the client's send counter (its transport
+        // write is direct), so the inbound must skip sid=0 frames without
+        // decrypting — otherwise its recv counter shifts by one and every
+        // later frame on the connection decrypts to garbage.
+        let mut client = Obfuscation::new(ALICE);
+        let mut server = Obfuscation::new(ALICE);
+
+        let f1 = encode_frame(1, FLAG_FIRST, &client.encrypt(b"frame-one"));
+        let credit = encode_frame(0, FLAG_DATA, &65536u32.to_le_bytes());
+        let f2 = encode_frame(2, FLAG_DATA, &client.encrypt(b"frame-two"));
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&f1);
+        wire.extend_from_slice(&credit);
+        wire.extend_from_slice(&f2);
+
+        // Inbound-side decode loop (same rule as handle_mless_session):
+        // decrypt every non-sid0 non-CLOSE frame, skip the control lane.
+        let mut decoded = Vec::new();
+        let mut offset = 0;
+        while offset < wire.len() {
+            let Some((sid, flags, payload, consumed)) =
+                decode_frame(&wire[offset..])
+            else {
+                break;
+            };
+            offset += consumed;
+            if sid == 0 || flags & FLAG_CLOSE != 0 {
+                continue;
+            }
+            decoded.push(server.decrypt(payload));
+        }
+
+        assert_eq!(
+            decoded,
+            vec![b"frame-one".to_vec(), b"frame-two".to_vec()],
+            "the sid=0 credit must not shift the receive counter"
+        );
+    }
+
 
     fn users() -> Vec<MlessUser> {
         vec![

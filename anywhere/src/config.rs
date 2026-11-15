@@ -68,10 +68,14 @@ pub struct InboundConfig {
     #[serde(default = "default_true")]
     pub auto_route: bool,
 
-    /// Automatically manage routing and iptables (bypass fwmark, policy
-    /// routing, DNS REDIRECT, etc.). True for router environments. Set to
-    /// false on desktop Linux (only the TUN device is created, no ip
-    /// rule/iptables changes).
+    /// Automatically manage routing and iptables. Gate for the router-extras
+    /// layer ONLY (Linux: iptables DNS REDIRECT → loopback 1053 — the fake-ip
+    /// hijack's entry point —, TUN ACCEPT rules, WAN/LAN bypass monitoring).
+    /// The TUN capture itself (`ip rule` catch-all → table 200, fwmark bypass)
+    /// installs whenever `auto_route` is on, regardless of this flag. Keep
+    /// true (default) on desktop Linux too: without it the system resolver's
+    /// queries bypass the DNS hijack and fake-ip never engages. Set false only
+    /// when routing/firewalling is managed externally.
     #[serde(default = "default_auto_hijack")]
     pub auto_hijack: bool,
     /// When true, DNS queries from local processes (127.0.0.1) are always

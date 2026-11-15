@@ -138,6 +138,56 @@ pub extern "C" fn Java_com_anywhere_android_EngineBridge_startEngine(
 
     let config_path_str = format!("{cache_dir_str}/anywhere.toml");
 
+    // Single-instance guard: the desktop engines refuse a second instance
+    // (Windows machine-wide mutex / Unix flock on /tmp — see main.rs) because
+    // two engines sharing one TUN adapter corrupt each other's routes on
+    // exit. Android's scope stays per-app-sandbox: clone/profile instances
+    // have separate UIDs and cache dirs (no shared lockable path), and the
+    // system itself arbitrates VPN ownership across apps — a second VPN
+    // gets the "another VPN is running" dialog instead of silently
+    // replacing this one. The lock protects the REAL Android case: a
+    // second engine start in the same app process (restart races, work
+    // profile services of the same package). The lock is held for the whole
+    // app-process lifetime and survives in-process restarts
+    // (RESTART_REQUESTED → Kotlin startEngine again): the file is parked in
+    // a static, so the second startEngine call reuses the held lock instead
+    // of fighting it.
+    {
+        use std::os::fd::AsRawFd;
+        static ENGINE_LOCK: std::sync::Mutex<Option<std::fs::File>> =
+            std::sync::Mutex::new(None);
+        let mut held = ENGINE_LOCK.lock().expect("engine lock poisoned");
+        if held.is_none() {
+            let lock_path = format!("{cache_dir_str}/anywhere-engine.lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path);
+            match file {
+                Ok(file) => {
+                    let acquired = unsafe {
+                        libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                    } == 0;
+                    if !acquired {
+                        log::error!(
+                            "another engine instance holds {lock_path} — \
+                             refusing to start (stop it first; two engines \
+                             sharing one VPN corrupt each other's state)"
+                        );
+                        return 4;
+                    }
+                    *held = Some(file);
+                },
+                Err(e) => {
+                    log::warn!(
+                        "singleton lock unavailable ({e}) — proceeding without"
+                    );
+                },
+            }
+        }
+    }
+
     // Store restart callback.
     *RESTART_CALLBACK.lock() = Some((vm_for_callback, callback_ref));
 
