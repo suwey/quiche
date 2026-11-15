@@ -118,60 +118,114 @@ fn physical_iface_ipv4() -> Option<std::net::Ipv4Addr> {
     cached_macos_physical_iface().and_then(|iface| iface.ipv4)
 }
 
-/// Cached index of the physical (default-route) interface on Windows.
+/// Cached default-route interface indexes on Windows, per family.
 ///
-/// Queries the IP forwarding table for the original 0.0.0.0/0 default route
-/// (dwForwardMask == 0). The TUN's split routes (0.0.0.0/1, 128.0.0.0/1)
-/// carry a /1 mask (0x80000000), so they are excluded - we get the physical
-/// interface even after TUN routes are installed.
+/// v4 uses the legacy `GetIpForwardTable` (0.0.0.0/0 with mask 0 — the TUN's
+/// split routes carry a /1 mask and are excluded, so the physical interface
+/// is found even after TUN routes are installed). v6 has no legacy table and
+/// goes through `GetIpForwardTable2` (::/0) — needed because a v6-only host
+/// has no v4 default route at all, so the v6 index cannot fall back to the
+/// v4 lookup.
 #[cfg(target_os = "windows")]
-fn physical_iface_index() -> Option<u32> {
+fn physical_iface_index(ipv4: bool) -> Option<u32> {
     use std::sync::LazyLock;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetIpForwardTable, MIB_IPFORWARDTABLE,
+        FreeMibTable, GetIpForwardTable, GetIpForwardTable2, MIB_IPFORWARDTABLE,
+        MIB_IPFORWARD_TABLE2,
     };
+    use windows_sys::Win32::Networking::WinSock::AF_INET6;
 
-    static CACHED: LazyLock<Option<u32>> = LazyLock::new(|| unsafe {
-        let mut size: u32 = 0;
-        GetIpForwardTable(std::ptr::null_mut(), &mut size, 0);
-        if size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        let table = buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE;
-        if GetIpForwardTable(table, &mut size, 0) != 0 {
-            return None;
-        }
-        let table = &*table;
-        let entries = std::slice::from_raw_parts(
-            table.table.as_ptr(),
-            table.dwNumEntries as usize,
-        );
-        entries
-            .iter()
-            .find(|e| e.dwForwardDest == 0 && e.dwForwardMask == 0)
-            .map(|e| e.dwForwardIfIndex)
+    struct FamilyIdx {
+        v4: Option<u32>,
+        v6: Option<u32>,
+    }
+    static CACHED: LazyLock<FamilyIdx> = LazyLock::new(|| unsafe {
+        let v4 = {
+            let mut size: u32 = 0;
+            GetIpForwardTable(std::ptr::null_mut(), &mut size, 0);
+            if size == 0 {
+                None
+            } else {
+                let mut buf = vec![0u8; size as usize];
+                let table = buf.as_mut_ptr() as *mut MIB_IPFORWARDTABLE;
+                if GetIpForwardTable(table, &mut size, 0) != 0 {
+                    None
+                } else {
+                    let table = &*table;
+                    let entries = std::slice::from_raw_parts(
+                        table.table.as_ptr(),
+                        table.dwNumEntries as usize,
+                    );
+                    entries
+                        .iter()
+                        .find(|e| e.dwForwardDest == 0 && e.dwForwardMask == 0)
+                        .map(|e| e.dwForwardIfIndex)
+                }
+            }
+        };
+        let v6 = {
+            let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+            if GetIpForwardTable2(AF_INET6, &mut table) != 0 || table.is_null()
+            {
+                None
+            } else {
+                let rows = std::slice::from_raw_parts(
+                    (*table).Table.as_ptr(),
+                    (*table).NumEntries as usize,
+                );
+                let found = rows
+                    .iter()
+                    .find(|e| {
+                        e.DestinationPrefix.PrefixLength == 0
+                            && e.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte
+                                == [0u8; 16]
+                    })
+                    .map(|e| e.InterfaceIndex);
+                // The table buffer is heap-allocated by iphlpapi: release it.
+                FreeMibTable(table.cast());
+                found
+            }
+        };
+        FamilyIdx { v4, v6 }
     });
-    *CACHED
+    let cached = &*CACHED;
+    if ipv4 {
+        cached.v4
+    } else {
+        cached.v6
+    }
 }
 
 /// On Windows, set IP_UNICAST_IF (IPv4) / IPV6_UNICAST_IF (IPv6) on a raw
 /// socket so its traffic egresses via the physical interface, bypassing the
-/// TUN split routes. Best-effort: logs on failure, never returns an error.
+/// TUN split routes.
+///
+/// Failure is FATAL by design: an unbound socket follows the system routing
+/// table, and the TUN captures everything by design (`::/1` + `8000::/1` /
+/// `0.0.0.0/1` + `128.0.0.0/1`), so the packet loops back into this very
+/// process — observed on 2026-11-16 as a 43k/min self-DDoS storm when the
+/// v6 binds failed and DNS upstream sockets kept re-entering the tunnel.
 #[cfg(target_os = "windows")]
-fn set_unicast_if_raw(raw: libc::SOCKET, ipv4: bool) {
-    let Some(idx) = physical_iface_index() else {
-        return;
+fn set_unicast_if(raw: libc::SOCKET, ipv4: bool) -> io::Result<()> {
+    let Some(idx) = physical_iface_index(ipv4) else {
+        return Err(io::Error::other(format!(
+            "no default-route physical interface for {} — an unbound \
+             socket would loop back into the TUN",
+            if ipv4 { "IPv4" } else { "IPv6" }
+        )));
     };
-    let idx = idx as u32;
-    // IP_UNICAST_IF / IPV6_UNICAST_IF expect the interface index in NETWORK
-    // byte order (per MSDN). Passing host order on little-endian Windows
-    // makes the kernel read a garbled index and fail with WSAEINVAL.
-    let idx_be: u32 = idx.to_be();
+    // Byte order asymmetry between the two options (verified empirically
+    // on Windows 11: v4 net-order OK / host-order WSAEINVAL, v6 the exact
+    // inverse): IP_UNICAST_IF expects the interface index in NETWORK byte
+    // order (per MSDN), while IPV6_UNICAST_IF expects HOST byte order like
+    // RFC 3493's if_index. Passing the swapped value fails with
+    // WSAEINVAL — which silently disabled EVERY v6 outbound bind (DNS
+    // upstreams, direct v6 dials) on v6-primary tunnels.
     let ret = unsafe {
         if ipv4 {
             const IPPROTO_IP: libc::c_int = 0;
             const IP_UNICAST_IF: libc::c_int = 31;
+            let idx_be: u32 = idx.to_be();
             libc::setsockopt(
                 raw,
                 IPPROTO_IP,
@@ -186,16 +240,23 @@ fn set_unicast_if_raw(raw: libc::SOCKET, ipv4: bool) {
                 raw,
                 IPPROTO_IPV6,
                 IPV6_UNICAST_IF,
-                &idx_be as *const _ as *const libc::c_char,
+                &idx as *const _ as *const libc::c_char,
                 std::mem::size_of::<u32>() as libc::c_int,
             )
         }
     };
     if ret != 0 {
-        log::warn!("Windows: IP_UNICAST_IF failed (idx={idx})");
-    } else {
-        log::debug!("Windows: IP_UNICAST_IF set ok (idx={idx})");
+        return Err(io::Error::other(format!(
+            "{} bind failed (idx={idx}): {}",
+            if ipv4 { "IP_UNICAST_IF" } else { "IPV6_UNICAST_IF" },
+            io::Error::last_os_error()
+        )));
     }
+    log::debug!(
+        "Windows: {} set ok (idx={idx})",
+        if ipv4 { "IP_UNICAST_IF" } else { "IPV6_UNICAST_IF" }
+    );
+    Ok(())
 }
 
 /// On macOS, bind a socket to the physical interface using IP_BOUND_IF
@@ -434,7 +495,7 @@ pub async fn connect_tcp_bypass(
         )?;
 
         let ipv4 = addr.is_ipv4();
-        set_unicast_if_raw(socket.as_raw_socket() as libc::SOCKET, ipv4);
+        set_unicast_if(socket.as_raw_socket() as libc::SOCKET, ipv4)?;
 
         // Bounded connect on a cloned handle; the original retains the
         // IP_UNICAST_IF setting (duplicated sockets share the same state).
@@ -712,7 +773,7 @@ pub async fn bind_udp_bypass(
         // responses route back via the physical NIC (bypassing TUN).
         let ipv4 = bind_addr.is_ipv4();
         let socket = UdpSocket::bind(bind_addr).await?;
-        set_unicast_if_raw(socket.as_raw_socket() as libc::SOCKET, ipv4);
+        set_unicast_if(socket.as_raw_socket() as libc::SOCKET, ipv4)?;
         Ok(socket)
     }
     #[cfg(not(any(
@@ -983,10 +1044,7 @@ pub fn connect_tcp_bypass_sync(
                 .with_retries(3),
         )?;
 
-        set_unicast_if_raw(
-            socket.as_raw_socket() as libc::SOCKET,
-            addr.is_ipv4(),
-        );
+        set_unicast_if(socket.as_raw_socket() as libc::SOCKET, addr.is_ipv4())?;
 
         socket.connect_timeout(&addr.into(), SYNC_CONNECT_TIMEOUT)?;
         Ok(socket.into())

@@ -808,6 +808,12 @@ async fn io_loop(
                             }
                         };
                         let frame = encode_frame(stream_id, flags, &encrypted);
+                        log::trace!(
+                            "mless: [slot {slot}] send stream#{stream_id} \
+                             flags={:#x} payload={}B",
+                            flags,
+                            payload.len(),
+                        );
                         if let Err(e) = uplink.write(&frame).await {
                             log::warn!(
                                 "mless: [slot {slot}] transport write error: {e}"
@@ -815,6 +821,11 @@ async fn io_loop(
                             m.on_disconnect();
                             return;
                         }
+                        log::trace!(
+                            "mless: [slot {slot}] sent stream#{stream_id} \
+                             ({frame_len}B on wire)",
+                            frame_len = frame.len(),
+                        );
                         // Confirms the dial request actually reached the
                         // transport. Without this, a stream that never gets
                         // answered is ambiguous between "the request stalled in
@@ -910,6 +921,9 @@ async fn io_loop(
                         if let Some(delta) = credit.take() {
                             let frame =
                                 encode_frame(0, FLAG_DATA, &delta.to_le_bytes());
+                            log::trace!(
+                                "mless: [slot {slot}] credit {delta}B sent"
+                            );
                             if let Err(e) = uplink.write(&frame).await {
                                 log::warn!(
                                     "mless: [slot {slot}] transport write error \

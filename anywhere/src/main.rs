@@ -240,6 +240,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Single-instance guard (all platforms): two engines share the tun0
+    // adapter (same LUID => same ifindex on Windows), so the first
+    // instance's exit-cleanup deletes the second instance's capture/DNS
+    // routes by prefix — the survivor keeps running with a black-hole
+    // tunnel that silently drops every packet (2026-11-16 Foker: the
+    // manually-launched instance lost all v6 capture routes when the
+    // scheduled one exited 38 s later; the browser then spent 17 minutes
+    // sending traffic to the physical NIC). Windows uses a named mutex,
+    // Unix an flock on a per-user lockfile. Refusing the second instance
+    // outright is simpler and safer than trying to scope route deletion
+    // per-owner.
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        // SAFETY: CreateMutexW with a static name; the returned handle is
+        // deliberately leaked so the mutex lives for the whole process —
+        // the kernel releases it when the process exits.
+        let handle = unsafe {
+            let name: Vec<u16> = "Local\\anywhere-engine-singleton\0"
+                .encode_utf16()
+                .collect();
+            CreateMutexW(std::ptr::null(), 0, name.as_ptr())
+        };
+        if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS
+        {
+            eprintln!(
+                "another anywhere instance is already running — stop it \
+                 first (UI stop button, tray icon, or its console window); \
+                 two engines sharing one TUN adapter corrupt each other's \
+                 routes on exit"
+            );
+            std::process::exit(1);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let lock_path = std::env::temp_dir().join("anywhere-engine.lock");
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+        {
+            use std::os::fd::AsRawFd;
+            let acquired = unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+            } == 0;
+            if !acquired {
+                eprintln!(
+                    "another anywhere instance is already running (lock \
+                     held: {}) — stop it first; two engines sharing one \
+                     TUN adapter corrupt each other's routes on exit",
+                    lock_path.display()
+                );
+                std::process::exit(1);
+            }
+            // Deliberately leaked: the fd (and thus the flock) must live
+            // for the whole process; the kernel releases it on exit.
+            std::mem::forget(file);
+        }
+    }
+
     let opts = RunOptions {
         config_path: Some(args.config.clone()),
         config_content: None,

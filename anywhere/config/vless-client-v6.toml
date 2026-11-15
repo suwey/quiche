@@ -7,6 +7,8 @@ fakeip = "198.18.0.0/15"
 # fake-ip v6 池：AAAA 应答来源。默认 fdfe:dcba:9876::/64，与 addr6 同段时
 # ::1 保留给 TUN 自身，分配从 ::2 开始。窄前缀（最小 /126）可配，分配循环使用。
 fakeip_inet6_range = "fdfe:dcba:9876::/64"
+# v6 only模式下direct默认会自动切换为v6地址
+# direct = ["fd00:1986::53"]
 # 真解析/fake-ip 应答策略：
 #   prefer_ipv4（默认）  AAAA 照常应答，客户端 Happy Eyeballs 自行优先 v4
 #   prefer_ipv6          DoH 引导解析 AAAA 优先
@@ -18,7 +20,7 @@ fakeip_inet6_range = "fdfe:dcba:9876::/64"
 [[inbounds]]
 type = "tun"
 tag = "tun-in"
-# v4 侧地址（默认 10.0.0.1/24）。
+# v4 侧地址（默认 10.0.0.1/24）。此处配置为v6地址即为v6 only模式
 addr = "10.0.0.1/24"
 # 双栈开关：配置 addr6 后 TUN 额外获得 v6 地址并接管 ::/1 + 8000::/1，
 # fake-ip AAAA 开始应答 v6 fake。不配（默认）则 v4-only，

@@ -23,3 +23,7 @@ anywhere/harness/config/report-*.html
 
 # ZCode session workspace
 .zcode/
+
+# anywhere engine runtime artifacts + local wrangler dev secrets
+anywhere/deploy/hermes/engine_status.json
+anywhere/deploy/hermes/.dev.vars

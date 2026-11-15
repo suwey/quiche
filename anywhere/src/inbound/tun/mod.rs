@@ -184,7 +184,24 @@ impl TunConfig {
         // interface's v6 address; otherwise an explicit `addr6` adds a
         // second (dual-stack) address to a v4-primary tunnel.
         let (v6_addr, v6_prefix) = match addr {
-            IpAddr::V6(v6) => (Some(v6), mask_len),
+            IpAddr::V6(v6) => {
+                // addr6 only means anything on a v4-primary tunnel; on a
+                // v6-primary one it is dead config. Warn instead of letting
+                // the user believe it did something ("" is the explicit-off
+                // sentinel and stays silent).
+                if cfg
+                    .addr6
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    log::warn!(
+                        "tun: addr6 '{}' ignored — addr is already IPv6, \
+                         so this is a v6-primary tunnel",
+                        cfg.addr6.as_deref().unwrap_or_default()
+                    );
+                }
+                (Some(v6), mask_len)
+            },
             IpAddr::V4(_) => match cfg.addr6.as_deref() {
                 None | Some("") => (None, 64),
                 Some(cidr) => {
@@ -195,6 +212,16 @@ impl TunConfig {
                              fdfe:dcba:9876::1/64"
                                 .to_string()
                         })?;
+                    // Family-specific error: a v4 literal here is a common
+                    // mix-up and std's "invalid IP address syntax" doesn't
+                    // say which family addr6 wants.
+                    if v6_s.trim().parse::<std::net::Ipv4Addr>().is_ok() {
+                        return Err(format!(
+                            "invalid addr6: '{v6_s}' is an IPv4 address — \
+                             addr6 must be an IPv6 CIDR like \
+                             fdfe:dcba:9876::1/64"
+                        ));
+                    }
                     let v6: Ipv6Addr = v6_s
                         .trim()
                         .parse()
@@ -1448,6 +1475,33 @@ mod tests {
                 "{bad} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn tun_addr6_rejects_v4_literal_with_family_specific_error() {
+        // The classic mix-up — addr6 fed a v4 CIDR — must say which family
+        // was wrong, not std's generic "invalid IP address syntax".
+        let err = TunConfig::from_inbound_config(
+            &toml::from_str::<crate::config::InboundConfig>(
+                "type = \"tun\"\naddr6 = \"10.0.0.1/24\"",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("IPv4 address"), "{err}");
+    }
+
+    #[test]
+    fn tun_addr6_on_v6_primary_tunnel_is_ignored_not_fatal() {
+        // addr already IPv6 → v6-primary; addr6 is dead config there (a
+        // startup warn fires, parsing stays green with addr's own values).
+        let cfg = tun_config_from(
+            "type = \"tun\"\naddr = \"fd00::1/64\"\naddr6 = \
+             \"fdfe:dcba:9876::1/64\"",
+        );
+        assert_eq!(cfg.addr, IpAddr::V6("fd00::1".parse().unwrap()));
+        assert_eq!(cfg.v6_addr, Some("fd00::1".parse::<Ipv6Addr>().unwrap()));
+        assert_eq!(cfg.v6_prefix, 64);
     }
 
     #[tokio::test]

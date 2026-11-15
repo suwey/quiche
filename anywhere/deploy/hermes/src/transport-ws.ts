@@ -82,7 +82,7 @@ export class WebSocketSession {
 		const data = 数据转Uint8Array(
 			message as ArrayBuffer | ArrayBufferView | Uint8Array,
 		);
-		this.处理传入帧(data).catch(() => {});
+		this.处理传入帧序列(data).catch(() => {});
 	}
 
 	/** 处理 WebSocket 关闭（由 Worker 的 close 事件监听调用）。 */
@@ -473,24 +473,49 @@ export class WebSocketSession {
 		}
 	}
 
-	private async 处理传入帧(data: Uint8Array): Promise<void> {
-		if (data.byteLength === 0) return;
-		let 流ID: number;
-		let flags: number;
-		let payload: Uint8Array;
-		try {
-			const r1 = 解码Varint(data, 0);
-			流ID = r1.value;
-			const sidLen = r1.bytesRead;
-			flags = data[sidLen];
-			const r2 = 解码Varint(data, sidLen + 1);
-			const payloadLen = r2.value;
-			const payloadStart = sidLen + 1 + r2.bytesRead;
-			payload = data.subarray(payloadStart, payloadStart + payloadLen);
-		} catch {
-			return;
+	/** 循环解帧一条 WebSocket 消息。
+	 *
+	 * workerd 会把相邻的 send() 合并进一条 WebSocket 消息——客户端 io_loop
+	 * 对下行早已做了同样的循环解帧（"循环解帧，严格边界"），服务端的上行入帧
+	 * 却是单帧假设：合并消息里第一帧之后的所有帧被静默丢弃，且接收混淆计数器
+	 * 不再前进，该 slot 后续所有帧解密成乱码。实测（2026-11-16 Foker）表现
+	 * 为每条代理流精确停在源站 TLS 握手飞行包（~4.9KB）——浏览器的
+	 * Finished+HTTP 请求上行永远到不了源站，间歇性复发（帧合并与否取决于
+	 * 边缘时序）。逐帧解析直到消息耗尽；每帧同步调用处理单帧，保证解密计数
+	 * 器按发送顺序分配。半帧（消息边界已损坏）丢弃剩余并记日志——不推进计数
+	 * 器，与旧行为一致但留下诊断痕迹。 */
+	private async 处理传入帧序列(data: Uint8Array): Promise<void> {
+		let offset = 0;
+		while (offset < data.byteLength) {
+			let 流ID: number;
+			let flags: number;
+			let payload: Uint8Array;
+			let consumed: number;
+			try {
+				const r1 = 解码Varint(data, offset);
+				const sidLen = r1.bytesRead;
+				flags = data[offset + sidLen];
+				const r2 = 解码Varint(data, offset + sidLen + 1);
+				const payloadLen = r2.value;
+				const payloadStart = offset + sidLen + 1 + r2.bytesRead;
+				if (payloadStart + payloadLen > data.byteLength) {
+					log(
+						`[传入帧] 消息尾 ${data.byteLength - offset}B 为不完整帧，丢弃剩余`,
+					);
+					return;
+				}
+				流ID = r1.value;
+				payload = data.subarray(payloadStart, payloadStart + payloadLen);
+				consumed = payloadStart + payloadLen;
+			} catch {
+				return;
+			}
+			this.处理单帧(流ID, flags, payload);
+			offset = consumed;
 		}
+	}
 
+	private 处理单帧(流ID: number, flags: number, payload: Uint8Array): void {
 		this.重置空闲超时();
 		if (流ID === 0) {
 			// 下行 credit 帧：sid=0 载荷在两侧都不参与混淆计数器（客户端明文

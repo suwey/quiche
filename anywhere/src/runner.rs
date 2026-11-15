@@ -398,10 +398,17 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
             .map(|ip| std::net::SocketAddr::new(ip, 53))
             .collect();
         if v.is_empty() {
-            v.push(std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5)),
-                53,
-            ));
+            // Family-scoped fallback mirrors effective_direct's default
+            // pairs: a v6-primary tunnel cannot reach the v4 default
+            // resolver, so its DoH-only/no-plain configs fall back to v6.
+            let ip: std::net::IpAddr = if crate::dns::tun_v4_plane(&config) {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5))
+            } else {
+                // Alibaba public v6 resolver, same pair default_direct_v6()
+                // leads with.
+                "2400:3200::1".parse().expect("literal")
+            };
+            v.push(std::net::SocketAddr::new(ip, 53));
         }
         v
     };

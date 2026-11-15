@@ -284,6 +284,22 @@ fn default_direct_v6() -> Vec<String> {
     vec!["2400:3200::1".to_string(), "2402:4e00::".to_string()]
 }
 
+/// True when every entry in `raw` is provably IPv4-only reachable: a plain
+/// v4 literal, or a DoH URL whose host is a v4 literal. Domain hosts are
+/// "unknown" (bootstrap resolution may still land on v6), so any unknown or
+/// unparseable entry makes this false — the caller's warning only fires on
+/// configs that cannot work, not on ones that merely look suspicious.
+fn upstreams_all_v4(raw: &[String]) -> bool {
+    !raw.is_empty()
+        && raw.iter().all(|s| match parse_upstream(s) {
+            Ok(Upstream::Plain(d)) => matches!(d.address, Address::Ipv4(_)),
+            Ok(Upstream::Doh { host, .. }) => {
+                host.parse::<std::net::Ipv4Addr>().is_ok()
+            },
+            Err(_) => false,
+        })
+}
+
 /// Mode-scoped effective direct upstreams.
 ///
 /// `v4_plane` is the tunnel's v4 capability (`tun.addr` carries a v4 CIDR).
@@ -293,13 +309,29 @@ fn default_direct_v6() -> Vec<String> {
 /// engine's bypass sockets time out against them, observed in the field),
 /// so public v6 resolvers are the correct defaults there.
 pub fn effective_direct(config: &DnsConfig, v4_plane: bool) -> Vec<String> {
-    config.direct.clone().unwrap_or_else(|| {
-        if v4_plane {
-            default_direct()
-        } else {
-            default_direct_v6()
-        }
-    })
+    match config.direct.clone() {
+        Some(entries) => {
+            // Explicit entries always win, but the v4-only-on-v6-primary
+            // combination is unreachable, not merely suboptimal — flag it
+            // at every startup instead of failing later as query timeouts.
+            if !v4_plane && upstreams_all_v4(&entries) {
+                log::warn!(
+                    "dns: v6-primary tunnel (tun.addr is IPv6) with \
+                     v4-only direct upstream(s) {entries:?} — these are \
+                     unreachable here; configure IPv6 upstreams or remove \
+                     [dns].direct to get the v6 defaults"
+                );
+            }
+            entries
+        },
+        None => {
+            if v4_plane {
+                default_direct()
+            } else {
+                default_direct_v6()
+            }
+        },
+    }
 }
 
 /// Whether the config's first TUN inbound is a v6-primary tunnel (its
@@ -2154,6 +2186,43 @@ mod tests {
             effective_direct(&cfg, false),
             vec!["223.5.5.5", "2400:3200::1"]
         );
+    }
+
+    #[test]
+    fn upstreams_all_v4_flags_only_provable_v4_configs() {
+        assert!(upstreams_all_v4(&[
+            "223.5.5.5".to_string(),
+            "114.114.114.114:53".to_string()
+        ]));
+        // A DoH URL with a v4-literal host is equally unreachable on a
+        // v6-primary tunnel.
+        assert!(upstreams_all_v4(&["https://223.5.5.5/dns-query".to_string()]));
+
+        // A single domain-host DoH or v6 entry leaves the config unjudged —
+        // bootstrap resolution may still land on v6.
+        assert!(!upstreams_all_v4(&["https://dns.alidns.com/dns-query"
+            .to_string()]));
+        assert!(!upstreams_all_v4(&[
+            "223.5.5.5".to_string(),
+            "2400:3200::1".to_string()
+        ]));
+
+        // Empty and unparseable entries never warn (errors surface
+        // elsewhere); the warn only fires on provable misconfigurations.
+        assert!(!upstreams_all_v4(&[]));
+        assert!(!upstreams_all_v4(&["tls://dns.example.com".to_string()]));
+    }
+
+    #[test]
+    fn effective_direct_warns_but_still_honors_explicit_v4_on_v6_primary() {
+        // The v4-on-v6-primary combination logs a startup warning but the
+        // explicit entries still win — behavior stays family-agnostic user
+        // intent, the warn is advisory.
+        let toml = "direct = [\"223.5.5.5\"]";
+        let cfg: DnsConfig = toml::from_str(toml).unwrap();
+        assert_eq!(effective_direct(&cfg, false), vec!["223.5.5.5"]);
+        // Same entries on a v4 plane stay silent and unchanged.
+        assert_eq!(effective_direct(&cfg, true), vec!["223.5.5.5"]);
     }
 
     #[test]
