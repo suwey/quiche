@@ -13,28 +13,21 @@
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
-use tun::AsyncDevice;
+use crate::inbound::tun::TunDevice;
 
 /// Open a TUN device from a raw file descriptor provided by Android
 /// VpnService.establish().
 ///
-/// Uses the `tun` crate's `Configuration::raw_fd()` API which is supported
-/// on Linux/Android. The fd ownership is transferred to the device; by
-/// default it will be closed when the device is dropped.
-pub fn create_tun_from_fd(fd: RawFd) -> Result<AsyncDevice, std::io::Error> {
-    let mut tun_config = tun::Configuration::default();
-    tun_config.raw_fd(fd);
-    // Do NOT close the fd on drop — VpnService owns the ParcelFileDescriptor
-    // and will close it when the VPN is torn down.
-    tun_config.close_fd_on_drop(false);
-    tun_config.up();
-
-    let device = tun::create_as_async(&tun_config).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("tun create failed: {e}"),
-        )
-    })?;
+/// Uses tun_rs's `BorrowedAsyncDevice::borrow_raw`, which wraps the fd in an
+/// async device WITHOUT taking ownership — the fd is never closed on drop.
+/// VpnService owns the ParcelFileDescriptor and closes it when the VPN is
+/// torn down.
+///
+/// SAFETY: the caller (JNI layer) guarantees `fd` is a valid, open TUN
+/// file descriptor that outlives the returned device and is not closed by
+/// anyone else while it is in use.
+pub fn create_tun_from_fd(fd: RawFd) -> Result<TunDevice, std::io::Error> {
+    let device = unsafe { tun_rs::BorrowedAsyncDevice::borrow_raw(fd) }?;
 
     log::info!("TUN device opened from fd={}", fd);
 

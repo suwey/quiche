@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tun::AsyncDevice;
+use crate::inbound::tun::TunDevice;
 
 use crate::dns::DnsHijack;
 use crate::inbound::Address;
@@ -111,11 +111,11 @@ impl UdpSessionTable {
 /// Shared TUN writer for use by the handler and UDP relays.
 #[derive(Clone)]
 pub struct TunWriter {
-    inner: Arc<AsyncDevice>,
+    inner: Arc<TunDevice>,
 }
 
 impl TunWriter {
-    pub fn new(device: Arc<AsyncDevice>) -> Self {
+    pub fn new(device: Arc<TunDevice>) -> Self {
         Self { inner: device }
     }
 
@@ -174,7 +174,7 @@ impl TunAddrs {
 /// All `tun.send()` calls go through a dedicated writer task so the
 /// reader never blocks.
 pub async fn run_tun_handler(
-    tun: Arc<AsyncDevice>, addrs: TunAddrs, nat: Arc<Mutex<TCPNat>>,
+    tun: Arc<TunDevice>, addrs: TunAddrs, nat: Arc<Mutex<TCPNat>>,
     listener_port: u16, ctx: TunRelayCtx, shutdown: CancellationToken,
 ) {
     let writer = TunWriter::new(tun.clone());
@@ -273,6 +273,28 @@ pub async fn run_tun_handler(
                         }
                     }
                 }
+                // v4-only tunnel + leak-guard capture: reject v6 UDP with
+                // ICMPv6 no-route instead of relaying it — a v6 relay here
+                // would send clients after destinations the tunnel cannot
+                // carry (direct v6 UDP cannot even bind). Deliberately
+                // placed after the UDP/53 hijack above so v6 DNS is still
+                // hijacked. No ICMP for multicast/link-local destinations.
+                if addrs.v6.is_none()
+                    && meta.src_ip.is_ipv6()
+                    && !is_non_routable(meta.dst_ip)
+                {
+                    if let Some(raw) = packet::build_icmpv6_unreachable_ipv6(
+                        &buf[..meta.total_len],
+                    ) {
+                        if let Err(e) = writer.write(&raw).await {
+                            log::debug!(
+                                "TUN write error (icmpv6 no-route): {e}"
+                            );
+                        }
+                    }
+                    continue;
+                }
+
                 let dropped = handle_udp_packet(
                     &buf[..n],
                     &meta,
@@ -316,7 +338,7 @@ pub async fn run_tun_handler(
 /// Handle a TCP packet: apply NAT (forward) or un-NAT (reverse).
 async fn handle_tcp_packet(
     buf: &mut [u8], meta: &IpPacketMeta, addrs: &TunAddrs, listener_port: u16,
-    nat: &Arc<Mutex<TCPNat>>, tun: &AsyncDevice,
+    nat: &Arc<Mutex<TCPNat>>, tun: &TunDevice,
 ) {
     // Extract TCP flags for diagnostic logging.
     let tcp_flags = if meta.l4_offset + 14 <= meta.total_len {
@@ -485,6 +507,20 @@ async fn handle_tcp_packet(
     // through TUN). Missing for a family the tunnel doesn't carry — e.g. a
     // v6 packet arriving on a v4-only tunnel — which drops the packet.
     let Some(tun_next) = addrs.next_hop_for(meta.src_ip) else {
+        // A v6 packet on a v4-only tunnel is the leak-guard capture case
+        // (Windows/Android guard routes steer ::/1+8000::/1 into the TUN
+        // when `tun.addr6` is unset): reject with ICMPv6 no-route so the
+        // client falls back to v4 immediately instead of timing out.
+        if addrs.v6.is_none()
+            && meta.src_ip.is_ipv6()
+            && !is_non_routable(meta.dst_ip)
+            && let Some(raw) = packet::build_icmpv6_unreachable_ipv6(
+                &buf[..meta.total_len],
+            )
+            && let Err(e) = tun.send(&raw).await
+        {
+            log::debug!("TUN write error (icmpv6 no-route): {e}");
+        }
         log::debug!(
             "TUN TCP FWD [{tcp_flags}] {src}:{sp} -> {dst}:{dp} - dropped (no local address for family)",
             src = meta.src_ip,
@@ -705,7 +741,7 @@ fn next_addr_v4(addr: Ipv4Addr) -> Ipv4Addr {
 }
 
 /// Get the next address in the subnet (tun_addr + 1) for IPv6.
-fn next_addr_v6(addr: Ipv6Addr) -> Ipv6Addr {
+pub(crate) fn next_addr_v6(addr: Ipv6Addr) -> Ipv6Addr {
     let octets = addr.octets();
     let mut new_octets = octets;
     // Add 1 to the last byte.

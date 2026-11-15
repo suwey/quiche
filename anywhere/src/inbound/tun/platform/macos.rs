@@ -19,18 +19,36 @@ const ROUTE_ECHO_SUPPRESSION: Duration = Duration::from_secs(10);
 /// for a dual-stack tunnel — reject routes when the tunnel is v4-only,
 /// regular TUN routes when the tunnel has a v6 address.
 const V6_GUARD_ROUTES: [&str; 2] = ["::/1", "8000::/1"];
+
+/// The project's ULA aggregate (`fdfe::/16`): covers the fake-ip v6 pool
+/// default (`fdfe:dcba:9876::/64`), the v6-primary DNS address
+/// (`fdfe:dcba:9876::2`) and the guard ULA (`fdfe:dcba:9877::1`). A /16
+/// gateway route to the TUN beats macOS's interface-scoped `::/1` clone on
+/// every physical interface (longer prefix wins) — without it the scoped
+/// clone captures in-subnet fake-ips/DNS and NDP-hangs them (utun has no
+/// NDP). Custom `addr6`/`fakeip_inet6_range` values outside `fdfe::/16`
+/// need their own route; the shipped defaults are all inside.
+const V6_PROJECT_ROUTE: &str = "fdfe::/16";
 static RECENT_ROUTE_COMMAND_PIDS: std::sync::Mutex<Vec<(u32, Instant)>> =
     std::sync::Mutex::new(Vec::new());
 static NETWORK_DIAGNOSTICS_LAST: std::sync::Mutex<Option<Instant>> =
     std::sync::Mutex::new(None);
 
 /// `route` arguments (without the `route` binary and operation prefix) for
-/// the v6 split-default pair via `tun_v6` — the TUN's own v6 address, which
-/// plays the gateway role because utun is point-to-point. Shared by
-/// setup / reconcile / cleanup so the add and delete shapes stay symmetric;
-/// unit tests pin the exact arguments. Callers prepend the family flag
-/// (`-inet6`) plus the operation (`-n add` / `-n delete`), mirroring the
-/// proven leak-guard command shape.
+/// the v6 split-default pair as **gateway routes**:
+/// `route -n add -inet6 ::/1 <tun_v6>` — the TUN's own v6 address plays the
+/// gateway role (utun is point-to-point). Shared by setup / reconcile /
+/// cleanup so the add and delete shapes stay symmetric; unit tests pin the
+/// exact arguments. Callers prepend the family flag (`-inet6`) plus the
+/// operation (`-n add` / `-n delete` / `-n replace`).
+///
+/// Why a gateway and not `-interface`: interface routes carry RTF_CLONING,
+/// and macOS clones from them at lookup time — observed in the field as a
+/// `fdfe:dcba:9876::/64 → en0` clone (the default interface wins the clone)
+/// that outranked the `::/1` capture route itself and swallowed every
+/// fake-ip v6 / DNS packet. A gateway route is not cloning: lookups keep
+/// matching `::/1` and the packet is handed to the utun gateway. The DAD
+/// window right after the address add is covered by reconcile retries.
 fn v6_split_route_args(tun_v6: &str) -> Vec<Vec<String>> {
     V6_GUARD_ROUTES
         .iter()
@@ -122,7 +140,7 @@ impl MacosTunManager {
     }
 
     /// Set the tunnel's IPv6 address (`tun.addr6`). When set, the TUN
-    /// interface gets the address as an inet6 alias in `setup_interface`
+    /// interface gets the address via tun_rs (`add_address_v6` ioctl)
     /// and `::/1` + `8000::/1` point at the TUN instead of the leak guard's
     /// reject routes.
     pub fn set_v6_addr(&mut self, v6: Option<Ipv6Addr>, prefix: u8) {
@@ -138,27 +156,45 @@ impl MacosTunManager {
         }
     }
 
-    /// Install the IPv6 leak-guard reject routes.
+    /// Install the IPv6 leak-guard capture routes.
     ///
     /// `::/1` and `8000::/1` cover the whole v6 space; per-interface link-local
     /// routes (fe80::/64) are more specific and keep working, so NDP, mDNS and
     /// other local v6 services are unaffected.
+    ///
+    /// Shape: direct interface routes (`-interface utunX`), same as the
+    /// dual-stack capture routes — the earlier `-reject` shape is rejected
+    /// by the kernel with EINVAL (`::` alone is the unspecified address and
+    /// a gateway-less reject route is not acceptable), which left the guard
+    /// silently absent. Packets captured by these routes reach the TUN
+    /// handler, which answers them with a synthesized ICMPv6 no-route — the
+    /// same capture-into-TUN mechanism Windows and Android use.
     fn install_v6_guard_routes(&mut self) {
-        for dest in V6_GUARD_ROUTES {
-            if let Err(e) =
-                run_route_cmd(&["-n", "add", "-inet6", dest, "-reject"])
-            {
+        let mut any_failed = false;
+        // Gateway: the guard-only ULA that TunInbound::new put on the TUN
+        // (an address-less interface cannot carry AF_INET6 routes at all).
+        let guard_gw = crate::inbound::tun::V6_GUARD_TUN_ADDR.to_string();
+        for args in v6_split_route_args(&guard_gw) {
+            if let Err(e) = run_route_args(&["-n", "add", "-inet6"], &args) {
+                any_failed = true;
                 log::warn!(
-                    "macOS v6 leak guard: add {dest} reject failed: {e}"
+                    "macOS v6 leak guard: add {:?} failed: {e}",
+                    args.join(" ")
                 );
             }
         }
-        self.v6_guard_installed = true;
-        log::warn!(
-            "macOS v6 leak guard: reject routes installed (::/1 + 8000::/1) — \
-             the physical network has global IPv6 but the tunnel is IPv4-only, \
-             so IPv6 is contained to prevent leaks"
-        );
+        self.v6_guard_installed = !any_failed;
+        if any_failed {
+            log::warn!("macOS v6 leak guard: capture routes incomplete — \
+             v6 may leak until the next reconcile");
+        } else {
+            log::warn!(
+                "macOS v6 leak guard: capture routes installed (::/1 + 8000::/1 \
+                 → TUN, handler answers ICMPv6 no-route) — the physical network \
+                 has global IPv6 but the tunnel is IPv4-only, so IPv6 is \
+                 contained to prevent leaks"
+            );
+        }
     }
 
     /// Remove the IPv6 leak-guard reject routes (cleanup, or the physical
@@ -174,34 +210,11 @@ impl MacosTunManager {
         log::info!("macOS v6 leak guard: reject routes removed");
     }
 
-    /// Set up the TUN interface address and MTU.
-    /// The `tun` crate already configures the (v4) address/netmask on
-    /// creation (via `set_alias`), so the v4 part is a no-op. A dual-stack
-    /// tunnel additionally needs the IPv6 alias: without it the v6 split
-    /// routes in `setup_routing` would have no on-link gateway. Re-adding an
-    /// existing alias errors ("File exists") — tolerated so restarts and the
-    /// route watcher stay idempotent.
-    pub fn setup_interface(&self) -> Result<(), String> {
-        log::info!(
-            "macOS TUN interface {} configured at {}",
-            self.iface_name,
-            self.tun_addr
-        );
-        if let Some(v6) = self.v6_addr
-            && let Err(e) = run_ifconfig_cmd(&[
-                &self.iface_name,
-                "inet6",
-                &format!("{}/{}", v6, self.v6_prefix),
-                "alias",
-            ])
-        {
-            log::info!(
-                "macOS TUN inet6 alias {v6}/{:}: {e} (may already exist)",
-                self.v6_prefix
-            );
-        }
-        Ok(())
-    }
+    /// Interface addressing is fully handled by tun_rs at creation time
+    /// (v4 via the builder's SIOCAIFADDR, v6 via `add_address_v6`'s
+    /// siocaifaddr_in6 ioctl — see `TunInbound::new`), so there is no
+    /// setup_interface step anymore; this manager only owns routing,
+    /// DNS and the leak guard.
 
     /// Install routes to capture traffic via the TUN interface.
     ///
@@ -252,10 +265,19 @@ impl MacosTunManager {
             for args in v6_split_route_args(&v6_str) {
                 run_route_args(&["-n", "add", "-inet6"], &args)?;
             }
+            // Project ULA aggregate (fdfe::/16 → TUN): out-ranks the
+            // interface-scoped `::/1` clones macOS keeps on every physical
+            // interface, which would otherwise NDP-hang the fake-ip v6 pool
+            // and the v6-primary DNS address (utun has no NDP).
+            run_route_args(
+                &["-n", "add", "-inet6"],
+                &[V6_PROJECT_ROUTE.to_string(), v6_str.clone()],
+            )?;
             self.v6_routes_installed = true;
             log::info!(
-                "macOS TUN v6 split routes installed ({} + 8000::/1 via {v6})",
-                V6_GUARD_ROUTES[0]
+                "macOS TUN v6 split routes installed ({} + 8000::/1 + {} via {v6})",
+                V6_GUARD_ROUTES[0],
+                V6_PROJECT_ROUTE
             );
         } else if self.ipv6_leak_guard && physical_iface_global_v6() {
             self.install_v6_guard_routes();
@@ -422,8 +444,28 @@ impl MacosTunManager {
         // Using 223.5.5.5 and 114.114.114.114 (Alibaba DNS) as they are
         // fast public resolvers in China. The actual resolution is handled
         // by anywhere's DNS engine (direct upstream), not these IPs directly.
+        // The DNS addresses must route through the TUN to be intercepted by
+        // the handler (dst_port 53, family-agnostic), so they are scoped to
+        // the tunnel's family: a v4 tunnel uses public v4 IPs; a v6-primary
+        // tunnel (NO v4 capture routes) uses the TUN's gateway-style v6
+        // next address — otherwise DNS queries bypass the hijack entirely
+        // and fake-ip never comes up on that mode.
+        let dns_servers: Vec<String> = match self.tun_addr {
+            IpAddr::V6(v6) => vec![
+                crate::inbound::tun::next_addr_v6(v6).to_string(),
+            ],
+            IpAddr::V4(_) => vec![
+                "223.5.5.5".to_string(),
+                "114.114.114.114".to_string(),
+            ],
+        };
+        let dns_log = dns_servers.join(", ");
         let set_dns_result = Command::new("networksetup")
-            .args(["-setdnsservers", &service, "223.5.5.5", "114.114.114.114"])
+            .args(
+                ["-setdnsservers", &service]
+                    .into_iter()
+                    .chain(dns_servers.iter().map(String::as_str)),
+            )
             .output();
         let set_dns_success = set_dns_result
             .as_ref()
@@ -434,7 +476,7 @@ impl MacosTunManager {
             log::warn!("DNS hijack: failed to set system DNS servers");
         }
         log::info!(
-            "DNS hijack: system DNS set to 223.5.5.5, 114.114.114.114 (was {:?})",
+            "DNS hijack: system DNS set to {dns_log} (was {:?})",
             original_dns
         );
 
@@ -758,6 +800,10 @@ impl MacosTunManager {
                         let _ =
                             run_route_args(&["-n", "delete", "-inet6"], &args);
                     }
+                    let _ = run_route_args(
+                        &["-n", "delete", "-inet6"],
+                        &[V6_PROJECT_ROUTE.to_string(), v6.to_string()],
+                    );
                 }
                 self.v6_routes_installed = false;
             }
@@ -890,6 +936,14 @@ impl MacosTunManager {
                 if replace_route_args(&args, "-inet6").is_err() {
                     return false;
                 }
+            }
+            if replace_route_args(
+                &[V6_PROJECT_ROUTE.to_string(), v6.to_string()],
+                "-inet6",
+            )
+            .is_err()
+            {
+                return false;
             }
         }
 
@@ -1214,21 +1268,6 @@ fn replace_route_args(route_args: &[String], family: &str) -> Result<(), String>
     replace_route(&refs)
 }
 
-/// Run an `ifconfig` command, returning an error on non-zero exit.
-/// Same posix_spawn rationale as [`run_route_cmd`].
-fn run_ifconfig_cmd(args: &[&str]) -> Result<(), String> {
-    log::debug!("ifconfig {}", args.join(" "));
-    let status =
-        Command::new("ifconfig").args(args).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!(
-            "ifconfig {} failed (exit {})",
-            args.join(" "),
-            status.code().unwrap_or(-1)
-        ));
-    }
-    Ok(())
-}
 
 fn recreate_scoped_route(route_args: &[&str]) -> Result<(), String> {
     let mut delete_args = vec!["-n", "delete"];
@@ -1459,6 +1498,44 @@ fn get_default_gateway() -> Option<IpAddr> {
     None
 }
 
+/// Sweep leftovers from a crashed / SIGKILLed run (the Drop-based cleanup
+/// never ran): capture/guard routes, the fdfe::/16 aggregate, NDP entries
+/// for the project ULA range, and a pf ruleset that may still hold the DNS
+/// rdr. DNS restore is NOT possible here (the original servers are process
+/// state) — the system keeps the public resolvers anywhere set, which start
+/// working again once the dead rdr is disabled.
+pub fn cleanup_stale_routing() {
+    for dest in V6_GUARD_ROUTES {
+        let _ = run_route_cmd(&["-n", "delete", "-inet6", dest]);
+    }
+    let _ = run_route_cmd(&["-n", "delete", "-inet6", V6_PROJECT_ROUTE]);
+
+    // NDP leftovers for the project ULA range: failed resolutions leave
+    // HOST routes (/128) that outrank every prefix route and survive the
+    // process.
+    let ndp_out = Command::new("ndp").arg("-an").output();
+    if let Ok(out) = ndp_out {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if !line.contains("fdfe") {
+                continue;
+            }
+            let Some(entry) = line.split_whitespace().next() else {
+                continue;
+            };
+            let _ = Command::new("ndp").args(["-d", entry]).status();
+        }
+    }
+
+    // anywhere enabled pf with `-E` for the DNS rdr; after a crash the rdr
+    // points port-53 queries at a listener that no longer exists, which
+    // breaks ALL system DNS. Disabling is the lesser residue (anywhere's
+    // own ruleset dies with it; unrelated pf rulesets should re-enable).
+    let _ = run_pfctl_cmd(&["-d"]);
+
+    log::info!("macOS: stale TUN routes / NDP / pf cleaned up");
+}
+
 #[cfg(test)]
 mod tests {
     use super::ifconfig_output_has_global_v6;
@@ -1472,8 +1549,10 @@ mod tests {
         let args = v6_split_route_args("fdfe:dcba:9876::1");
         assert_eq!(args.len(), 2);
 
-        // Same destinations as the leak guard, but as TUN capture: each is
-        // `dest gateway` (utun plays the gateway role, point-to-point).
+        // Same destinations as the leak guard, but as gateway routes: the
+        // TUN's own /128 address plays the point-to-point gateway. Gateway
+        // routes do not CLONE (an `-interface` route cloned a /64 -> en0 in
+        // the field and swallowed every fake-ip v6 packet).
         assert_eq!(
             args[0],
             vec!["::/1".to_string(), "fdfe:dcba:9876::1".to_string()]

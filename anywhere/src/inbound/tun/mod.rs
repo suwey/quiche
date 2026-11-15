@@ -10,11 +10,36 @@ pub(crate) mod platform;
 pub mod reverse_dns;
 
 pub use handler::TunWriter;
+pub(crate) use handler::next_addr_v6;
 
 #[cfg(target_os = "linux")]
 pub use platform::linux::cleanup_stale_routing;
+#[cfg(target_os = "macos")]
+pub use platform::macos::cleanup_stale_routing;
 #[cfg(target_os = "windows")]
 pub use platform::windows::cleanup_stale_routing;
+
+/// Guard-only ULA address configured on a v4-only macOS TUN so the
+/// `-interface` v6 capture routes can be installed (an address-less
+/// interface cannot carry AF_INET6 routes — ENETUNREACH). Deliberately in a
+/// different /64 than the fake-ip pool (`fdfe:dcba:9876::/64`) and than the
+/// guard DNS address, so nothing collides with on-link /128 semantics. See
+/// `TunInbound::new` (macOS address block) and `macos.rs` guard routes.
+pub(crate) const V6_GUARD_TUN_ADDR: std::net::Ipv6Addr = std::net::Ipv6Addr::new(
+    0xfdfe, 0xdcba, 0x9877, 0, 0, 0, 0, 1,
+);
+
+/// The async TUN device type shared across the handler, writer and session
+/// tasks. Android borrows VpnService's file descriptor
+/// (`BorrowedAsyncDevice` does not close it on drop — VpnService owns it);
+/// desktop platforms own the device created by the tun_rs builder.
+/// Both variants Deref to `tun_rs::AsyncDevice`, so `recv`/`send` and the
+/// address-management methods work identically.
+#[cfg(target_os = "android")]
+pub type TunDevice = tun_rs::BorrowedAsyncDevice<'static>;
+#[cfg(not(target_os = "android"))]
+pub type TunDevice = tun_rs::AsyncDevice;
+
 
 #[cfg(target_os = "android")]
 pub use platform::android::create_tun_from_fd;
@@ -461,17 +486,30 @@ impl TunInbound {
         // interaction so crash.log shows whether a startup crash happened
         // during device creation (the adapter open/create race window).
         crate::crash_report::set_stage("tun device create started");
+        // Device creation via tun_rs. A v6-primary tunnel (tun.addr = a v6
+        // CIDR) creates the device without a v4 address — tun_rs configures
+        // IPv6 natively on every platform (macOS siocaifaddr_in6, Windows
+        // CreateUnicastIpAddressEntry, Linux siocsifaddr_in6), so the
+        // placeholder-address workaround the old `tun` crate forced on us
+        // (its setters panic on IPv6) is retired.
+        //
+        // macOS platform parameters (via `.with`):
+        //   - associate_route(false): we install and manage all routes
+        //     ourselves (setup_routing); the default true would race with it.
+        //   - packet_information(false): tun_rs strips the 4-byte AF header
+        //     by default — the OPPOSITE polarity of the old crate's
+        //     `packet_information(true)`. Explicit for defensive clarity:
+        //     our packet.rs classifies raw IP packets.
         #[cfg(target_os = "linux")]
         let device = {
-            let mut tun_config = tun::Configuration::default();
-            tun_config
-                .address(addr)
-                .netmask(mask_to_ipv4_addr(mask_len))
+            let mut builder = tun_rs::DeviceBuilder::new()
                 .mtu(mtu)
-                .tun_name(name.as_str())
-                .up();
-            let device = tun::create_as_async(&tun_config)?;
-            Arc::new(device)
+                .name(name.as_str())
+                .enable(true);
+            if addr.is_ipv4() {
+                builder = builder.ipv4(addr, mask_len, None::<std::net::IpAddr>);
+            }
+            Arc::new(builder.build_async()?)
         };
 
         #[cfg(target_os = "android")]
@@ -482,38 +520,30 @@ impl TunInbound {
         };
 
         #[cfg(target_os = "macos")]
-        let (device, _actual_name) = {
-            let mut tun_config = tun::Configuration::default();
-            tun_config
-                .address(addr)
-                .netmask(mask_to_ipv4_addr(mask_len))
-                .mtu(mtu)
-                .up();
-            // macOS: tun crate handles utun creation + PI stripping.
-            // enable_routing is false because we manage routes ourselves.
-            tun_config.platform_config(|p| {
-                p.packet_information(true);
-                p.enable_routing(false);
-            });
+        let device = {
+            let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu).enable(true);
+            if addr.is_ipv4() {
+                builder = builder.ipv4(addr, mask_len, None::<std::net::IpAddr>);
+            }
             // Do NOT set tun_name on macOS — the kernel assigns utunN
-            // automatically. Requesting "tun0" fails with invalid device name.
-            let device = tun::create_as_async(&tun_config)?;
-            (Arc::new(device), String::new()) // actual name resolved below
+            // automatically; the real name is read from the device below.
+            builder = builder.with(|b| {
+                b.associate_route(false);
+                b.packet_information(false);
+            });
+            Arc::new(builder.build_async()?)
         };
 
         #[cfg(target_os = "windows")]
         let device = {
-            let mut tun_config = tun::Configuration::default();
-            tun_config
-                .address(addr)
-                .netmask(mask_to_ipv4_addr(mask_len))
-                .mtu(mtu)
-                .up();
-            // Wintun adapter: the `tun` crate loads wintun.dll from the
-            // working directory (override via platform_config.wintun_file).
-            // The adapter is identified by GUID, not the configured name.
-            let device = tun::create_as_async(&tun_config)?;
-            Arc::new(device)
+            let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu).enable(true);
+            if addr.is_ipv4() {
+                builder = builder.ipv4(addr, mask_len, None::<std::net::IpAddr>);
+            }
+            // Wintun adapter: tun_rs loads wintun.dll from the working
+            // directory (`.wintun_file()` overrides), matching the previous
+            // deployment layout.
+            Arc::new(builder.build_async()?)
         };
 
         crate::crash_report::set_stage("tun device created");
@@ -521,16 +551,16 @@ impl TunInbound {
         // macOS: read the actual interface name assigned by the kernel.
         #[cfg(target_os = "macos")]
         let name = {
-            // The tun crate doesn't expose the fd/name directly, so we
-            // find the utun interface by matching our TUN address.
-            match find_utun_by_addr(addr) {
-                Some(n) => {
+            // tun_rs exposes the kernel-assigned utunN directly — no
+            // address-based reverse discovery needed.
+            match device.name() {
+                Ok(n) => {
                     log::info!("macOS TUN: kernel assigned interface {n}");
                     n
                 },
-                None => {
+                Err(e) => {
                     log::warn!(
-                        "macOS TUN: could not determine interface name, using configured '{name}'"
+                        "macOS TUN: device.name() failed: {e}, using configured '{name}'"
                     );
                     name.clone()
                 },
@@ -560,20 +590,70 @@ impl TunInbound {
 
         log::info!("TUN device {name} created at {addr}");
 
-        // IPv6 data-plane address. Windows has no v6 wiring in this phase —
-        // keep its behavior strictly v4-only.
+        // IPv6 data-plane address. All platforms share the same semantics:
+        // `tun.addr6` set → dual-stack data plane; unset → v4-only with the
+        // leak guard covering the physical v6 (windows.rs / linux.rs /
+        // ProxyVpnService.kt).
         #[cfg(target_os = "windows")]
-        let v6_addr: Option<Ipv6Addr> = {
-            if config.v6_addr.is_some() {
-                log::warn!(
-                    "tun: addr6 is set but the Windows data plane is v4-only \
-                     in this phase — ignoring it"
-                );
-            }
-            None
-        };
+        let v6_addr: Option<Ipv6Addr> = config.v6_addr;
         #[cfg(not(target_os = "windows"))]
         let v6_addr = config.v6_addr;
+
+        // Configure the v6 address (the `addr6` secondary, or the
+        // v6-primary address itself) natively via tun_rs — macOS ioctl,
+        // Windows iphlpapi — replacing the former ifconfig subprocess and
+        // hand-written FFI. Warn-only: a failed add surfaces at the v6
+        // listener bind, which has its own DAD-aware retry. Linux keeps its
+        // rtnetlink path in setup_interface.
+        //
+        // macOS keeps the interface address at /128: with any wider subnet
+        // the kernel generates an on-link connected route for it and treats
+        // every in-subnet destination (fake-ip v6, the guard DNS address)
+        // as a neighbour to be NDP-resolved — utun has no NDP, so those
+        // packets die silently. With /128 the only connected route is the
+        // interface's own address; everything else falls to the ::/1 +
+        // 8000::/1 capture routes into the TUN. (Linux/Windows keep the
+        // configured prefix: their tun devices deliver on-link packets
+        // without neighbour resolution.)
+        #[cfg(target_os = "macos")]
+        {
+            const MACOS_V6_PREFIX: u8 = 128;
+            if let Some(v6) = v6_addr
+                && let Err(e) = device.add_address_v6(v6, MACOS_V6_PREFIX)
+            {
+                log::warn!(
+                    "TUN v6 address add {v6}/128 failed: {e} — the v6 listener \
+                     bind will fail without it"
+                );
+            }
+            // v4-only + leak guard: give the TUN a guard-only ULA address
+            // (/128, outside the fake-ip pool). macOS cannot install the
+            // ::/1 + 8000::/1 `-interface` capture routes on an interface
+            // without a v6 address (ENETUNREACH — both the `-reject` and
+            // gateway shapes fail as well), and the captured packets reach
+            // the handler, which answers ICMPv6 no-route. Linux/Windows use
+            // different guard mechanics (unreachable routes / VpnService).
+            if v6_addr.is_none()
+                && config.ipv6_leak_guard
+                && config.auto_route
+                && let Err(e) = device.add_address_v6(V6_GUARD_TUN_ADDR, 128)
+            {
+                log::warn!(
+                    "TUN guard v6 address add {V6_GUARD_TUN_ADDR}/128 failed: \
+                     {e} — the v6 leak guard routes will not install"
+                );
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(v6) = v6_addr
+            && let Err(e) = device.add_address_v6(v6, config.v6_prefix)
+        {
+            log::warn!(
+                "TUN v6 address add {v6}/{} failed: {e} — the v6 listener \
+                 bind will fail without it",
+                config.v6_prefix
+            );
+        }
 
         // 2. Initialize NAT table.
         let nat = Arc::new(Mutex::new(TCPNat::new(TUN_TCP_NAT_TIMEOUT)));
@@ -632,6 +712,7 @@ impl TunInbound {
                 monitor_wan_ifaces,
                 bypass_lan_ifaces,
             );
+            mgr.set_ipv6_leak_guard(config.ipv6_leak_guard);
 
             if let Err(e) = mgr.setup_interface().await {
                 log::warn!(
@@ -655,6 +736,33 @@ impl TunInbound {
                 }
             }
             let mgr = Arc::new(std::sync::Mutex::new(mgr));
+            if config.auto_route {
+                // v4-only leak-guard poll watcher (10 s, same as Windows):
+                // re-evaluate the guard when the physical interfaces gain or
+                // lose a global v6 address mid-session. Linux has no route
+                // monitor equivalent wired up; the `ip -o -6 addr` probe is
+                // cheap enough for a poll.
+                let watcher_mgr = mgr.clone();
+                let watcher_shutdown = shutdown.clone();
+                tun_handles.push(tokio::spawn(async move {
+                    let mut tick =
+                        tokio::time::interval(std::time::Duration::from_secs(10));
+                    tick.set_missed_tick_behavior(
+                        tokio::time::MissedTickBehavior::Delay,
+                    );
+                    loop {
+                        tokio::select! {
+                            _ = watcher_shutdown.cancelled() => break,
+                            _ = tick.tick() => {
+                                let mut m = watcher_mgr.lock().expect(
+                                    "Linux TUN manager mutex poisoned",
+                                );
+                                m.reconcile_v6_guard();
+                            },
+                        }
+                    }
+                }));
+            }
             TunGuard { _inner: Some(mgr) }
         };
 
@@ -665,6 +773,9 @@ impl TunInbound {
         };
 
         // macOS: manage routes + DNS hijack via shell commands.
+        // (Interface addressing is fully handled by tun_rs at creation
+        // time — v4 via the builder, v6 via add_address_v6 above — so
+        // there is no setup_interface step left here.)
         #[cfg(target_os = "macos")]
         let guard = {
             let mut mgr =
@@ -672,10 +783,6 @@ impl TunInbound {
             mgr.set_fakeip_enabled(config.fakeip_enabled);
             mgr.set_ipv6_leak_guard(config.ipv6_leak_guard);
             mgr.set_v6_addr(v6_addr, config.v6_prefix);
-
-            if let Err(e) = mgr.setup_interface() {
-                log::warn!("Failed to setup TUN interface: {e}");
-            }
 
             if config.auto_route
                 && let Err(e) =
@@ -708,13 +815,13 @@ impl TunInbound {
 
         // Windows: routes via iphlpapi; DNS relies on the TUN :53 port
         // interception, so the system resolver is never modified.
+        // (Interface addressing is fully handled by tun_rs at creation
+        // time — v4 via the builder, v6 via add_address_v6 above.)
         #[cfg(target_os = "windows")]
         let guard = {
             let mut mgr = WindowsTunManager::new(name.clone(), addr);
-
-            if let Err(e) = mgr.setup_interface() {
-                log::warn!("Failed to setup TUN interface: {e}");
-            }
+            mgr.set_ipv6_leak_guard(config.ipv6_leak_guard);
+            mgr.set_v6_addr(v6_addr, config.v6_prefix);
 
             if config.auto_route {
                 if let Err(e) = mgr.setup_routing(&config.bypass_ips) {
@@ -728,9 +835,36 @@ impl TunInbound {
                 }
             }
 
-            TunGuard {
-                _inner: Some(Arc::new(std::sync::Mutex::new(mgr))),
+            let mgr = Arc::new(std::sync::Mutex::new(mgr));
+            if config.auto_route {
+                // Leak-guard poll watcher: the physical interface can gain
+                // or lose a global v6 address mid-session (router RA after
+                // tunnel start, Wi-Fi roam). A 10 s poll re-evaluates the
+                // guard state machine; the iphlpapi calls are quick enough
+                // that no event-driven FFI is needed (macOS uses a real
+                // route monitor, `mod.rs` watcher above).
+                let watcher_mgr = mgr.clone();
+                let watcher_shutdown = shutdown.clone();
+                tun_handles.push(tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+                    tick.set_missed_tick_behavior(
+                        tokio::time::MissedTickBehavior::Delay,
+                    );
+                    loop {
+                        tokio::select! {
+                            _ = watcher_shutdown.cancelled() => break,
+                            _ = tick.tick() => {
+                                let mut m = watcher_mgr.lock().expect(
+                                    "Windows TUN manager mutex poisoned",
+                                );
+                                m.reconcile_v6_guard();
+                            },
+                        }
+                    }
+                }));
             }
+
+            TunGuard { _inner: Some(mgr) }
         };
 
         #[cfg(not(any(
@@ -749,12 +883,11 @@ impl TunInbound {
         // Both families must share ONE port: the TCP NAT rewrites every
         // connection's destination port to `listener_port`, so the reverse
         // path (src_port == listener_port) works regardless of family.
-        let listener =
-            tokio::net::TcpListener::bind(SocketAddr::new(addr, 0)).await?;
+        let listener = bind_with_dad_retry(SocketAddr::new(addr, 0)).await?;
         let listener_port = listener.local_addr()?.port();
         let listener_v6 = match (addr, v6_addr) {
             (IpAddr::V4(_), Some(v6)) => {
-                let l = tokio::net::TcpListener::bind(SocketAddr::new(
+                let l = bind_with_dad_retry(SocketAddr::new(
                     IpAddr::V6(v6),
                     listener_port,
                 ))
@@ -1193,6 +1326,30 @@ fn ip_to_addr(ip: std::net::IpAddr) -> Address {
     target_os = "macos",
     target_os = "windows"
 ))]
+/// Bind a TCP listener, retrying briefly on `EADDRNOTAVAIL`. A freshly
+/// configured IPv6 interface address may still be in DAD (tentative) state
+/// — macOS reports that as "Can't assign requested address" for a second
+/// or two after an address add.
+async fn bind_with_dad_retry(
+    sa: SocketAddr,
+) -> std::io::Result<tokio::net::TcpListener> {
+    for attempt in 0..6 {
+        match tokio::net::TcpListener::bind(sa).await {
+            Ok(l) => return Ok(l),
+            Err(e) if attempt < 5 => {
+                log::debug!(
+                    "TUN listener bind {sa} attempt {} failed: {e} \
+                     (DAD pending?) — retrying",
+                    attempt + 1
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
 #[allow(dead_code)]
 fn mask_to_ipv4_addr(len: u8) -> Ipv4Addr {
     let bits = if len >= 32 {
@@ -1205,50 +1362,6 @@ fn mask_to_ipv4_addr(len: u8) -> Ipv4Addr {
 
 /// Find the utun interface name that has the given address configured.
 /// On macOS, the kernel assigns utunN names automatically; we need to
-/// discover which one was created.
-#[cfg(target_os = "macos")]
-fn find_utun_by_addr(addr: std::net::IpAddr) -> Option<String> {
-    // Use `route -n get <addr>` to find the interface. This is more reliable
-    // than parsing ifconfig output, which may have timing issues.
-    let output = std::process::Command::new("route")
-        .args(["-n", "get", &addr.to_string()])
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    log::info!(
-        "find_utun_by_addr: route -n get {} -> {}",
-        addr,
-        stdout.trim()
-    );
-    for line in stdout.lines() {
-        let line = line.trim();
-        if let Some(iface) = line.strip_prefix("interface:") {
-            let iface = iface.trim();
-            if !iface.is_empty() {
-                return Some(iface.to_string());
-            }
-        }
-    }
-    // Fallback: parse ifconfig for any interface with this address.
-    let output = std::process::Command::new("ifconfig").output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let addr_str = addr.to_string();
-    let mut current_iface: Option<String> = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim_start();
-        if !line.starts_with([' ', '\t']) {
-            if let Some(name) = trimmed.strip_suffix(':') {
-                current_iface = Some(name.to_string());
-            }
-        } else if let Some(ref iface) = current_iface
-            && (trimmed.starts_with("inet ") || trimmed.starts_with("inet6 "))
-                && trimmed.contains(&addr_str)
-            {
-                return Some(iface.clone());
-            }
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {

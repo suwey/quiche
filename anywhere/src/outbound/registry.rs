@@ -412,6 +412,11 @@ impl OutboundRegistry {
             std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
         > = Arc::new(std::sync::Mutex::new(Vec::new()));
 
+        // Mode-scoped direct upstreams for ECH/HTTPS bootstrap: a v6-primary
+        // tunnel must bootstrap via public v6 resolvers (the v4 ones are
+        // unreachable from the bypass sockets).
+        let dns_direct_effective =
+            crate::dns::effective_direct(&config.dns, crate::dns::tun_v4_plane(config));
         for cfg in config
             .outbounds
             .iter()
@@ -420,7 +425,7 @@ impl OutboundRegistry {
             let tag = Self::tag(cfg)?.to_string();
             match Self::construct_outbound(
                 cfg,
-                &config.dns.direct,
+                &dns_direct_effective,
                 tls_fragment.clone(),
                 &test_loop_handles,
             )
@@ -443,6 +448,11 @@ impl OutboundRegistry {
         // probe (fault recovery), instead of vanishing until the next
         // engine restart.
         let dns_direct = config.dns.direct.clone();
+        // Mode-scoped direct upstreams for ECH/HTTPS bootstrap: a v6-primary
+        // tunnel must bootstrap via public v6 resolvers (the v4 ones are
+        // unreachable from the bypass sockets).
+        let dns_direct_effective =
+            crate::dns::effective_direct(&config.dns, crate::dns::tun_v4_plane(config));
         for cfg in config
             .outbounds
             .iter()
@@ -452,7 +462,7 @@ impl OutboundRegistry {
             clients.entry(tag).or_insert_with(|| {
                 Arc::new(DeferredOutboundClient::new(
                     cfg.clone(),
-                    dns_direct.clone(),
+                    dns_direct_effective.clone(),
                     tls_fragment.clone(),
                     Arc::clone(&test_loop_handles),
                 )) as Arc<dyn OutboundClient>

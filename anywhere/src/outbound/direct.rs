@@ -17,6 +17,7 @@ use crate::obfuscation::fragment::AsyncFragmentStream;
 use crate::outbound::OutboundClient;
 use crate::outbound::common::bind_udp_bypass;
 use crate::outbound::common::connect_tcp_bypass;
+use crate::outbound::common::wildcard_bind_addr_for;
 use crate::relay::PacketRelay;
 use crate::relay::StreamRelay;
 use crate::relay::TcpRelay;
@@ -178,10 +179,9 @@ impl OutboundClient for DirectOutboundClient {
     async fn dial_udp(
         &self, initial_dest: &Destination,
     ) -> Result<Box<dyn PacketRelay>, Box<dyn std::error::Error>> {
-        let bind_addr: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-        let socket = bind_udp_bypass(bind_addr).await?;
-        // connect() the socket to the target so the kernel only accepts
-        // packets from that peer — prevents UDP reflection attacks.
+        // Resolve the peer first so the bind matches its address family —
+        // an AF_INET socket cannot connect() to a v6 peer, so binding
+        // "0.0.0.0:0" unconditionally made every direct v6 UDP dial fail.
         let peer_addr: std::net::SocketAddr =
             if let Some(ip) = initial_dest.resolved_ip {
                 std::net::SocketAddr::new(ip, initial_dest.port)
@@ -207,6 +207,10 @@ impl OutboundClient for DirectOutboundClient {
                     },
                 }
             };
+        let bind_addr = wildcard_bind_addr_for(peer_addr);
+        let socket = bind_udp_bypass(bind_addr).await?;
+        // connect() the socket to the target so the kernel only accepts
+        // packets from that peer — prevents UDP reflection attacks.
         socket.connect(peer_addr).await?;
         log::debug!("direct udp connected to {peer_addr}");
         Ok(Box::new(DirectUdpRelay::new(

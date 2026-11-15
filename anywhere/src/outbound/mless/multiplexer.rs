@@ -224,6 +224,17 @@ pub struct MlessMultiplexer {
     /// close; that echo names a stream we already tore down, so it must not
     /// feed the rejection detector.
     self_closed_recent: Mutex<VecDeque<u64>>,
+    /// When the oldest still-unanswered dial was written, `Some`; `None` when
+    /// every dial on this tunnel has been answered. A dial is "answered" by
+    /// its first downlink DATA (response head); CLOSE (either side) removes it
+    /// from the table. The pool keepalive watches this age: on a
+    /// per-connection congestion collapse (2026-11-16 Foker: two video-pumped
+    /// tunnels starved dials for 30-78 s while every other slot answered in
+    /// 0-3 s) the multiplexer looks perfectly alive — no EOF, no decrypt
+    /// error — and the streak-based retire only trips after the browser
+    /// itself times out at 30 s per stream. A dial-age watchdog recycles the
+    /// tunnel while the collapse is still young.
+    pub(crate) pending_dial_since: Mutex<Option<Instant>>,
 }
 
 /// Dials on one tunnel that go unanswered back to back before it is recycled.
@@ -300,6 +311,7 @@ impl MlessMultiplexer {
             disconnect_signal,
             unanswered_recent: Mutex::new(VecDeque::new()),
             self_closed_recent: Mutex::new(VecDeque::new()),
+            pending_dial_since: Mutex::new(None),
         });
 
         log::debug!("mless: [slot {slot}] spawning async io_loop...");
@@ -343,7 +355,32 @@ impl MlessMultiplexer {
                 inner.streams.len(),
             );
         }
+        self.note_pending_dial();
         Some((stream_id, rx))
+    }
+
+    /// Track the oldest unanswered dial for the pool watchdog. Every dial
+    /// starts unanswered; the timestamp sticks until the stream table holds
+    /// no unanswered entry (see `refresh_pending_dial`).
+    fn note_pending_dial(&self) {
+        let mut since = self.pending_dial_since.lock();
+        if since.is_none() {
+            *since = Some(Instant::now());
+        }
+    }
+
+    /// Recompute the pending-dial age from the live stream table: keep the
+    /// timestamp only while some stream still waits for its response head.
+    /// Called whenever a dial gets answered (first downlink DATA) or leaves
+    /// the table (close from either side).
+    fn refresh_pending_dial(&self, inner: &MlessMultiplexerInner) {
+        let mut since = self.pending_dial_since.lock();
+        if since.is_none() {
+            return;
+        }
+        if !inner.streams.values().any(|e| !e.answered) {
+            *since = None;
+        }
     }
 
     /// Test-only constructor: a multiplexer with no transport wired up.
@@ -375,6 +412,7 @@ impl MlessMultiplexer {
             disconnect_signal: Arc::new(Notify::new()),
             unanswered_recent: Mutex::new(VecDeque::new()),
             self_closed_recent: Mutex::new(VecDeque::new()),
+            pending_dial_since: Mutex::new(None),
         });
         (mux, ws_rx)
     }
@@ -387,6 +425,7 @@ impl MlessMultiplexer {
             // 走 was_active 分支（伪装成"活跃流正常关闭"）而不是 echo 分支。
             inner.active_streams.remove(&stream_id);
             let active = inner.streams.len();
+            self.refresh_pending_dial(&inner);
             (entry, active)
         };
         let Some(entry) = entry else {
@@ -535,7 +574,9 @@ impl MlessMultiplexer {
                 let mut inner = self.inner.lock();
                 let was_active = inner.active_streams.remove(&stream_id);
                 let entry = inner.streams.remove(&stream_id);
-                (entry, was_active, inner.streams.len())
+                let active = inner.streams.len();
+                self.refresh_pending_dial(&inner);
+                (entry, was_active, active)
             };
             if !was_active {
                 if self.take_self_closed(stream_id) {
@@ -633,6 +674,7 @@ impl MlessMultiplexer {
             entry.answered = true;
             inner.active_streams.insert(stream_id);
             let _ = tx.send(payload);
+            self.refresh_pending_dial(&inner);
         } else {
             // Stream already closed — silently discard late data from server.
             // The bytes still prove the tunnel answered: if this dial was
@@ -732,6 +774,8 @@ async fn io_loop(
     // two WS messages, we need to buffer the incomplete tail and
     // prepend it to the next read.
     let mut accum: Vec<u8> = Vec::new();
+    // Downlink credit tracker (see CreditTracker).
+    let mut credit = CreditTracker::new();
 
     log::debug!("mless: [slot {slot}] io_loop ready, entering select loop");
 
@@ -840,6 +884,7 @@ async fn io_loop(
                                 flags,
                                 payload.len(),
                             );
+                            credit.record(payload.len());
                             let decrypted = if payload.is_empty() {
                                 Vec::new()
                             } else {
@@ -856,6 +901,23 @@ async fn io_loop(
                             };
                             m.on_frame(stream_id, flags, decrypted);
                             offset += consumed;
+                        }
+
+                        // Downlink credit: tell the server how much of its
+                        // send buffer we drained so it can keep pumping
+                        // without overflowing workerd's WS buffer. Plaintext
+                        // sid=0 frame — see CreditTracker for the protocol.
+                        if let Some(delta) = credit.take() {
+                            let frame =
+                                encode_frame(0, FLAG_DATA, &delta.to_le_bytes());
+                            if let Err(e) = uplink.write(&frame).await {
+                                log::warn!(
+                                    "mless: [slot {slot}] transport write error \
+                                     (credit): {e}"
+                                );
+                                m.on_disconnect();
+                                return;
+                            }
                         }
 
                         // Save unconsumed tail for next iteration.
@@ -904,6 +966,49 @@ async fn io_loop(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Downlink credit accounting for the server-side send window.
+///
+/// Every decoded downlink byte counts as consumed — including bytes the
+/// multiplexer discards for closed streams: the wire carried them, and the
+/// wire is what the server's WS send buffer holds. Every `CHUNK` bytes the
+/// io_loop sends a plaintext sid=0 DATA frame carrying the consumed delta;
+/// the server paces its origin pump so its WS send buffer never grows past
+/// the window (workerd closes the WebSocket automatically once that buffer
+/// is full — "peer closed mid-frame", killing every stream on the tunnel).
+///
+/// Plaintext by design: sid=0 payloads skip the obfuscation counters on
+/// both sides (the client does not encrypt them, the server does not
+/// decrypt them), so a credit frame cannot desynchronise the stream cipher.
+/// Servers without credit support drop sid=0 frames; windowing activates
+/// only on the first credit, so old servers keep the ungated pump.
+struct CreditTracker {
+    unconsumed: u32,
+}
+
+impl CreditTracker {
+    /// Credit granularity. Large enough that credit frames are rare
+    /// (1 per ~512 KiB of downlink), small enough that the server's window
+    /// tracks the client's actual drain rate tightly.
+    const CHUNK: u32 = 512 * 1024;
+
+    fn new() -> Self {
+        Self { unconsumed: 0 }
+    }
+
+    fn record(&mut self, bytes: usize) {
+        self.unconsumed = self.unconsumed.saturating_add(bytes as u32);
+    }
+
+    /// The pending delta once a full chunk has accumulated, else `None`.
+    fn take(&mut self) -> Option<u32> {
+        if self.unconsumed >= Self::CHUNK {
+            Some(std::mem::take(&mut self.unconsumed))
+        } else {
+            None
         }
     }
 }
@@ -1143,11 +1248,101 @@ mod tests {
     }
 
     #[test]
+    fn credit_accumulates_and_flushes_at_chunk() {
+        let mut credit = CreditTracker::new();
+        credit.record(1000);
+        credit.record(2000);
+        assert!(
+            credit.take().is_none(),
+            "below the chunk threshold no credit may be sent"
+        );
+        credit.record(CreditTracker::CHUNK as usize);
+        let delta = credit.take().expect("chunk reached — credit due");
+        assert_eq!(delta as usize, 1000 + 2000 + CreditTracker::CHUNK as usize);
+        assert!(
+            credit.take().is_none(),
+            "take must reset the accumulator"
+        );
+    }
+
+    #[test]
+    fn credit_saturates_instead_of_overflowing() {
+        let mut credit = CreditTracker::new();
+        // A u32-add overflow at 4 GiB of un-credited downlink would wrap the
+        // window accounting; saturating keeps it conservative (under-credit
+        // throttles the pump, over-credit would defeat it).
+        for _ in 0..(1 << 14) {
+            credit.record(1 << 18); // 256 KiB x 16k = 4 GiB
+        }
+        let delta = credit.take().expect("chunk reached");
+        assert_eq!(delta, u32::MAX, "must saturate, not wrap");
+    }
+
+    #[test]
     fn zero_stream_limit_is_unlimited() {
         let mux = multiplexer(0);
 
         assert!(mux.try_register_stream().is_some());
         assert!(mux.try_register_stream().is_some());
         assert!(mux.try_register_stream().is_some());
+    }
+
+    // ---- pending-dial watchdog bookkeeping --------------------------------
+    //
+    // The pool keepalive recycles a tunnel whose oldest unanswered dial has
+    // hung past PENDING_DIAL_STALL (per-connection congestion collapse:
+    // dials leave the client but the worker never processes them, with no
+    // EOF and no error — 2026-11-16 Foker). These tests pin the timestamp's
+    // lifecycle: set on register, recomputed on answer/close so a healthy
+    // tunnel never looks stalled and a collapsed one never hides.
+
+    #[test]
+    fn pending_dial_cleared_when_dial_answered() {
+        let (mux, _ws_rx) = multiplexer_with_rx(0);
+        let (sid, _rx) = mux.try_register_stream().unwrap();
+        assert!(mux.pending_dial_since.lock().is_some());
+
+        // First downlink DATA = response head = dial answered.
+        mux.on_frame(sid, FLAG_DATA, b"\x00\x00".to_vec());
+        assert!(
+            mux.pending_dial_since.lock().is_none(),
+            "an answered dial must not keep the watchdog armed"
+        );
+    }
+
+    #[test]
+    fn pending_dial_cleared_on_local_close() {
+        let mux = multiplexer(0);
+        let (sid, _rx) = mux.try_register_stream().unwrap();
+        assert!(mux.pending_dial_since.lock().is_some());
+
+        mux.close_stream(sid);
+        assert!(mux.pending_dial_since.lock().is_none());
+    }
+
+    #[test]
+    fn pending_dial_cleared_on_server_close() {
+        let mux = multiplexer(0);
+        let (sid, _rx) = mux.try_register_stream().unwrap();
+        assert!(mux.pending_dial_since.lock().is_some());
+
+        mux.on_frame(sid, FLAG_CLOSE, Vec::new());
+        assert!(mux.pending_dial_since.lock().is_none());
+    }
+
+    #[test]
+    fn pending_dial_survives_while_any_stream_unanswered() {
+        let mux = multiplexer(0);
+        let (sid_a, _a) = mux.try_register_stream().unwrap();
+        let (sid_b, _b) = mux.try_register_stream().unwrap();
+
+        mux.on_frame(sid_a, FLAG_DATA, b"\x00\x00".to_vec());
+        assert!(
+            mux.pending_dial_since.lock().is_some(),
+            "stream B is still unanswered — the watchdog must stay armed"
+        );
+
+        mux.on_frame(sid_b, FLAG_DATA, b"\x00\x00".to_vec());
+        assert!(mux.pending_dial_since.lock().is_none());
     }
 }

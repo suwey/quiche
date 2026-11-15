@@ -31,6 +31,12 @@ const TUN_CATCH_ALL_PRIO: u32 = 3000;
 /// on the TUN interface) use the main routing table so they reach LAN.
 const TUN_IIF_EXCEPTION_PRIO: u32 = 400;
 
+/// The v4-only leak guard's reject prefixes (`::/1` + `8000::/1`), covering
+/// the whole IPv6 space with two routes more specific than any default
+/// route (macos.rs `V6_GUARD_ROUTES`). Link-local /64 routes stay more
+/// specific, so NDP/RA keep working.
+const V6_GUARD_PREFIXES: [&str; 2] = ["::/1", "8000::/1"];
+
 /// Common teardown for routing rules. Used on normal shutdown (Drop).
 ///
 /// WAN/LAN bypass rules are NOT touched here: the
@@ -105,6 +111,14 @@ fn teardown_routing(iface_name: Option<&str>) {
         &TUN_ROUTING_TABLE.to_string(),
     ]) {
         log::debug!("teardown: flush v6 table 200 failed: {e}");
+    }
+
+    // v4-only leak guard reject routes — harmless deletes when the tunnel
+    // never ran with a physical global v6 address.
+    for args in v6_guard_route_args(false) {
+        if let Err(e) = run_ip_args(&args) {
+            log::debug!("teardown: del v6 guard route failed: {e}");
+        }
     }
 
     // Note: LAN mangle DNAT mark rules are removed by the BypassWatcher on
@@ -222,13 +236,16 @@ fn teardown_routing(iface_name: Option<&str>) {
 /// (WAN/LAN from-rules: 150..180, LAN to-rules: 200..280) because after a crash
 /// there is no watcher state to enumerate which interfaces had rules installed.
 pub fn cleanup_stale_routing() {
-    // Clean up bypass from-rules (priorities 150-179).
+    // Clean up bypass from-rules (priorities 150-179) — both families, the
+    // v6 deletes fail harmlessly when no v6 rules were ever installed.
     for prio in 150u32..180u32 {
         let _ = run_ip(&["rule", "del", "priority", &prio.to_string()]);
+        let _ = run_ip(&["-6", "rule", "del", "priority", &prio.to_string()]);
     }
-    // Clean up bypass to-rules (priorities 200-279).
+    // Clean up bypass to-rules (priorities 200-279) — both families.
     for prio in 200u32..280u32 {
         let _ = run_ip(&["rule", "del", "priority", &prio.to_string()]);
+        let _ = run_ip(&["-6", "rule", "del", "priority", &prio.to_string()]);
     }
 
     teardown_routing(None);
@@ -261,6 +278,11 @@ pub struct TunRouteManager {
     bypass_watcher: Option<BypassWatcherHandle>,
     /// Whether TUN capture rules (catch-all + iif exception) are installed.
     pub tun_capture: AtomicBool,
+    /// v4-only leak guard (macOS `ipv6_leak_guard` semantics).
+    ipv6_leak_guard: bool,
+    /// Whether the guard's reject routes (`unreachable ::/1` + `8000::/1`)
+    /// are currently installed.
+    v6_guard_installed: bool,
 }
 
 impl TunRouteManager {
@@ -282,7 +304,14 @@ impl TunRouteManager {
             bypass_lan_ifaces,
             bypass_watcher: None,
             tun_capture: AtomicBool::new(false),
+            ipv6_leak_guard: true,
+            v6_guard_installed: false,
         }
+    }
+
+    /// macOS-parity leak-guard switch (see `macos.rs:120-131`).
+    pub fn set_ipv6_leak_guard(&mut self, enabled: bool) {
+        self.ipv6_leak_guard = enabled;
     }
 
     /// Add the TUN IP address(es) to the interface and bring it up.
@@ -300,7 +329,10 @@ impl TunRouteManager {
 
         // Dual-stack: the v6 address comes from `tun.addr6` and is added as
         // a second interface address (the kernel then has an on-link route
-        // for the fake-ip v6 pool's /64).
+        // for the fake-ip v6 pool's /64). rtnetlink stays the Linux-native
+        // path for v6 address management — tun_rs's Linux v6 add uses the
+        // legacy SIOCSIFADDR-in6 ioctl. For a v6-primary tunnel this is the
+        // primary address (the builder configured no v4 address at all).
         if let Some(v6) = self.v6_addr {
             self.handle
                 .address()
@@ -364,9 +396,9 @@ impl TunRouteManager {
     /// Rules installed (per enabled family):
     ///   priority  match              action
     ///      100    fwmark 0x1         lookup 100  (anywhere's own sockets)
-    ///      150+   from <wan_ip>      lookup main (WAN monitor, v4 only)
-    ///      150+   from <lan_ip>      lookup main (LAN bypass, v4 only)
-    ///      200+   to <lan_subnet>    lookup main (LAN bypass, v4 only)
+    ///      150+   from <wan_ip>      lookup main (WAN monitor, per family)
+    ///      150+   from <lan_ip>      lookup main (LAN bypass, per family)
+    ///      200+   to <lan_subnet>    lookup main (LAN bypass, per family)
     ///      400    iif tun0           lookup main (TUN responses reach LAN)
     ///     3000    from all           lookup 200  (everything else → TUN)
     ///    32766    (built-in)         lookup main
@@ -395,6 +427,17 @@ impl TunRouteManager {
             refresh_v6_policy_tables(v6, self.v6_prefix, &self.iface_name)?;
 
             log::info!("Bypass routing configured (fwmark 1 → table 100, v6)");
+        }
+
+        // v4-only leak guard: when the physical interfaces hold a global v6
+        // address, reject routes (`unreachable ::/1` + `8000::/1`) make the
+        // kernel answer ICMPv6 "no route" for every global v6 destination —
+        // the same semantics as macOS's RTF_REJECT guard (macos.rs:244-262).
+        // Without it, Happy Eyeballs clients on a dual-stack LAN would send
+        // v6 straight out the WAN, bypassing a tunnel that cannot carry it.
+        // Link-local /64 routes are more specific, so NDP/RA are unaffected.
+        if self.v6_addr.is_none() {
+            self.reconcile_v6_guard();
         }
 
         // --- policy routing: table 200 + rules ---
@@ -491,12 +534,65 @@ impl TunRouteManager {
                     self.bypass_lan_ifaces.clone(),
                     self.tun_addr,
                     self.iface_name.clone(),
+                    self.v6_addr,
+                    self.v6_prefix,
                 );
                 self.bypass_watcher = Some(watcher_handle);
             }
         }
 
         Ok(())
+    }
+
+    /// Install the v4-only leak guard's reject routes. Delete-before-install
+    /// keeps re-runs (watcher retries, stale leftovers) idempotent.
+    fn install_v6_guard(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        for args in v6_guard_route_args(true) {
+            run_ip_args(&args)?;
+        }
+        self.v6_guard_installed = true;
+        log::info!(
+            "v6 leak guard: unreachable ::/1 + 8000::/1 installed \
+             (physical global v6, tunnel v4-only)"
+        );
+        Ok(())
+    }
+
+    /// Remove the leak guard's reject routes. Idempotent.
+    fn remove_v6_guard(&mut self) {
+        if !self.v6_guard_installed {
+            return;
+        }
+        for args in v6_guard_route_args(false) {
+            let _ = run_ip_args(&args);
+        }
+        self.v6_guard_installed = false;
+        log::info!("v6 leak guard removed");
+    }
+
+    /// Leak-guard state machine, evaluated at setup, on capture-mode
+    /// toggles and by the 10 s poll watcher: install when (no guard,
+    /// physical global v6), remove when (guard, no physical global v6).
+    /// Mirrors macOS `reconcile_routes` (macos.rs:896-910).
+    pub fn reconcile_v6_guard(&mut self) {
+        // Dual-stack tunnels own the v6 space via the capture policy rules.
+        if self.v6_addr.is_some() {
+            return;
+        }
+        if !self.ipv6_leak_guard {
+            self.remove_v6_guard();
+            return;
+        }
+        let physical_v6 = physical_iface_global_v6();
+        match (self.v6_guard_installed, physical_v6) {
+            (false, true) => {
+                if let Err(e) = self.install_v6_guard() {
+                    log::warn!("v6 leak guard install failed: {e}");
+                }
+            },
+            (true, false) => self.remove_v6_guard(),
+            _ => {},
+        }
     }
 
     /// Re-enable only the rules disabled by `disable_tun_capture`.
@@ -689,6 +785,10 @@ impl TunRouteManager {
         }
 
         self.tun_capture.store(true, Ordering::Release);
+
+        // Capture is back: re-evaluate the v4-only leak guard (the physical
+        // v6 situation may have changed while capture was off).
+        self.reconcile_v6_guard();
         Ok(())
     }
 
@@ -806,6 +906,11 @@ impl TunRouteManager {
                 "disable_tun_capture: del v6 DNS OUTPUT redirect failed: {e}"
             );
         }
+        // Direct mode intentionally lets traffic flow as-is: with the TUN
+        // capture gone the guard's reject routes would block ALL v6, which
+        // is not what a direct-mode user asked for. Remove the guard; it
+        // comes back with the next capture enable / reconcile.
+        self.remove_v6_guard();
         self.tun_capture.store(false, Ordering::Release);
     }
 
@@ -1029,11 +1134,71 @@ fn dns_redirect_args6(insert: bool) -> Vec<String> {
     args
 }
 
+/// `ip -6 route` argument vectors for the v4-only leak guard: an
+/// `unreachable` route for each half of the IPv6 space in the main table —
+/// the kernel answers ICMPv6 "no route" natively (the Linux equivalent of
+/// macOS's `route add -reject`). `install` picks `replace` (idempotent
+/// install) vs `del` (remove); shared by setup/enable/disable/teardown
+/// paths so the shapes stay in sync. Unit tests pin the exact output.
+fn v6_guard_route_args(install: bool) -> Vec<Vec<String>> {
+    V6_GUARD_PREFIXES
+        .iter()
+        .map(|prefix| {
+            vec![
+                "-6".to_string(),
+                "route".to_string(),
+                if install { "replace" } else { "del" }.to_string(),
+                "unreachable".to_string(),
+                (*prefix).to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// True when `ip -o -6 addr show` output lists a global unicast v6 address
+/// (2000::/3) on any interface — the leak-guard trigger on Linux. Pure
+/// parser, mirrors macOS `ifconfig_output_has_global_v6` (macos.rs:1367-1389).
+/// Called only for v4-only tunnels, so the TUN interface has no v6 address
+/// of its own to exclude.
+fn ip6_addr_output_has_global_v6(output: &str) -> bool {
+    let mut after_inet6 = false;
+    for token in output.split_whitespace() {
+        if token == "inet6" {
+            after_inet6 = true;
+            continue;
+        }
+        if after_inet6 {
+            after_inet6 = false;
+            let addr = token.split('/').next().unwrap_or(token);
+            if let Ok(a) = addr.parse::<std::net::Ipv6Addr>() {
+                if super::is_global_v6(a) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Runtime probe behind [`ip6_addr_output_has_global_v6`].
+fn physical_iface_global_v6() -> bool {
+    match Command::new("ip").args(["-o", "-6", "addr", "show"]).output() {
+        Ok(out) => {
+            ip6_addr_output_has_global_v6(&String::from_utf8_lossy(&out.stdout))
+        },
+        Err(e) => {
+            log::debug!("ip -o -6 addr show failed: {e}");
+            false
+        },
+    }
+}
+
 /// v6 mirror of [`refresh_policy_tables`]: table 100 gets the main table's
 /// v6 defaults (for fwmark-bypassed sockets), table 200 gets the TUN subnet,
 /// the main table's non-default v6 routes (so LAN/peer v6 subnets stay
-/// reachable directly) and the default via the TUN device.
-fn refresh_v6_policy_tables(
+/// reachable directly) and the default via the TUN device. Also used by the
+/// bypass watcher when a WAN interface's global v6 address changes.
+pub(super) fn refresh_v6_policy_tables(
     v6_addr: Ipv6Addr, v6_prefix: u8, tun_iface: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = run_ip(&["-6", "route", "flush", "table", "100"]);
@@ -1182,5 +1347,42 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(match_part, expected);
+    }
+
+    #[test]
+    fn v6_guard_route_args_cover_both_halves_symmetrically() {
+        let install = v6_guard_route_args(true);
+        let remove = v6_guard_route_args(false);
+
+        assert_eq!(install.len(), 2, "one route per half of the v6 space");
+        assert_eq!(remove.len(), 2);
+        for (install_args, remove_args) in install.iter().zip(&remove) {
+            // Same route otherwise: `ip -6 route replace unreachable <p>`
+            // vs `ip -6 route del unreachable <p>`.
+            assert_eq!(&install_args[..3], &["-6", "route", "replace"]);
+            assert_eq!(&remove_args[..3], &["-6", "route", "del"]);
+            assert_eq!(install_args[3], "unreachable");
+            assert_eq!(install_args[4..], remove_args[4..]);
+        }
+        let prefixes: Vec<&str> =
+            install.iter().map(|a| a[4].as_str()).collect();
+        assert_eq!(prefixes, ["::/1", "8000::/1"]);
+    }
+
+    #[test]
+    fn ip6_addr_output_global_v6_detection() {
+        // Typical `ip -o -6 addr show` lines (one line per address).
+        let dual = "2: eth0    inet6 2001:db8::1/64 scope global mngtmpaddr \
+                    valid_lft forever preferred_lft forever\n\
+                    2: eth0    inet6 fe80::1234:5678/64 scope link \n\
+                    3: wlan0   inet6 240e:391:ebc:2db0:1:2:3:4/64 scope global";
+        assert!(ip6_addr_output_has_global_v6(dual));
+
+        // Link-local / ULA / nothing: guard must not trigger.
+        let lan_only = "2: br0    inet6 fd00:1986::1/64 scope global";
+        assert!(!ip6_addr_output_has_global_v6(lan_only));
+        let link_only = "2: eth0    inet6 fe80::1/64 scope link";
+        assert!(!ip6_addr_output_has_global_v6(link_only));
+        assert!(!ip6_addr_output_has_global_v6(""));
     }
 }

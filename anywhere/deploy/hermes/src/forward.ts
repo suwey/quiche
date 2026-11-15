@@ -46,6 +46,8 @@ interface ConnectStreamsWebSocket {
 	readyState: number;
 	send(data: ArrayBuffer | ArrayBufferView | Uint8Array): unknown;
 	close(): void;
+	// 下行发送窗口门（mless WS 会话提供；UDP/占位 WS 缺省 = 不门控）。
+	等待发送窗口?: () => Promise<void>;
 	// 缺省表示无中止源（UDP / 占位 WS 走该分支）。
 	中止?: 中止状态;
 }
@@ -60,6 +62,13 @@ export async function connectStreams(
 	const BYOB单次读取上限 = 64 * 1024;
 	const 下行发送器 = 创建下行Grain发送器(webSocket, headerData);
 	const 中止 = webSocket.中止;
+	// 读 origin 前的发送窗口门：泵全速读会把 workerd 的 WS 发送缓冲灌满，
+	// 触发 workerd 自动关闭整条隧道（"peer closed mid-frame"）。窗口门让
+	// 泵的速率跟随客户端的真实排空速率（2026-11-16 Foker：xvideos 缩略图
+	// 僵尸泵积压 ~7MB → 两槽同秒被杀 → 站点卡死）。
+	const 等待窗口 = async (): Promise<void> => {
+		if (webSocket.等待发送窗口) await webSocket.等待发送窗口();
+	};
 	let useBYOB = false;
 	let byobReader: ReadableStreamBYOBReader | null = null;
 	let defaultReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -83,6 +92,7 @@ export async function connectStreams(
 		if (!useBYOB && defaultReader) {
 			for (;;) {
 				if (中止?.已中止) break;
+				await 等待窗口();
 				const { done, value } = await defaultReader.read();
 				if (done) {
 					// BYOB done 误报检测：若 socket 未关闭则继续读
@@ -112,6 +122,7 @@ export async function connectStreams(
 			let readBuffer = new ArrayBuffer(BYOB单次读取上限);
 			for (;;) {
 				if (中止?.已中止) break;
+				await 等待窗口();
 				const { done, value } = await byobReader.read(
 					new Uint8Array(readBuffer, 0, BYOB单次读取上限),
 				);

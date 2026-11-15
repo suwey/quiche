@@ -1,6 +1,16 @@
 // WebSocket 多路复用通道（自定义帧 + 流ID + AES-XOR 混淆）。
 // 由 Worker 原生 WebSocket 的事件监听（message/close/error）驱动。
 
+// 下行发送窗口（字节）：workerd 的 WebSocket 在发送缓冲满时会自动关闭连接
+// （types 文档："If the data can't be sent ... the socket is closed
+// automatically"），一个缓冲溢出就杀掉整条隧道上的所有流（2026-11-16 Foker：
+// xvideos 缩略图僵尸泵积压 ~7MB → "peer closed mid-frame" → 两槽同秒 EOF，
+// 站点卡死）。客户端按消费量发 sid=0 credit 帧，泵在窗口耗尽时等待排空，
+// 缓冲永不越过窗口 —— 真正的端到端背压。
+const 发送窗口字节 = 1_000_000;
+// 窗口等待的轮询间隔（ms）。
+const 窗口轮询毫秒 = 20;
+
 import { log } from './state';
 import { 帧首帧标记, 帧关闭标记, WS早期数据最大字节, WS早期数据最大头长度 } from './state';
 import { 编码帧, 编码Varint, 解码Varint, 数据转Uint8Array, 拼接字节数据, isSpeedTestSite, closeSocketQuietly, xorKeystreamInPlace } from './utils';
@@ -50,6 +60,11 @@ export class WebSocketSession {
 	// 自上次 setTimeout 让出以来已 send 的字节数。超阈值强制让 CF I/O 泵。
 	private 自上次让出字节 = 0;
 	private readonly 让出阈值字节 = 64 * 1024;
+	// 下行发送窗口（见文件头注释）：客户端 credit 帧到达后置位；未确认
+	// 字节 = 已 send 的 DATA 字节 - 客户端已消费的 credit。旧客户端不发
+	// credit → 信用模式 永不置位 → 泵不受门控（向后兼容）。
+	private 信用模式 = false;
+	private 未确认字节 = 0;
 
 	constructor(
 		serverSock: WebSocket, 混淆密钥: Uint8Array,
@@ -153,6 +168,12 @@ export class WebSocketSession {
 				this.serverSock.send(frame);
 				this.累计发送字节 += frame.byteLength;
 				this.自上次让出字节 += frame.byteLength;
+				// 发送窗口记账：DATA 帧（含响应头）占用的缓冲由客户端 credit
+				// 归还。sid=0 与 CLOSE 不计（sid=0 是窗口协议自身/keepalive，
+				// CLOSE 空载荷且通常意味着流已终结）。
+				if (streamId !== 0 && !(flags & 帧关闭标记)) {
+					this.未确认字节 += payload.byteLength;
+				}
 				// 周期性诊断：每 50MB 或 30s 一行（仅高流量场景偶现）。
 				const now = Date.now();
 				if (
@@ -245,11 +266,24 @@ export class WebSocketSession {
 		this.流待发队列.delete(streamId);
 	}
 
+	/** 下行发送窗口门（见文件头注释）：信用模式启用且未确认字节超过窗口时
+	 * 挂起，直到客户端的 credit 把窗口排空。泵在每次读 origin 前调用，
+	 * 因此缓冲深度被钳在窗口附近，永远不会触发 workerd 的自动关闭。 */
+	private async 等待发送窗口(): Promise<void> {
+		while (
+			this.信用模式 && this.未确认字节 > 发送窗口字节 &&
+			this.serverSock.readyState === WebSocket.OPEN
+		) {
+			await new Promise((resolve) => setTimeout(resolve, 窗口轮询毫秒));
+		}
+	}
+
 	private 创建StreamWS(streamId: number, 中止: 中止状态) {
 		const self = this;
 		return {
 			中止,
 			get readyState(): number { return self.serverSock.readyState; },
+			等待发送窗口: (): Promise<void> => self.等待发送窗口(),
 			send: (
 				data: Uint8Array | ArrayBuffer | ArrayBufferView,
 			): Promise<void> => {
@@ -458,7 +492,19 @@ export class WebSocketSession {
 		}
 
 		this.重置空闲超时();
-		if (流ID === 0) return;
+		if (流ID === 0) {
+			// 下行 credit 帧：sid=0 载荷在两侧都不参与混淆计数器（客户端明文
+			// 发送，这里不解密），4 字节 LE = 客户端自上次 credit 后消费的字节数。
+			// 首个 credit 置位 信用模式 —— 旧客户端永不发送，泵保持不受门控。
+			if (!(flags & 帧关闭标记) && payload.byteLength >= 4) {
+				const credit = new DataView(
+					payload.buffer, payload.byteOffset, 4,
+				).getUint32(0, true);
+				this.信用模式 = true;
+				this.未确认字节 = Math.max(0, this.未确认字节 - credit);
+			}
+			return;
+		}
 
 		// 解密在这里启动（sync counter 分配，async digest），返回 promise。
 		// 多帧解密可并行计算，但 counter 已按调用顺序锁定。

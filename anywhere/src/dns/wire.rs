@@ -154,8 +154,9 @@ pub fn parse_dns_query(buf: &[u8]) -> Option<DnsQuestion> {
 }
 
 /// Build an empty DNS response (NOERROR, 0 answers) from a query. Used to
-/// answer AAAA queries in fake-ip mode (the fake pool is v4-only), reject
-/// plans, and hosts entries pinned to the other address family.
+/// answer AAAA queries under `domain_strategy = ipv4_only`, reject plans,
+/// hosts entries pinned to the other address family, and fake-ip AAAA when
+/// the tunnel has no v6 data plane (see `fakeip_aaaa_response`).
 pub fn build_empty_response(query: &[u8]) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;

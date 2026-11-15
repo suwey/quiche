@@ -637,6 +637,21 @@ async fn connect_tcp_bypass_macos(
     }
 }
 
+/// A wildcard bind `SocketAddr` matching `addr`'s address family.
+///
+/// The UDP companion of `connect_tcp_bypass`'s per-family socket domain:
+/// an AF_INET socket cannot `connect()` to a v6 peer (and vice versa), so
+/// every "bind wildcard, then connect to peer" dial must pick the wildcard
+/// from the peer's family first.
+pub fn wildcard_bind_addr_for(
+    addr: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    match addr {
+        std::net::SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+        std::net::SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+    }
+}
+
 /// Bind a UDP socket, applying SO_MARK on Linux so it bypasses TUN routing.
 pub async fn bind_udp_bypass(
     bind_addr: std::net::SocketAddr,
@@ -730,7 +745,13 @@ async fn bind_udp_bypass_macos(
 ) -> io::Result<UdpSocket> {
     use std::os::fd::AsRawFd;
 
-    let effective_bind = if bind_addr.ip().is_unspecified() {
+    // Source-bind only the v4 family to the physical address. A v6 socket
+    // must stay unspecified: binding it to the physical IPv4 is a family
+    // mismatch (and would make every v6 dial fail outright); the v6 source
+    // address is picked by the kernel after the IPV6_BOUND_IF pin below.
+    let effective_bind = if bind_addr.ip().is_unspecified()
+        && bind_addr.is_ipv4()
+    {
         if let Some(src_ip) = physical_iface_ipv4() {
             std::net::SocketAddr::new(
                 std::net::IpAddr::V4(src_ip),
@@ -747,21 +768,44 @@ async fn bind_udp_bypass_macos(
     if bind_interface {
         let fd = socket.as_raw_fd();
         if let Some(idx) = physical_iface_index() {
-            const IP_BOUND_IF: libc::c_int = 25;
-            let ret = unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IP,
-                    IP_BOUND_IF,
-                    &idx as *const _ as *const _,
-                    std::mem::size_of::<u32>() as libc::socklen_t,
-                )
-            };
-            if ret != 0 {
-                log::warn!(
-                    "macOS UDP bypass: IP_BOUND_IF failed: {}",
-                    io::Error::last_os_error()
-                );
+            // Match the socket option to the address family: IP_BOUND_IF
+            // (IPPROTO_IP) pins v4 sockets, IPV6_BOUND_IF (IPPROTO_IPV6)
+            // pins v6 sockets — the TCP bypass path below does the same
+            // split (see connect_tcp_bypass).
+            if bind_addr.is_ipv6() {
+                const IPV6_BOUND_IF: libc::c_int = 125;
+                let ret = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        IPV6_BOUND_IF,
+                        &idx as *const _ as *const _,
+                        std::mem::size_of::<u32>() as libc::socklen_t,
+                    )
+                };
+                if ret != 0 {
+                    log::warn!(
+                        "macOS UDP bypass: IPV6_BOUND_IF failed: {}",
+                        io::Error::last_os_error()
+                    );
+                }
+            } else {
+                const IP_BOUND_IF: libc::c_int = 25;
+                let ret = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        IP_BOUND_IF,
+                        &idx as *const _ as *const _,
+                        std::mem::size_of::<u32>() as libc::socklen_t,
+                    )
+                };
+                if ret != 0 {
+                    log::warn!(
+                        "macOS UDP bypass: IP_BOUND_IF failed: {}",
+                        io::Error::last_os_error()
+                    );
+                }
             }
         }
     }
@@ -1444,7 +1488,8 @@ const BYPASS_RESOLVER_UPSTREAMS: [std::net::SocketAddr; 2] = [
 const BYPASS_RESOLVE_RECV_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(3);
 
-/// Is `ip` inside the engine's default fake-ip space (198.18.0.0/15)?
+/// Is `ip` inside the engine's default fake-ip space (198.18.0.0/15, and
+/// the default v6 pool `fdfe:dcba:9876::/64`)?
 ///
 /// The system stub resolver answers with fake-ip while the TUN DNS hijack is
 /// active, so a bypass dial must never use system-resolver answers from that
@@ -1459,7 +1504,12 @@ fn is_default_fake_ip(ip: std::net::IpAddr) -> bool {
             v4.octets()[0] == 198
                 && matches!(v4.octets()[1], 18 | 19)
         },
-        std::net::IpAddr::V6(_) => false,
+        // The default fake-ip v6 pool (dns::DEFAULT_FAKEIP_V6_RANGE,
+        // fdfe:dcba:9876::/64) — the first 8 octets are fixed.
+        std::net::IpAddr::V6(v6) => {
+            v6.octets()[..8]
+                == [0xfd, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x00, 0x00]
+        },
     }
 }
 
@@ -1488,6 +1538,10 @@ pub(crate) async fn resolve_bypass(
 /// selects the mark/physical-iface-bound socket (`true`, production) or a
 /// plain socket (tests, where the physical-iface bind would detour loopback
 /// mock upstreams).
+///
+/// Both families are queried per upstream (A then AAAA on the same socket);
+/// A wins under the DNS layer's default `prefer_ipv4` ordering, AAAA covers
+/// v6-only fronts that have no A record at all.
 async fn resolve_bypass_via(
     upstreams: &[std::net::SocketAddr], host: &str, port: u16,
     bypass_bind: bool,
@@ -1497,7 +1551,37 @@ async fn resolve_bypass_via(
         return Ok(std::net::SocketAddr::new(ip, port));
     }
 
-    let query = crate::dns::wire::build_a_query(host);
+    // One send/recv round trip with the bypass sanity checks (our txn id,
+    // response bit set).
+    async fn send_recv(
+        sock: &tokio::net::UdpSocket, query: &[u8],
+    ) -> Option<Vec<u8>> {
+        if sock.send(query).await.is_err() {
+            return None;
+        }
+        let mut buf = vec![0u8; 4096];
+        let read = tokio::time::timeout(
+            BYPASS_RESOLVE_RECV_TIMEOUT,
+            sock.recv(&mut buf),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        // Sanity: the response must carry our txn id (build_dns_query uses 0)
+        // and must not be a plain query echo.
+        if read < 12
+            || crate::dns::wire::txn_id(&buf[..read]) != 0
+            || (buf[2] & 0x80) == 0
+        {
+            return None;
+        }
+        Some(buf[..read].to_vec())
+    }
+
+    let a_query = crate::dns::wire::build_a_query(host);
+    let aaaa_query = crate::dns::wire::build_dns_query(host, 28);
+    let mut a_answer: Option<std::net::IpAddr> = None;
+    let mut aaaa_answer: Option<std::net::IpAddr> = None;
     for upstream in upstreams {
         let bind_addr: std::net::SocketAddr =
             if upstream.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }
@@ -1517,30 +1601,30 @@ async fn resolve_bypass_via(
         if sock.connect(upstream).await.is_err() {
             continue;
         }
-        if sock.send(&query).await.is_err() {
-            continue;
-        }
-        let mut buf = vec![0u8; 4096];
-        let read = match tokio::time::timeout(
-            BYPASS_RESOLVE_RECV_TIMEOUT,
-            sock.recv(&mut buf),
-        )
-        .await
+        if a_answer.is_none()
+            && let Some(resp) = send_recv(&sock, &a_query).await
+            && let Some(ip) = crate::dns::wire::first_a_record(&resp)
         {
-            Ok(Ok(n)) => n,
-            _ => continue,
-        };
-        // Sanity: the response must carry our txn id (build_a_query uses 0)
-        // and must not be a plain query echo.
-        if read < 12
-            || crate::dns::wire::txn_id(&buf[..read]) != 0
-            || (buf[2] & 0x80) == 0
+            a_answer = Some(ip);
+        }
+        if aaaa_answer.is_none()
+            && let Some(resp) = send_recv(&sock, &aaaa_query).await
+            && let Some(ip) = crate::dns::wire::first_aaaa_record(&resp)
         {
-            continue;
+            aaaa_answer = Some(ip);
         }
-        if let Some(ip) = crate::dns::wire::first_a_record(&buf[..read]) {
-            return Ok(std::net::SocketAddr::new(ip, port));
+        if a_answer.is_some() && aaaa_answer.is_some() {
+            break;
         }
+    }
+
+    // prefer_ipv4 ordering (the DNS layer's default): A first; AAAA covers
+    // v6-only fronts. Fake-ip answers (default pools) are rejected.
+    let chosen = a_answer
+        .filter(|ip| !is_default_fake_ip(*ip))
+        .or_else(|| aaaa_answer.filter(|ip| !is_default_fake_ip(*ip)));
+    if let Some(ip) = chosen {
+        return Ok(std::net::SocketAddr::new(ip, port));
     }
 
     // System fallback — correct whenever the TUN (and thus the hijack) is

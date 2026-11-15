@@ -295,7 +295,13 @@ impl DohClient {
         &self, query: &[u8], upstream: &Destination,
     ) -> Option<Vec<u8>> {
         let addr: std::net::SocketAddr = upstream.to_string().parse().ok()?;
-        let sock = bind_udp_bypass("0.0.0.0:0".parse().unwrap()).await.ok()?;
+        // Bind in the upstream's family: an AF_INET socket cannot connect()
+        // to a v6 upstream (e.g. the fd00::53 example in docs/ipv6.md).
+        let sock = bind_udp_bypass(
+            crate::outbound::common::wildcard_bind_addr_for(addr),
+        )
+        .await
+        .ok()?;
         sock.connect(addr).await.ok()?;
         sock.send(query).await.ok()?;
         let mut buf = vec![0u8; 512];

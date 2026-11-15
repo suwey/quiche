@@ -49,3 +49,45 @@ pub(super) fn run_cmd(
     }
     Ok(())
 }
+
+/// Whether an IPv6 address is a global unicast in 2000::/3 — the leak
+/// guards' trigger predicate ("the physical interface carries a routable
+/// v6 address"). Link-local (fe80::/10), ULA (fc00::/7), multicast and
+/// loopback all fall outside the range. Pure so every platform's parser
+/// shares one definition and it is testable anywhere.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn is_global_v6(addr: std::net::Ipv6Addr) -> bool {
+    let hextet = u16::from_be_bytes([addr.octets()[0], addr.octets()[1]]);
+    (0x2000..=0x3FFF).contains(&hextet)
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod global_v6_tests {
+    use super::is_global_v6;
+
+    #[test]
+    fn only_2000_3_is_global() {
+        for text in [
+            "2001:db8::1",
+            "240e:391:ebc:2db0::1",
+            "2606:4700::1111",
+            "3fff::1",
+        ] {
+            let a: std::net::Ipv6Addr = text.parse().unwrap();
+            assert!(is_global_v6(a), "{text} must be global");
+        }
+        for text in [
+            "fe80::1",           // link-local
+            "fdfe:dcba:9876::1", // ULA (the fake-ip v6 pool)
+            "ff02::1",           // multicast
+            "::1",               // loopback
+            "::",                // unspecified
+        ] {
+            let a: std::net::Ipv6Addr = text.parse().unwrap();
+            assert!(!is_global_v6(a), "{text} must not be global");
+        }
+    }
+}

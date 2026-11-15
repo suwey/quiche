@@ -9,8 +9,12 @@ tag = "tun-in"
 # exclude_package = ["com.bank.app"]     # 这些应用的流量绕过 VPN 直连
 
 # 双栈隧道（可选）：配置后 VPN 额外接管 v6（addAddress + ::/0 route）；
-# 不配（默认）保持 v4-only。fake-ip AAAA 需要它才可达。
+# 不配（默认）保持 v4-only——此时 ipv6_leak_guard（默认 true）仍会把 v6
+# 全部导入 TUN 由引擎拒绝（ICMPv6 no-route，应用回退 v4），防止底层网络
+# 的 v6 绕过 VPN 泄漏真实地址；显式设 ipv6_leak_guard = false 恢复旧的
+# 泄漏行为。
 # addr6 = "fdfe:dcba:9876::1/64"
+# ipv6_leak_guard = false
 
 # DNS 静态 hosts 表（优先于规则/缓存/上游；0.0.0.0 = 屏蔽）：
 # [dns]

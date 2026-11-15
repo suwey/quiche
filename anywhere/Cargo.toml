@@ -120,12 +120,18 @@ version = "0.20"
 version = "0.6"
 features = ["all"]
 
-[dependencies.tun]
-version = "0.8"
+[dependencies.tun_rs]
+# Pinned exact: upstream releases fast (18 releases in 9 months) and the
+# platform address/route behavior is exactly what our TUN data plane is
+# tested against. Bump deliberately, not via semver drift.
+# Package name is `tun-rs` (crates.io canonical); the lib import is `tun_rs`.
+package = "tun-rs"
+version = "=2.8.18"
 features = ["async"]
-# On Android, tun crate needs to support opening from a raw fd.
-# The "async" feature is sufficient - AsyncDevice::from_fd is not in 0.8,
-# so we construct AsyncDevice from a std::fs::File wrapping the fd.
+# Replaces `tun` 0.8.x: tun_rs natively configures IPv6 addresses on every
+# desktop platform (macOS siocaifaddr_in6, Windows CreateUnicastIpAddressEntry,
+# Linux siocsifaddr_in6), which retired the placeholder-address workaround
+# the old crate's `unimplemented!("do not support IPv6 yet")` forced on us.
 [dependencies.clap]
 version = "4"
 features = ["derive"]

@@ -13,15 +13,16 @@ use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, NO_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
-    GetAdaptersAddresses, GetIpForwardTable2, IP_ADAPTER_ADDRESSES_LH,
+    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
+    FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2,
+    InitializeUnicastIpAddressEntry, IP_ADAPTER_ADDRESSES_LH,
     IP_ADAPTER_UNICAST_ADDRESS_LH, IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2,
-    MIB_IPFORWARD_TABLE2,
+    MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
-    MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
-    SOCKADDR_INET,
+    IpDadStatePreferred, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6,
+    SOCKADDR_IN6_0, SOCKADDR_INET,
 };
 
 /// Resolve an adapter's IfIndex by FriendlyName or Description
@@ -137,6 +138,140 @@ pub fn route_delete(
     } else {
         Err(err)
     }
+}
+
+/// Add a unicast address to an interface via iphlpapi
+/// (`CreateUnicastIpAddressEntry`). The `tun` crate cannot set an IPv6
+/// address on a Wintun adapter — its `set_address` is IPv4-only and its
+/// fallback path shells out to a netsh invocation with an IPv4-style
+/// `mask=` argument — so the dual-stack v6 plane goes through this direct
+/// call instead (template: the crate's own AF_INET version, tun 0.8.13
+
+/// One adapter's unicast addresses, as collected by
+/// [`collect_adapter_addresses`].
+pub struct AdapterAddresses {
+    pub ifindex: u32,
+    pub addrs: Vec<IpAddr>,
+}
+
+/// Walk the full adapter list (`GetAdaptersAddresses`, AF_UNSPEC) and
+/// collect every adapter's unicast addresses. Unlike [`with_adapters`]
+/// this visits every adapter: the leak-guard detection must scan all
+/// physical interfaces for a global v6 address, not stop at the first
+/// match.
+pub fn collect_adapter_addresses() -> Vec<AdapterAddresses> {
+    unsafe {
+        let mut size: u32 = 15 * 1024;
+        let mut attempts = 0;
+        let mut buf: Vec<u64>;
+        loop {
+            buf = vec![0u64; (size as usize + 7) / 8];
+            let ret = GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                0, // no GAA flags: FriendlyName + Description are populated
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            );
+            if ret == NO_ERROR {
+                break;
+            }
+            if ret != ERROR_BUFFER_OVERFLOW || attempts >= 3 {
+                return Vec::new();
+            }
+            attempts += 1; // `size` now holds the required byte count
+        }
+        let mut out = Vec::new();
+        let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            let a = &*adapter;
+            let mut addrs = Vec::new();
+            let mut sa = a.FirstUnicastAddress;
+            while !sa.is_null() {
+                if let Some(ip) = socket_address_to_ip(unsafe { &*sa }) {
+                    addrs.push(ip);
+                }
+                sa = unsafe { (*sa).Next };
+            }
+            out.push(AdapterAddresses {
+                ifindex: unsafe { a.Anonymous1.Anonymous.IfIndex },
+                addrs,
+            });
+            // `Next` points inside the same buffer, valid until it is dropped.
+            adapter = (*adapter).Next;
+        }
+        out
+    }
+}
+
+/// Every DNS server address configured on any adapter except
+/// `exclude_ifindex` (the TUN adapter itself), deduped in adapter order.
+///
+/// Feeds the DNS hijack host routes: the physical subnet's on-link route
+/// (e.g. 192.168.50.0/24) outranks the 0/1+128/1 funnel, so DNS to a LAN or
+/// ISP server would otherwise leave via the physical NIC and be resolved by
+/// the domestic ISP resolver (ippure-style DNS-leak visibility, both v4 and
+/// v6). A /32 (v4) or /128 (v6) host route per server beats every subnet.
+pub fn collect_dns_servers(exclude_ifindex: Option<u32>) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    unsafe {
+        // Same GetAdaptersAddresses dance as collect_adapter_addresses.
+        let mut size: u32 = 15 * 1024;
+        let mut attempts = 0;
+        let mut buf: Vec<u64>;
+        loop {
+            buf = vec![0u64; (size as usize + 7) / 8];
+            let ret = GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                0, // no GAA flags: FriendlyName + Description are populated
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            );
+            if ret == NO_ERROR {
+                break;
+            }
+            if ret != ERROR_BUFFER_OVERFLOW || attempts >= 3 {
+                return out;
+            }
+            attempts += 1; // `size` now holds the required byte count
+        }
+        let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            let a = &*adapter;
+            if Some(a.Anonymous1.Anonymous.IfIndex) != exclude_ifindex {
+                let mut da = a.FirstDnsServerAddress;
+                while !da.is_null() {
+                    let sa = &unsafe { &*da }.Address;
+                    if !sa.lpSockaddr.is_null() && sa.iSockaddrLength >= 4 {
+                        let inet =
+                            unsafe { &*(sa.lpSockaddr as *const SOCKADDR_INET) };
+                        if let Some(ip) = sockaddr_inet_to_ip(inet)
+                            && !out.contains(&ip)
+                        {
+                            out.push(ip);
+                        }
+                    }
+                    da = unsafe { (*da).Next };
+                }
+            }
+            // `Next` points inside the same buffer, valid until it is dropped.
+            adapter = (*adapter).Next;
+        }
+    }
+    out
+}
+
+/// True when any adapter except the TUN's own carries a global unicast
+/// v6 address (2000::/3) — the leak-guard trigger. Link-local, ULA and
+/// multicast addresses are excluded by [`super::is_global_v6`].
+pub fn physical_iface_global_v6(tun_ifindex: Option<u32>) -> bool {
+    collect_adapter_addresses().into_iter().any(|a| {
+        Some(a.ifindex) != tun_ifindex
+            && a.addrs.iter().any(|ip| {
+                matches!(ip, IpAddr::V6(v6) if super::is_global_v6(*v6))
+            })
+    })
 }
 
 /// Delete every route of `family` whose destination prefix is in `prefixes`,
@@ -326,5 +461,44 @@ fn pwstr_to_string(p: *const u16) -> String {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_row_v6_on_link_uses_unspecified_nexthop() {
+        // The guard/capture routes for ::/1+8000::/1 are on-link on the
+        // Wintun adapter: NextHop must be the AF_INET6 unspecified address,
+        // never the (IPv4) TUN address — a family mismatch makes
+        // CreateIpForwardEntry2 fail with ERROR_INVALID_PARAMETER.
+        let row = forward_row(
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            1,
+            42,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        );
+        assert_eq!(row.InterfaceIndex, 42);
+        assert_eq!(row.DestinationPrefix.PrefixLength, 1);
+        assert_eq!(row.SitePrefixLength, 0xFF);
+        assert_eq!(row.Metric, 1);
+        assert_eq!(row.NextHop.si_family, AF_INET6);
+        assert_eq!(
+            unsafe { row.NextHop.Ipv6.sin6_addr.u.Byte },
+            [0u8; 16],
+            "on-link nexthop must be ::"
+        );
+    }
+
+    #[test]
+    fn unicast_row_keeps_v6_wire_order() {
+        // in6_addr carries octets in wire order (no byte swap), unlike the
+        // v4 in_addr — regression guard for the dual-stack address add.
+        let addr: Ipv6Addr = "240e:391:ebc:2db0::1".parse().unwrap();
+        let sa = sockaddr_inet(IpAddr::V6(addr));
+        assert_eq!(sa.si_family, AF_INET6);
+        assert_eq!(unsafe { sa.Ipv6.sin6_addr.u.Byte }, addr.octets());
     }
 }

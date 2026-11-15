@@ -424,6 +424,56 @@ pub fn build_icmp_port_unreachable_ipv6(
     buf
 }
 
+/// Build an ICMPv6 destination-unreachable (type 1, code 0 — no route to
+/// destination) replying to a captured packet the v4-only tunnel cannot
+/// carry. The platform leak guard (Windows `::/1+8000::/1` capture routes,
+/// Android `addRoute("::", 0)`) steers v6 into the TUN when `tun.addr6` is
+/// unset and the physical interface has a global v6 address; those
+/// platforms have no kernel reject-route equivalent (macOS/Linux reject at
+/// the routing layer before packets ever arrive here), so the handler
+/// answers in-band to give Happy Eyeballs clients their instant v4
+/// fallback. Per RFC 4443 §2.3 the invoking packet is embedded as far as
+/// it fits inside the IPv6 minimum MTU: 1280 − 40 (outer header) − 8
+/// (ICMPv6 header) = 1232 bytes. `None` when `orig` is not a full IPv6
+/// packet.
+pub fn build_icmpv6_unreachable_ipv6(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 40 || orig[0] >> 4 != 6 {
+        return None;
+    }
+    let embed_len = orig.len().min(1232);
+    let icmpv6_len: u32 = 8 + embed_len as u32;
+    let mut buf = vec![0u8; 40 + icmpv6_len as usize];
+
+    // Outer IPv6 header: endpoints swapped from the invoking packet.
+    buf[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+    buf[4..6].copy_from_slice(&(icmpv6_len as u16).to_be_bytes());
+    buf[6] = 58; // next header = ICMPv6
+    buf[7] = 64; // hop limit
+    buf[8..24].copy_from_slice(&orig[24..40]); // src = original dst
+    buf[24..40].copy_from_slice(&orig[8..24]); // dst = original src
+
+    // ICMPv6 header: type=1 (destination unreachable), code=0 (no route).
+    let icmp_off = 40;
+    buf[icmp_off] = 1;
+    buf[icmp_off + 1] = 0;
+
+    // Embedded invoking packet, as much of it as fits.
+    let emb_off = icmp_off + 8;
+    buf[emb_off..emb_off + embed_len].copy_from_slice(&orig[..embed_len]);
+
+    // ICMPv6 checksum = pseudo-header + ICMPv6 message.
+    let mut acc = CsumAccum::new();
+    acc.feed(&orig[24..40]); // src of outer = original dst
+    acc.feed(&orig[8..24]); // dst of outer = original src
+    acc.feed(&icmpv6_len.to_be_bytes());
+    acc.feed(&[0, 0, 0, 58]); // zero + next header = ICMPv6
+    acc.feed(&buf[icmp_off..]); // checksum field is still zero
+    let icmp_csum = acc.finalize();
+    buf[icmp_off + 2..icmp_off + 4].copy_from_slice(&icmp_csum.to_be_bytes());
+
+    Some(buf)
+}
+
 // ---------------------------------------------------------------------------
 // Checksum helpers
 // ---------------------------------------------------------------------------
@@ -655,6 +705,62 @@ mod tests {
         let eudp = 48 + 40;
         assert_eq!(u16::from_be_bytes([pkt[eudp], pkt[eudp + 1]]), 54321);
         assert_eq!(u16::from_be_bytes([pkt[eudp + 2], pkt[eudp + 3]]), 443);
+    }
+
+    #[test]
+    fn test_icmpv6_unreachable_ipv6() {
+        let mut pkt = build_v6_packet(17, 54321, 443, &[]);
+        let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst: Ipv6Addr = "2606:4700::1111".parse().unwrap();
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+
+        let reply = build_icmpv6_unreachable_ipv6(&pkt)
+            .expect("full v6 packet must produce a reply");
+
+        // Outer IPv6: endpoints swapped, next header = ICMPv6.
+        assert_eq!(&reply[8..24], &dst.octets(), "outer src = original dst");
+        assert_eq!(&reply[24..40], &src.octets(), "outer dst = original src");
+        assert_eq!(reply[6], 58);
+        // ICMPv6 type=1 (dest unreachable), code=0 (no route).
+        assert_eq!(reply[40], 1);
+        assert_eq!(reply[41], 0);
+        // Embedded invoking packet verbatim.
+        let icmp_len = u16::from_be_bytes([reply[4], reply[5]]) as usize;
+        assert_eq!(icmp_len, 8 + pkt.len());
+        assert_eq!(&reply[48..48 + pkt.len()], &pkt[..]);
+
+        // Checksum verifies to zero over the pseudo-header + message.
+        let mut acc = CsumAccum::new();
+        acc.feed(&dst.octets());
+        acc.feed(&src.octets());
+        acc.feed(&(icmp_len as u32).to_be_bytes());
+        acc.feed(&[0, 0, 0, 58]);
+        acc.feed(&reply[40..]);
+        assert_eq!(acc.finalize(), 0, "checksum must verify");
+    }
+
+    #[test]
+    fn test_icmpv6_unreachable_truncates_to_min_mtu() {
+        // RFC 4443 cap: outer(40) + ICMPv6(8) + 1232 embedded = 1280.
+        let mut big = build_v6_packet(17, 1, 2, &[]);
+        big.extend_from_slice(&[0xABu8; 2000]);
+
+        let reply = build_icmpv6_unreachable_ipv6(&big)
+            .expect("oversized v6 packet must produce a reply");
+        assert_eq!(reply.len(), 1280);
+        let icmp_len = u16::from_be_bytes([reply[4], reply[5]]) as usize;
+        assert_eq!(icmp_len, 8 + 1232);
+        assert_eq!(&reply[48..], &big[..1232]);
+    }
+
+    #[test]
+    fn test_icmpv6_unreachable_rejects_non_v6() {
+        // IPv4 header (version nibble 4) and a short buffer are rejected.
+        let mut v4 = vec![0u8; 40];
+        v4[0] = 0x45;
+        assert!(build_icmpv6_unreachable_ipv6(&v4).is_none());
+        assert!(build_icmpv6_unreachable_ipv6(&[0x60; 8]).is_none());
     }
 
     // ------------------------------------------------------------------

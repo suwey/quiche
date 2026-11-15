@@ -93,6 +93,24 @@ const OPEN_STREAM_MAX_WAIT: std::time::Duration =
 const RECONNECT_STUCK_AFTER: std::time::Duration =
     std::time::Duration::from_secs(120);
 
+/// How long a written-but-unanswered dial may sit before the keepalive
+/// declares the tunnel's path collapsed and recycles the slot.
+///
+/// Healthy tunnels answer dials in 0-3 s (2026-11-15/16 Foker logs). When a
+/// tunnel's TCP path collapses under congestion (prime-time international
+/// loss), its dial frames reach the edge but the worker never processes
+/// them — the multiplexer shows no EOF, no decrypt error, and the
+/// streak-based retire only accumulates as fast as the BROWSER gives up
+/// (30 s per stream), so yesterday's melt lasted 65 s end to end. Recycling
+/// at the dial-age threshold turns that into a ~10 s blip.
+const PENDING_DIAL_STALL: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// A dial pending this long makes a slot "suspect": `try_register_stream`
+/// still uses it (a stalled dial is not proof of death), but only after
+/// every non-suspect slot had a turn.
+const PENDING_DIAL_SUSPECT: std::time::Duration =
+    std::time::Duration::from_secs(4);
+
 /// Owes the release of one `reconnecting` claim.
 ///
 /// `claim_dead_slot` flips the slot's `reconnecting` flag with `swap(true)`,
@@ -387,6 +405,27 @@ impl MlessOutboundClient {
     {
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.pool_size;
         let pool = self.pool.lock().await;
+        // A slot with a dial hanging longer than PENDING_DIAL_SUSPECT is
+        // "suspect" — its path may be collapsing. Suspect slots are still
+        // usable (a stalled dial alone is not proof of death), but only
+        // after every clean slot had a turn, so a melting tunnel stops
+        // attracting fresh dials while the keepalive watchdog decides.
+        let suspect = |slot: &MuxSlot| {
+            slot.mux
+                .pending_dial_since
+                .lock()
+                .map(|t| t.elapsed() >= PENDING_DIAL_SUSPECT)
+                .unwrap_or(false)
+        };
+        for offset in 0..pool.len() {
+            let slot = &pool[(start + offset) % pool.len()];
+            if slot.mux.dead.load(Ordering::Relaxed) || suspect(slot) {
+                continue;
+            }
+            if let Some((stream_id, rx)) = slot.mux.try_register_stream() {
+                return Some((slot.mux.clone(), stream_id, rx));
+            }
+        }
         for offset in 0..pool.len() {
             let slot = &pool[(start + offset) % pool.len()];
             if slot.mux.dead.load(Ordering::Relaxed) {
@@ -488,8 +527,37 @@ impl MlessOutboundClient {
         }
     }
 
+    /// Dial-stall watchdog, run by the keepalive sweep: mark any slot whose
+    /// oldest unanswered dial exceeds `PENDING_DIAL_STALL` as dead so the
+    /// claim/reconnect machinery replaces its tunnel.
+    async fn recycle_dial_stalled_slots(&self) {
+        let pool = self.pool.lock().await;
+        for (idx, slot) in pool.iter().enumerate() {
+            if slot.mux.dead.load(Ordering::Relaxed)
+                || slot.mux.reconnecting.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let Some(since) = *slot.mux.pending_dial_since.lock() else {
+                continue;
+            };
+            let age = since.elapsed();
+            if age < PENDING_DIAL_STALL {
+                continue;
+            }
+            log::warn!(
+                "{}: [slot {}] dial unanswered for {:.1}s, tunnel path collapsed — recycling slot",
+                self.log_tag(),
+                idx + 1,
+                age.as_secs_f32(),
+            );
+            slot.mux.dead.store(true, Ordering::Relaxed);
+            slot.mux.disconnect_signal.notify_waiters();
+        }
+    }
+
     /// Spawns the pool keepalive task: wakes on any tunnel-death signal and
-    /// additionally sweeps every 10 s as a backstop.
+    /// additionally sweeps every 5 s as a backstop.
     ///
     /// Without it a dead slot is only reconnected when `open_stream` finds no
     /// live slot left, and because `max_streams` defaults to unlimited a
@@ -506,10 +574,11 @@ impl MlessOutboundClient {
         tokio::spawn(async move {
             loop {
                 // Event-driven wake (transport EOF / tunnel retirement) with
-                // the 10 s sweep as a backstop for any missed signal.
+                // the 5 s sweep as a backstop for any missed signal — and as
+                // the poll that runs the dial-stall watchdog below.
                 tokio::select! {
                     _ = tokio::time::sleep(
-                        std::time::Duration::from_secs(10),
+                        std::time::Duration::from_secs(5),
                     ) => {},
                     _ = client.wiring.disconnect_signal.notified() => {},
                 }
@@ -542,6 +611,16 @@ impl MlessOutboundClient {
                         *slot.mux.reconnecting_since.lock() = None;
                     }
                 }
+                // Dial-stall watchdog: a written dial with no response head
+                // after PENDING_DIAL_STALL means the tunnel's path has
+                // collapsed (congestion melt: frames leave the client but
+                // the worker never sees them — no EOF, no error, just
+                // silence). Recycle the slot so the dial path and the
+                // round-robin stop feeding it; the claim/reconnect machinery
+                // below replaces the tunnel. Idempotent with the
+                // streak-based retire (`note_dial_outcome`), which may set
+                // `dead` independently for the same tunnel.
+                client.recycle_dial_stalled_slots().await;
                 let mut dead: Vec<(usize, ReconnectGuard)> = Vec::new();
                 while dead.len() < client.pool_size {
                     match client.claim_dead_slot().await.0 {
@@ -1173,5 +1252,73 @@ mod tests {
             "aborting the claiming task must release the reconnecting flag"
         );
         assert!(mux.reconnecting_since.lock().is_none());
+    }
+
+    // ---- dial-stall watchdog + suspect-slot routing ------------------------
+    //
+    // 2026-11-16 Foker: two video-pumped tunnels collapsed under congestion
+    // — dial frames left the client but the worker never processed them —
+    // and the pool kept round-robining fresh dials into the black hole for
+    // minutes (browser-perceived: every page hang for 30-65 s). The watchdog
+    // recycles a slot once its oldest unanswered dial exceeds
+    // PENDING_DIAL_STALL, and the dial path deprioritises suspect slots
+    // before that threshold hits.
+
+    #[tokio::test]
+    async fn suspect_slot_skipped_for_fresh_dials() {
+        let (m1, _ws1) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let (m2, _ws2) = MlessMultiplexer::test_mux(2, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&m1), Arc::clone(&m2)]);
+
+        // Slot 1 owns a dial that has hung past the suspect threshold.
+        let (sid, _srx) = m1.try_register_stream().unwrap();
+        *m1.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_SUSPECT - std::time::Duration::from_secs(1),
+        );
+
+        // Fresh dials must land on the clean slot 2.
+        let (picked, sid, _rx) = client.try_register_stream().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&picked, &m2),
+            "a suspect slot must not attract fresh dials"
+        );
+        assert_eq!(sid, 1, "the picked tunnel never dialed before");
+
+        // With the clean slot dead, the suspect slot is still usable — a
+        // stalled dial is a warning, not proof of death.
+        m2.dead.store(true, Ordering::Relaxed);
+        let (picked2, _sid2, _rx2) = client.try_register_stream().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&picked2, &m1),
+            "the suspect slot must serve as the last resort"
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_recycles_only_stalled_slots() {
+        let (stalled, _ws1) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let (healthy, _ws2) = MlessMultiplexer::test_mux(2, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&stalled), Arc::clone(&healthy)]);
+
+        stalled.try_register_stream().unwrap();
+        healthy.try_register_stream().unwrap();
+        *stalled.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
+        );
+
+        client.recycle_dial_stalled_slots().await;
+        assert!(
+            stalled.dead.load(Ordering::Relaxed),
+            "a dial hung past the stall threshold must recycle the slot"
+        );
+        assert!(
+            !healthy.dead.load(Ordering::Relaxed),
+            "a freshly dialed slot must never be recycled"
+        );
+
+        // The healthy slot's dial is what keeps the timestamp armed; the
+        // stalled slot's bookkeeping clears when its dial leaves the table.
+        stalled.close_stream(1);
+        assert!(stalled.pending_dial_since.lock().is_none());
     }
 }

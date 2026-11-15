@@ -2,22 +2,35 @@
 
 > 支持历史（Phase 0–3，2026-11-09/10 实施，commit 见 git log 的 a4302d9a…18dd82be）
 > 与执行计划原文已删，需要时从 git 历史找回 `docs/ipv6-plan.md`。
-> 背景：开发机局域网无全球 v6（路由器无 RA），上世界纯 v6 服务很少，v4-only
-> 功能无损失；真正的风险是物理网口获得全球 v6 后 Happy Eyeballs 让应用绕过
-> TUN——因此默认 v4-only + 泄漏防护，双栈经配置显式启用。
+> 背景：开发机局域网曾无全球 v6（路由器无 RA），v4-only 功能无损失；真正的
+> 风险是物理网口获得全球 v6 后 Happy Eyeballs 让应用绕过 TUN——因此默认
+> v4-only + 泄漏防护，双栈经配置显式启用。2026-11-14 起开发网（RT-AC86U）
+> 已全网下发 RA，Mac 与 Windows 测试机（192.168.50.75）均有 `240e:` 全球
+> v6，守卫场景已可在真实环境验证。
 
 ## 现状一览
 
 - **默认行为与全 v4 时代一致**：不配 `addr6` 时 TUN 只有 v4，fake-ip AAAA 回
-  空 NOERROR（sing-box/clash 同款）。
-- **泄漏防护**（macOS，默认开）：物理接口出现全球 v6（2000::/3）且隧道
-  v4-only 时，装 `::/1` + `8000::/1` **reject 路由**（ICMPv6 unreachable，
-  应用秒级回退 v4）。RA 中途到达由 route watcher 捕获；链路本地不受影响；
-  双栈时自动让位。
+  空 NOERROR（sing-box/clash 同款；由 `DnsHijack::v6_plane` 门禁实现）。
+- **泄漏防护**（全平台，默认开，`tun.ipv6_leak_guard`）：物理接口出现全球
+  v6（2000::/3）且隧道 v4-only 时封死 v6 出口，应用秒级回退 v4：
+  - **macOS**：`::/1` + `8000::/1` reject 路由（内核回 ICMPv6 unreachable），
+    `route -n monitor` watcher 捕获 RA 中途到达/离开。
+  - **Linux**：`ip -6 route replace unreachable ::/1 + 8000::/1`（main 表，
+    同 RTF_REJECT 语义），10s 轮询重估；链路本地 /64 更具体不受影响。
+  - **Windows**：`::/1` + `8000::/1` 捕获路由指到 wintun（iphlpapi 无
+    reject 路由类型），handler 对进来的 v6 包合成 ICMPv6 no-route；10s
+    轮询重估。v6 DNS（如路由器 RA 下发的 `240e:...::1`）同样被导入 TUN
+    劫持，不再旁路。
+  - **Android**：`VpnService.addRoute("::", 0)` 把 v6 导入 TUN，handler
+    同上拒绝；Kotlin 侧 `ProxyVpnService.applyVpnV6Address`。
+  - 共享数据面兜底：v4-only 隧道上的 v6 包（TCP/UDP）一律拒绝并合成
+    ICMPv6 type1 code0（`handler.rs` + `packet.rs::build_icmpv6_unreachable_ipv6`）。
 - **双栈数据面**：`tun.addr6` 启用后，TUN 配 v6 地址并接管 `::/1`+`8000::/1`，
   fake-ip AAAA 应答 v6 fake，IPv6 包（含扩展头链）与 v4 同路径 NAT/relay。
-  三平台齐备：macOS 双栈接口、Linux `ip -6` 策略路由 + ip6tables DNS
-  redirect、Android VpnService addAddress/addRoute。
+  四平台齐备：macOS 双栈接口、Linux `ip -6` 策略路由 + ip6tables DNS
+  redirect、Android VpnService addAddress/addRoute、Windows wintun v6
+  单播地址（iphlpapi `CreateUnicastIpAddressEntry`）+ 捕获路由。
 
 ## 配置字段速查
 
@@ -25,7 +38,7 @@
 |---|---|---|
 | `tun.addr` | `10.0.0.1/24` | v4 CIDR；v4 上限 /32。若直接给 v6 CIDR 则成为主地址 |
 | `tun.addr6` | 不配 | v6 CIDR（上限 /128）；**双栈总开关**；`""` 显式关闭 |
-| `tun.ipv6_leak_guard` | `true` | v4-only 时的 reject 路由防泄漏（仅 macOS） |
+| `tun.ipv6_leak_guard` | `true` | v4-only 时的 v6 出口封锁（全平台：macOS reject 路由 / Linux unreachable 路由 / Windows 捕获路由+handler ICMPv6 / Android ::/0 捕获） |
 | `dns.fakeip` | `198.18.0.0/15` | fake-ip v4 池 |
 | `dns.fakeip_inet6_range` | `fdfe:dcba:9876::/64` | fake-ip v6 池；::1 保留给 TUN，::2 起分配；/1…/126 可配 |
 | `dns.domain_strategy` | `prefer_ipv4` | `prefer_ipv4` / `prefer_ipv6`（DoH 引导 AAAA 优先）/ `ipv4_only`（AAAA 一律空，只查 A） |
@@ -37,8 +50,10 @@
 
 ## 未决事项
 
-1. **真机验证待跑**：`sudo scripts/test_v6_leak_guard.sh`（v4-only 防泄漏 +
-   运行中加/摘全球 v6 别名的动态路径 + addr6 端到端核对清单）。
+1. **真机验证**（脚本已备齐，环境已具备——开发网 2026-11-14 起有真实 RA）：
+   `sudo scripts/test_v6_leak_guard.sh`（macOS）/
+   `sudo scripts/test_v6_leak_guard_linux.sh`（Linux）/
+   `scripts/test_v6_leak_guard_windows.ps1`（Windows，含 B1-B5 核对清单）。
 2. **docker v6 自动化另行决策**：配方只作手工复现（见下），何时接入
    `anywhere/harness` 与 CI 未定。
 3. **mless keepalive 通知丢失竞态（可选加固，2026-11-10 发现）**：唤醒风暴时

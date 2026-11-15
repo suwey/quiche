@@ -6,9 +6,12 @@
 //! non-direct plans, fake-ip mode answers A with a v4 fake from the
 //! configured CIDR and AAAA with a v6 fake from the pool set by
 //! `fakeip_inet6_range` (default `fdfe:dcba:9876::/64`) — both addresses
-//! restore the same domain in the TUN handler. Direct plans (and
-//! fakeip-filtered domains) resolve for real through the normal upstream
-//! chain, with upstream AAAA records passed through untouched. The
+//! restore the same domain in the TUN handler. When the tunnel has no v6
+//! data plane (`tun.addr6` unset), the fake-ip AAAA arm answers empty
+//! NOERROR instead so Happy Eyeballs clients fall back to the A answer
+//! instead of chasing a destination the tunnel cannot carry. Direct plans
+//! (and fakeip-filtered domains) resolve for real through the normal
+//! upstream chain, with upstream AAAA records passed through untouched. The
 //! `domain_strategy` knob (default `prefer_ipv4`, sing-box's analogue
 //! scoped to this DNS layer) governs AAAA: `ipv4_only` answers every AAAA
 //! with an empty NOERROR before the fake-ip or upstream path and never
@@ -103,8 +106,14 @@ pub const DNS_REDIRECT_PORT: u16 = 1053;
 /// `223.5.5.5` is injected automatically.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DnsConfig {
-    #[serde(default = "default_direct", deserialize_with = "de_upstream_list")]
-    pub direct: Vec<String>,
+    /// Plain-UDP upstreams for the direct plan. `None` (omitted in config)
+    /// selects the **mode-scoped defaults** at engine build time: public v4
+    /// resolvers on a v4-capable tunnel, public v6 resolvers on a v6-primary
+    /// tunnel — the v4 defaults are unreachable there (no v4 capture routes;
+    /// the hijack engine's bypass sockets time out against them, observed in
+    /// the field). See [`DnsConfig::effective_direct`].
+    #[serde(default, deserialize_with = "de_opt_upstream_list")]
+    pub direct: Option<Vec<String>>,
     #[serde(default = "default_remote", deserialize_with = "de_upstream_list")]
     pub remote: Vec<String>,
     /// Fake-IP v4 CIDR, e.g. "198.18.0.0/15". Enabled by default for TUN so
@@ -167,7 +176,7 @@ pub struct DnsConfig {
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
-            direct: default_direct(),
+            direct: None,
             remote: default_remote(),
             fakeip: default_fakeip(),
             fakeip_inet6_range: default_fakeip_inet6_range(),
@@ -227,6 +236,36 @@ fn strategy_suppresses_aaaa(strategy: DomainStrategy, qtype: u16) -> bool {
     strategy == DomainStrategy::Ipv4Only && qtype == 28
 }
 
+/// Wire answer for the fake-ip AAAA arm. With a v6 data plane
+/// (`tun.addr6` set) the dual-family pool answers a v6 fake; without one,
+/// empty NOERROR — a fake v6 would send clients after a destination the
+/// tunnel cannot carry, while the empty answer makes Happy Eyeballs fall
+/// back to the A answer immediately (sing-box/clash convention,
+/// docs/ipv6.md 现状一览). Pure so tests can pin the wire shapes.
+fn fakeip_aaaa_response(
+    query: &[u8], pair: FakeIpPair, v6_plane: bool,
+) -> Option<Vec<u8>> {
+    if v6_plane {
+        build_aaaa_response(query, pair.v6)
+    } else {
+        build_empty_response(query)
+    }
+}
+
+/// Wire answer for the fake-ip A arm — the v4 mirror of
+/// [`fakeip_aaaa_response`]: on a v6-primary tunnel (`tun.addr` is a v6
+/// CIDR) a fake A would send clients at 198.18.x with no v4 data plane to
+/// carry them, so the A query gets an empty NOERROR instead.
+fn fakeip_a_response(
+    query: &[u8], pair: FakeIpPair, v4_plane: bool,
+) -> Option<Vec<u8>> {
+    if v4_plane {
+        build_a_response(query, pair.v4)
+    } else {
+        build_empty_response(query)
+    }
+}
+
 fn default_direct() -> Vec<String> {
     vec![
         // "https://doh.pub/dns-query".to_string(),
@@ -235,6 +274,58 @@ fn default_direct() -> Vec<String> {
         "223.5.5.5".to_string(),
         "114.114.114.114".to_string(),
     ]
+}
+
+/// Mode-scoped v6 defaults for a v6-primary tunnel: both probed reachable
+/// (Alibaba `2400:3200::1`/`2400:3200:baba::1`, DNSPod `2402:4e00::`; 15 ms
+/// RTT from the dev network). 114DNS provides no v6 service at all, so the
+/// v4 default pair cannot be carried over — DNSPod replaces it.
+fn default_direct_v6() -> Vec<String> {
+    vec!["2400:3200::1".to_string(), "2402:4e00::".to_string()]
+}
+
+/// Mode-scoped effective direct upstreams.
+///
+/// `v4_plane` is the tunnel's v4 capability (`tun.addr` carries a v4 CIDR).
+/// Explicit `[dns].direct` entries always win; `None` falls back to the
+/// family the tunnel can actually reach — on a v6-primary tunnel the v4
+/// public resolvers sit behind the void (no v4 capture routes; the hijack
+/// engine's bypass sockets time out against them, observed in the field),
+/// so public v6 resolvers are the correct defaults there.
+pub fn effective_direct(config: &DnsConfig, v4_plane: bool) -> Vec<String> {
+    config.direct.clone().unwrap_or_else(|| {
+        if v4_plane {
+            default_direct()
+        } else {
+            default_direct_v6()
+        }
+    })
+}
+
+/// Whether the config's first TUN inbound is a v6-primary tunnel (its
+/// `addr` is a v6 CIDR). Shared by the config-level consumers of
+/// [`effective_direct`] (geo refresh DNS, ECH bootstrap) that run before
+/// the TunConfig is built.
+pub fn tun_v4_plane(config: &crate::config::Config) -> bool {
+    config
+        .inbounds_by_type("tun")
+        .first()
+        .and_then(|t| {
+            t.addr
+                .as_deref()
+                .and_then(|a| a.split('/').next())
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+        })
+        .map(|ip| ip.is_ipv4())
+        .unwrap_or(true) // no tun inbound: desktop DNS semantics stay v4
+}
+
+/// `de_upstream_list` for the Option field: `None` when omitted.
+fn de_opt_upstream_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(de_upstream_list(deserializer)?))
 }
 fn default_remote() -> Vec<String> {
     vec!["8.8.8.8".to_string(), "1.1.1.1".to_string()]
@@ -729,6 +820,14 @@ pub struct DnsHijack {
     /// AAAA family strategy from `dns.domain_strategy`. Static hosts
     /// entries outrank it; see [`DomainStrategy`].
     strategy: DomainStrategy,
+    /// Whether the tunnel this hijack serves has a v6 data plane
+    /// (`tun.addr6` set, or `tun.addr` itself is a v6 CIDR). Gates the
+    /// fake-ip AAAA arm: without it, AAAA is answered empty NOERROR (see
+    /// [`fakeip_aaaa_response`]).
+    v6_plane: bool,
+    /// v4 mirror of [`Self::v6_plane`]: false on a v6-primary tunnel
+    /// (`tun.addr` is a v6 CIDR), gating the fake-ip A arm.
+    v4_plane: bool,
 }
 
 impl DnsHijack {
@@ -747,7 +846,8 @@ impl DnsHijack {
     }
 
     pub fn new(
-        config: &DnsConfig, local_direct: bool, rules: Arc<Rules>,
+        config: &DnsConfig, local_direct: bool, v4_plane: bool, v6_plane: bool,
+        rules: Arc<Rules>,
         registry: Arc<HashMap<String, Arc<dyn OutboundClient>>>, io: DnsHijackIo,
     ) -> Result<Self, String> {
         let DnsHijackIo {
@@ -761,7 +861,7 @@ impl DnsHijack {
         // resolver for its own hostname, and the same address doubles as the
         // plain fallback when DoH fails or is disabled.
         let direct_upstreams = crate::dns::https_record::with_plain_bootstrap(
-            parse_upstreams_ordered(&config.direct)?,
+            parse_upstreams_ordered(&effective_direct(config, v4_plane))?,
         );
 
         // remote group: resolution happens EXCLUSIVELY at the proxy server
@@ -906,6 +1006,8 @@ impl DnsHijack {
             shutdown,
             hosts,
             strategy: config.domain_strategy,
+            v6_plane,
+            v4_plane,
         })
     }
 
@@ -1007,8 +1109,10 @@ impl DnsHijack {
         }
 
         // AAAA handling follows the plan: on non-direct plans the fake-ip
-        // branch below answers AAAA with a v6 fake (dual-family fake pool);
-        // on direct plans and with fake-ip off the query falls through to
+        // branch below answers AAAA with a v6 fake (dual-family fake pool)
+        // when the tunnel has a v6 data plane, and with empty NOERROR when
+        // it does not (`tun.addr6` unset — see `fakeip_aaaa_response`); on
+        // direct plans and with fake-ip off the query falls through to
         // the normal upstream chain and AAAA records pass through untouched
         // (only `apply_txn_id` rewrites bytes, record-type agnostic).
 
@@ -1076,9 +1180,20 @@ impl DnsHijack {
                 .is_some_and(|f| f.should_skip(&q.name))
         {
             let pair = fakeip.allocate(&q.name).await;
+            // v4-only tunnel + leak guard: the AAAA arm returns empty NOERROR
+            // so Happy Eyeballs never even attempts a v6 connection. Log it —
+            // this is the only layer whose per-query behavior is otherwise
+            // invisible in the logs when verifying that v6 stays blocked.
+            if q.qtype != 1 && !self.v6_plane {
+                log::debug!(
+                    "DNS gate: {} (type {}) → empty NOERROR (v6_plane=false, leak guard)",
+                    q.name,
+                    q.qtype,
+                );
+            }
             if let Some(resp) = match q.qtype {
-                1 => build_a_response(query, pair.v4),
-                _ => build_aaaa_response(query, pair.v6),
+                1 => fakeip_a_response(query, pair, self.v4_plane),
+                _ => fakeip_aaaa_response(query, pair, self.v6_plane),
             } {
                 self.populate_reverse_cache(&resp, &q.name).await;
                 self.cache
@@ -1191,7 +1306,10 @@ impl DnsHijack {
                 s
             },
             None => {
-                let s = match bind_udp_bypass("0.0.0.0:0".parse().unwrap()).await
+                let s = match bind_udp_bypass(
+                    crate::outbound::common::wildcard_bind_addr_for(addr),
+                )
+                .await
                 {
                     Ok(s) => s,
                     Err(e) => {
@@ -1233,7 +1351,7 @@ impl DnsHijack {
                 }
                 sock = {
                     let fresh_socket = match bind_udp_bypass_fallback(
-                        "0.0.0.0:0".parse().unwrap(),
+                        crate::outbound::common::wildcard_bind_addr_for(addr),
                     )
                     .await
                     {
@@ -1614,7 +1732,10 @@ mod tests {
             remote = "1.1.1.1"
         "#;
         let cfg: DnsConfig = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.direct, vec!["8.8.8.8"]);
+        assert_eq!(
+            cfg.direct,
+            Some(vec!["8.8.8.8".to_string()])
+        );
         assert_eq!(cfg.remote, vec!["1.1.1.1"]);
     }
 
@@ -1882,6 +2003,61 @@ mod tests {
     }
 
     #[test]
+    fn fakeip_aaaa_answers_v6_fake_only_with_a_v6_plane() {
+        let query = wire::build_dns_query("proxy.example", 28);
+        let pair = FakeIpPair {
+            v4: std::net::Ipv4Addr::new(198, 18, 0, 7),
+            v6: std::net::Ipv6Addr::new(
+                0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 7,
+            ),
+        };
+
+        // v6 plane on (tun.addr6 set): real AAAA answer with the v6 fake.
+        let resp = fakeip_aaaa_response(&query, pair, true)
+            .expect("AAAA answer must build");
+        assert_eq!(&resp[..2], &query[..2], "txn id echoed");
+        let answer = &resp[query.len()..];
+        assert_eq!(&answer[2..4], &[0x00, 0x1C], "TYPE must be AAAA (28)");
+        assert_eq!(&answer[10..12], &[0x00, 0x10], "RDLENGTH must be 16");
+        assert_eq!(&answer[12..28], &pair.v6.octets());
+
+        // v6 plane off (addr6 unset): empty NOERROR so Happy Eyeballs
+        // clients fall back to the A answer instead of the uncarryable v6.
+        let resp = fakeip_aaaa_response(&query, pair, false)
+            .expect("empty answer must build");
+        assert_eq!(resp[2] & 0x80, 0x80, "QR set");
+        assert_eq!(resp[3] & 0x0F, 0, "RCODE NOERROR");
+        assert_eq!(&resp[6..12], &[0, 0, 0, 0, 0, 0], "zero answer counts");
+    }
+
+    #[test]
+    fn fakeip_a_answers_v4_fake_only_with_a_v4_plane() {
+        let query = wire::build_dns_query("proxy.example", 1);
+        let pair = FakeIpPair {
+            v4: std::net::Ipv4Addr::new(198, 18, 0, 7),
+            v6: std::net::Ipv6Addr::new(
+                0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 7,
+            ),
+        };
+
+        // v4 plane on: real A answer with the v4 fake.
+        let resp = fakeip_a_response(&query, pair, true)
+            .expect("A answer must build");
+        let answer = &resp[query.len()..];
+        assert_eq!(&answer[2..4], &[0x00, 0x01], "TYPE must be A (1)");
+        assert_eq!(&answer[10..12], &[0x00, 0x04], "RDLENGTH must be 4");
+        assert_eq!(&answer[12..16], &pair.v4.octets());
+
+        // v6-primary tunnel (no v4 plane): empty NOERROR — a fake A would
+        // send clients at 198.18.x with nothing to carry them.
+        let resp = fakeip_a_response(&query, pair, false)
+            .expect("empty answer must build");
+        assert_eq!(resp[2] & 0x80, 0x80, "QR set");
+        assert_eq!(resp[3] & 0x0F, 0, "RCODE NOERROR");
+        assert_eq!(&resp[6..12], &[0, 0, 0, 0, 0, 0], "zero answer counts");
+    }
+
+    #[test]
     fn hosts_answer_wire_format_resolves_query_name() {
         let query = wire::build_dns_query("nas.lan", 1);
         let resp = build_a_response(&query, std::net::Ipv4Addr::new(192, 168, 50, 10))
@@ -1920,7 +2096,7 @@ mod tests {
             fakeip = "198.18.0.0/15"
         "#;
         let cfg: DnsConfig = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.direct.len(), 2);
+        assert_eq!(cfg.direct.as_ref().map(|d| d.len()), Some(2));
         assert_eq!(cfg.remote.len(), 2);
         assert_eq!(cfg.fakeip, Some("198.18.0.0/15".to_string()));
     }
@@ -1947,18 +2123,37 @@ mod tests {
     fn dns_config_deserialize_default() {
         let toml = "";
         let cfg: DnsConfig = toml::from_str(toml).unwrap();
+        // Omitted [dns].direct selects mode-scoped defaults at engine build
+        // time — `None` here, expanded by `effective_direct` per family.
+        assert_eq!(cfg.direct, None);
         assert_eq!(
-            cfg.direct,
-            vec![
-                // "https://doh.pub/dns-query",
-                // "https://dns.alidns.com/dns-query",
-                // "https://doh.360.cn/dns-query",
-                "223.5.5.5",
-                "114.114.114.114",
-            ]
+            effective_direct(&cfg, true),
+            vec!["223.5.5.5", "114.114.114.114"]
+        );
+        assert_eq!(
+            effective_direct(&cfg, false),
+            vec!["2400:3200::1", "2402:4e00::"]
         );
         assert_eq!(cfg.remote, vec!["8.8.8.8", "1.1.1.1"]);
         assert_eq!(cfg.fakeip, Some("198.18.0.0/15".to_string()));
+    }
+
+    #[test]
+    fn effective_direct_explicit_entries_always_win() {
+        // Explicit upstreams are family-agnostic user intent: they win on
+        // both planes (the engine picks the socket family per address).
+        let toml = r#"
+            direct = ["223.5.5.5", "2400:3200::1"]
+        "#;
+        let cfg: DnsConfig = toml::from_str(toml).unwrap();
+        assert_eq!(
+            effective_direct(&cfg, true),
+            vec!["223.5.5.5", "2400:3200::1"]
+        );
+        assert_eq!(
+            effective_direct(&cfg, false),
+            vec!["223.5.5.5", "2400:3200::1"]
+        );
     }
 
     #[test]

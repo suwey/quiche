@@ -108,29 +108,6 @@ pub fn check_config(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// On desktop: called by `main.rs` with `tun_fd: None`.
 /// On Android: called by `android/jni.rs` with `tun_fd: Some(fd)`.
 pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
-    // --- Cache store (persistent state + runtime status) ---
-    let cache_dir_path = opts
-        .cache_dir
-        .as_ref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    // Crash reports follow the cache dir (crash.log next to cache.db).
-    crate::crash_report::set_output_dir(&cache_dir_path);
-    let db_path = cache_dir_path.join("cache.db");
-    let json_dir = if cfg!(target_os = "android") {
-        Some(cache_dir_path.clone())
-    } else {
-        None
-    };
-    let cache: Arc<cache::CacheStore> = Arc::new(
-        cache::CacheStore::open(&db_path, json_dir).unwrap_or_else(|e| {
-            log::warn!("Failed to open cache.db: {e}, using ephemeral store");
-            cache::CacheStore::ephemeral()
-        }),
-    );
-    let sink: cache::SharedSink = cache.clone();
-    sink.emit(cache::StatusEvent::Phase(cache::EnginePhase::Starting));
-
     // Resolve the actual config file path as an absolute path.
     // This is stored in context so `PUT /configs` can always write back to
     // the correct file — regardless of how the config was loaded.
@@ -295,9 +272,54 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // --- Cache store (persistent state + runtime status) ---
+    // Directory resolution order: explicit `opts.cache_dir` (Android
+    // filesDir) → config `[common].cache_dir` → CWD. Initialized after
+    // config load (and logger init) so the desktop runner honors
+    // `[common].cache_dir` too — the previous CWD-only default left
+    // cache.db scattered in whatever directory the process started in,
+    // and made engine_status.json impossible to locate for scripts.
+    let cache_dir_path = opts
+        .cache_dir
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            config
+                .common
+                .cache_dir
+                .clone()
+                .map(std::path::PathBuf::from)
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    std::fs::create_dir_all(&cache_dir_path).ok();
+    // Crash reports follow the cache dir (crash.log next to cache.db).
+    crate::crash_report::set_output_dir(&cache_dir_path);
+    let db_path = cache_dir_path.join("cache.db");
+    // engine_status.json: Android reads it for UI sync (filesDir); desktop
+    // writes it next to cache.db too so test scripts and supervisors can
+    // poll the lifecycle phase instead of scraping logs.
+    let json_dir = Some(cache_dir_path.clone());
+    let cache: Arc<cache::CacheStore> = Arc::new(
+        cache::CacheStore::open(&db_path, json_dir).unwrap_or_else(|e| {
+            log::warn!("Failed to open cache.db: {e}, using ephemeral store");
+            cache::CacheStore::ephemeral()
+        }),
+    );
+    log::info!("Cache directory: {}", cache_dir_path.display());
+    let sink: cache::SharedSink = cache.clone();
+    sink.emit(cache::StatusEvent::Phase(cache::EnginePhase::Starting));
+
     // --- Stale routing cleanup (Linux + Windows) ---
     #[cfg(target_os = "linux")]
     {
+        crate::inbound::tun::cleanup_stale_routing();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // A crash / SIGKILL bypasses every Drop-based cleanup: capture and
+        // guard routes, the fdfe::/16 aggregate, NDP leftovers and a disabled
+        // pf all survive the process. Sweep them before anything dials.
         crate::inbound::tun::cleanup_stale_routing();
     }
 
@@ -365,10 +387,13 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     // fake-ip DNS once the TUN is up and would return 198.18.x.x. Pick the
     // plain-IP entries from [dns].direct; fall back to 223.5.5.5 if none.
     let dns_plain: Vec<std::net::SocketAddr> = {
-        let mut v: Vec<std::net::SocketAddr> = config
-            .dns
-            .direct
-            .iter()
+        // Mode-scoped defaults: a v6-primary tunnel must resolve its geo
+        // hosts via public v6 resolvers (the v4 ones are unreachable).
+        let mut v: Vec<std::net::SocketAddr> = crate::dns::effective_direct(
+            &config.dns,
+            crate::dns::tun_v4_plane(&config),
+        )
+        .iter()
             .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
             .map(|ip| std::net::SocketAddr::new(ip, 53))
             .collect();
@@ -542,6 +567,12 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
             // whether to set system DNS.
             let mut tun_config = tun_config;
             tun_config.fakeip_enabled = fakeip_enabled;
+            // The data planes follow the tun address families. Without a
+            // family's plane the DNS layer answers that family's fake-ip
+            // with empty NOERROR so clients never chase a destination the
+            // tunnel cannot carry (docs/ipv6.md 现状一览).
+            let v4_plane_enabled = tun_config.addr.is_ipv4();
+            let v6_plane_enabled = tun_config.v6_addr.is_some();
             let dns_cfg_for_builder = dns_cfg.clone();
             let rules_for_builder = rules.clone();
             let registry_clients = registry.clients_arc();
@@ -562,6 +593,8 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
                 DnsHijack::new(
                     &dns_cfg_for_builder,
                     local_direct,
+                    v4_plane_enabled,
+                    v6_plane_enabled,
                     rules_for_builder,
                     registry_clients,
                     crate::dns::DnsHijackIo {
@@ -907,10 +940,28 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(not(target_os = "android"))]
     {
+        // SIGTERM: launchd/systemd/service managers stop daemons with it.
+        // Without a handler it terminates the process outright and none of
+        // the Drop-based cleanup below (routes, pf, DNS restore) runs,
+        // leaving the machine's routing table polluted. Non-unix has no
+        // SIGTERM; a never-resolving future keeps the arm inert there.
+        #[cfg(unix)]
+        let mut sigterm = {
+            use tokio::signal::unix::{signal, SignalKind};
+            signal(SignalKind::terminate())
+                .expect("install SIGTERM handler")
+        };
+        #[cfg(unix)]
+        let sigterm_fut = sigterm.recv();
+        #[cfg(not(unix))]
+        let sigterm_fut = std::future::pending::<()>();
         tokio::select! {
             _ = futures_util::future::join_all(tasks.iter_mut()) => {},
             _ = tokio::signal::ctrl_c() => {
                 log::info!("Shutdown signal received, exiting...");
+            },
+            _ = sigterm_fut => {
+                log::info!("SIGTERM received, shutting down...");
             },
             _ = ctx.shutdown_signal.notified() => {
                 log::info!("In-process restart requested, shutting down...");
