@@ -54,13 +54,17 @@ impl H3Session {
         let addr = super::resolve_addr(&config).await?;
 
         // Bind in the resolved family — an AF_INET socket cannot connect()
-        // to a v6 server (same pattern as outbound/quic.rs).
-        let udp_socket = tokio::net::UdpSocket::bind(match addr {
-            std::net::SocketAddr::V4(_) => "0.0.0.0:0",
-            std::net::SocketAddr::V6(_) => "[::]:0",
-        })
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?;
+        // to a v6 server (same pattern as outbound/quic.rs). The socket must
+        // carry the per-platform TUN bypass (SO_MARK / VpnService.protect /
+        // IP_BOUND_IF / IP_UNICAST_IF): an unbound socket's QUIC uplink
+        // packets are captured by the TUN routes and re-fed into this same
+        // outbound (see the Windows self-DDoS precedent in outbound/common.rs).
+        let udp_socket =
+            crate::outbound::common::bind_udp_bypass(
+                crate::outbound::common::wildcard_bind_addr_for(addr),
+            )
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?;
         udp_socket
             .connect(addr)
             .await
@@ -522,13 +526,17 @@ impl H3ConnectionManager {
     /// Create a new QUIC + H3 connection and start the event router task.
     async fn connect_new(&self) -> io::Result<H3PoolEntry> {
         // Bind in the resolved family — an AF_INET socket cannot connect()
-        // to a v6 server (same pattern as outbound/quic.rs).
-        let udp_socket = tokio::net::UdpSocket::bind(match self.addr {
-            std::net::SocketAddr::V4(_) => "0.0.0.0:0",
-            std::net::SocketAddr::V6(_) => "[::]:0",
-        })
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?;
+        // to a v6 server (same pattern as outbound/quic.rs). The socket must
+        // carry the per-platform TUN bypass (SO_MARK / VpnService.protect /
+        // IP_BOUND_IF / IP_UNICAST_IF): an unbound socket's QUIC uplink
+        // packets are captured by the TUN routes and re-fed into this same
+        // outbound (see the Windows self-DDoS precedent in outbound/common.rs).
+        let udp_socket =
+            crate::outbound::common::bind_udp_bypass(
+                crate::outbound::common::wildcard_bind_addr_for(self.addr),
+            )
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?;
         udp_socket
             .connect(self.addr)
             .await

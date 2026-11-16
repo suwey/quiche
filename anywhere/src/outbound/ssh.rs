@@ -787,11 +787,10 @@ impl SshOutboundClient {
 
         // The relay endpoint's family decides the local bind family — an
         // AF_INET socket cannot send to a v6 relay (and vice versa).
-        let local =
-            UdpSocket::bind(crate::outbound::common::wildcard_bind_addr_for(
-                relay_addr,
-            ))
-            .await?;
+        let local = crate::outbound::common::bind_udp_bypass(
+            crate::outbound::common::wildcard_bind_addr_for(relay_addr),
+        )
+        .await?;
         log::info!(
             "ssh outbound UDP ASSOCIATE relay={relay_addr}, local={}",
             local.local_addr()?,

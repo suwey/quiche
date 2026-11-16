@@ -273,8 +273,11 @@ mod windows {
             // before fast-failing. Returning from the handler lets UCRT
             // continue its normal fast-fail path, so exit codes / WER dumps
             // are unchanged.
-            let prev = signal(SIGABRT, on_sigabrt as usize);
-            SetUnhandledExceptionFilter(on_unhandled_exception as usize);
+            let prev =
+                signal(SIGABRT, on_sigabrt as *const () as usize);
+            SetUnhandledExceptionFilter(
+                on_unhandled_exception as *const () as usize,
+            );
             if std::env::var_os("ANYWHERE_CRASH_TEST").is_some() {
                 let _ = std::fs::write(
                     std::env::temp_dir().join("aborthook_install.txt"),
@@ -295,9 +298,9 @@ mod windows {
     unsafe extern "system" fn on_unhandled_exception(ptr: *mut ExceptionPointers) -> i32 {
         let mut body = process_snapshot();
         if !ptr.is_null() {
-            let p = &*ptr;
+            let p = unsafe { &*ptr };
             if !p.record.is_null() {
-                let rec = &*p.record;
+                let rec = unsafe { &*p.record };
                 body.push_str(&format!(
                     "exception code: 0x{:08x} at {:?}\n",
                     rec.exception_code, rec.exception_address,

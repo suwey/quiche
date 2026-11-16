@@ -7,6 +7,12 @@ edition = { workspace = true }
 name = "anywhere"
 crate-type = ["lib", "cdylib"]
 
+[lints]
+# Deliberately empty (silences cargo's missing-lints-inheritance warning):
+# the workspace lints set clippy::mem_forget = "deny", and this crate
+# legitimately uses std::mem::forget (main.rs: fd-leak prevention) —
+# inheriting would fail every build.
+
 [dependencies]
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }

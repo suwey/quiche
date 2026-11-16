@@ -25,13 +25,22 @@
 //! - `tun.addr6` set → dual-stack: a v6 unicast address is added to the
 //!   adapter via iphlpapi (the `tun` crate cannot) and `::/1`+`8000::/1`
 //!   become capture routes into the TUN's v6 data plane.
-//! - `tun.addr6` unset + `ipv6_leak_guard` + a physical interface holds a
-//!   global v6 (2000::/3) → the same prefixes are installed as capture
+//! - `tun.addr6` unset + a physical interface holds a global v6
+//!   (2000::/3) → the same prefixes are installed as capture
 //!   routes into the TUN where the handler rejects the packets with ICMPv6
 //!   no-route (iphlpapi has no reject-route flavor, so the in-handler
 //!   answer is the Windows equivalent of macOS's RTF_REJECT). A 10 s poll
 //!   watcher (`TunInbound::new`) re-evaluates both directions mid-session,
 //!   mirroring the macOS route watcher.
+//!
+//! v4 plane (family-swapped mirror of the above; macos.rs is the
+//! reference implementation):
+//! - `tun.addr` v6-primary + a physical interface holds a global v4
+//!   (private NAT'd space included) → `0.0.0.0/1` +
+//!   `128.0.0.0/1` are installed as capture routes into the TUN — the
+//!   builder gave the adapter the guard-only TEST-NET-1 v4 address for
+//!   exactly this — where the handler answers ICMPv4 net-unreachable.
+//!   The same 10 s poll watcher re-evaluates both guards mid-session.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -44,6 +53,13 @@ use super::windows_route;
 const V6_SPLIT_PREFIXES: [(IpAddr, u8); 2] = [
     (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1),                      // ::/1
     (IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)), 1), // 8000::/1
+];
+
+/// The v4 prefixes the v4 leak guard needs: the two halves of the IPv4
+/// space, more specific than any default route (macos.rs `V4_GUARD_ROUTES`).
+const V4_SPLIT_PREFIXES: [(IpAddr, u8); 2] = [
+    (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),       // 0.0.0.0/1
+    (IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1), // 128.0.0.0/1
 ];
 
 /// Remove leftover TUN routes from a previous run that crashed without
@@ -105,6 +121,8 @@ struct InstalledRoute {
 /// - Default route via TUN (0.0.0.0/1 + 128.0.0.0/1 split trick)
 /// - v6 plane: dual-stack capture routes, or the leak guard's
 ///   capture-into-TUN rejection when the tunnel is v4-only
+/// - v4 plane: the leak guard's capture-into-TUN rejection when the
+///   tunnel is v6-primary (family-swapped mirror of the v6 plane)
 /// - Cleanup of routes on drop
 ///
 /// DNS is deliberately left to the system resolver, but every configured
@@ -121,8 +139,9 @@ pub struct WindowsTunManager {
     v6_addr: Option<Ipv6Addr>,
     /// Prefix length for the v6 unicast address add.
     v6_prefix: u8,
-    /// v4-only leak guard (macOS `ipv6_leak_guard` semantics).
-    ipv6_leak_guard: bool,
+    /// Whether the v4 guard capture routes are currently installed —
+    /// `reconcile_v4_guard`'s state flag (macOS `v4_guard_installed`).
+    v4_guard_installed: bool,
     /// The adapter's IfIndex, resolved once and reused by the watcher.
     iface_index: Option<u32>,
     /// Split-default routes installed by `setup_routing` (exact cleanup).
@@ -132,6 +151,10 @@ pub struct WindowsTunManager {
     /// Leak-guard capture routes (`tun.addr6` unset). Tracked separately
     /// so the watcher can install/remove them independently.
     guard_routes: Vec<InstalledRoute>,
+    /// v4 leak-guard capture routes (`tun.addr` v6-primary). Tracked
+    /// separately from `guard_routes`: the v6 reconcile drains that vec
+    /// unconditionally, so sharing it would corrupt the v4 state machine.
+    v4_guard_routes: Vec<InstalledRoute>,
     /// DNS-hijack host routes: one /32 (v4) or /128 (v6) per configured
     /// system DNS server, steering every resolver query into the TUN funnel.
     dns_routes: Vec<InstalledRoute>,
@@ -144,18 +167,14 @@ impl WindowsTunManager {
             tun_addr,
             v6_addr: None,
             v6_prefix: 64,
-            ipv6_leak_guard: true,
+            v4_guard_installed: false,
             iface_index: None,
             installed_routes: Vec::new(),
             v6_routes: Vec::new(),
             guard_routes: Vec::new(),
+            v4_guard_routes: Vec::new(),
             dns_routes: Vec::new(),
         }
-    }
-
-    /// macOS-parity leak-guard switch (see `macos.rs:120-131`).
-    pub fn set_ipv6_leak_guard(&mut self, enabled: bool) {
-        self.ipv6_leak_guard = enabled;
     }
 
     /// Configure the v6 data plane (`tun.addr6`): when set, the adapter
@@ -305,6 +324,66 @@ impl WindowsTunManager {
         }
     }
 
+    /// Install the v4 leak-guard capture routes (v6-primary tunnel +
+    /// physical global v4): v4 packets are steered into the TUN where the
+    /// handler answers ICMPv4 net-unreachable (see `handler.rs`).
+    fn install_v4_guard_routes(
+        &mut self, iface_index: u32,
+    ) -> Result<(), String> {
+        for (prefix, prefix_len) in V4_SPLIT_PREFIXES {
+            // Delete-before-install keeps re-runs (watcher retries, partial
+            // previous installs) idempotent.
+            let _ = windows_route::route_delete(
+                prefix,
+                prefix_len,
+                iface_index,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            );
+            windows_route::route_add(
+                prefix,
+                prefix_len,
+                iface_index,
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            )
+            .map_err(|e| {
+                format!(
+                    "v4 guard route add {prefix}/{prefix_len} failed \
+                     (Win32 error {e})"
+                )
+            })?;
+            // Record only after a successful install so cleanup stays exact.
+            self.v4_guard_routes.push(InstalledRoute {
+                prefix,
+                prefix_len,
+                iface_index,
+                next_hop: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            });
+        }
+        self.v4_guard_installed = true;
+        Ok(())
+    }
+
+    /// Remove the v4 leak-guard capture routes. Idempotent.
+    fn remove_v4_guard_routes(&mut self) {
+        for route in self.v4_guard_routes.drain(..) {
+            if let Err(e) = windows_route::route_delete(
+                route.prefix,
+                route.prefix_len,
+                route.iface_index,
+                route.next_hop,
+            ) {
+                log::warn!(
+                    "Windows v4 guard route delete {}/{} failed \
+                     (Win32 error {})",
+                    route.prefix,
+                    route.prefix_len,
+                    e
+                );
+            }
+        }
+        self.v4_guard_installed = false;
+    }
+
     /// Install DNS-hijack host routes: one /32 (v4) or /128 (v6) per
     /// configured system DNS server, pointing at the TUN.
     ///
@@ -397,16 +476,12 @@ impl WindowsTunManager {
 
     /// Leak-guard state machine, evaluated at setup and by the poll
     /// watcher: v4-only tunnel + physical global v6 → install capture
-    /// routes; physical v6 gone (or guard disabled) → remove. Mirrors
-    /// macOS `reconcile_routes` (macos.rs:896-910).
+    /// routes; physical v6 gone → remove. Mirrors macOS
+    /// `reconcile_routes` (macos.rs:896-910).
     pub fn reconcile_v6_guard(&mut self) {
         // Dual-stack tunnels own the v6 space via capture routes; the
         // guard never runs alongside them.
         if self.v6_addr.is_some() {
-            return;
-        }
-        if !self.ipv6_leak_guard {
-            self.remove_guard_routes();
             return;
         }
         let physical_v6 =
@@ -434,6 +509,49 @@ impl WindowsTunManager {
                 self.remove_guard_routes();
                 log::info!(
                     "Windows v6 leak guard removed (physical global v6 gone)"
+                );
+            },
+            _ => {},
+        }
+    }
+
+    /// Leak-guard state machine for the v4 plane, evaluated at setup and
+    /// by the poll watcher: v6-primary tunnel + physical global v4 →
+    /// install capture routes; physical v4 gone → remove. Mirror of
+    /// `reconcile_v6_guard`, family-swapped.
+    pub fn reconcile_v4_guard(&mut self) {
+        // v4-capable tunnels own the v4 space via the split-default
+        // routes; the guard never runs alongside them (mirror of the v6
+        // check above).
+        if matches!(self.tun_addr, IpAddr::V4(_)) {
+            return;
+        }
+        let physical_v4 = physical_iface_global_v4(self.iface_index);
+        match (self.v4_guard_installed, physical_v4) {
+            (false, true) => match self.iface_index {
+                Some(idx) => {
+                    match self.install_v4_guard_routes(idx) {
+                        Ok(()) => log::info!(
+                            "Windows v4 leak guard: 0.0.0.0/1 + 128.0.0.0/1 \
+                             captured into the TUN — the tunnel is v6-primary, \
+                             so IPv4 is contained (handler answers ICMPv4 \
+                             net-unreachable)"
+                        ),
+                        Err(e) => log::warn!(
+                            "Windows v4 leak guard install failed: {e}"
+                        ),
+                    }
+                },
+                None => {
+                    log::debug!(
+                        "Windows v4 leak guard: adapter not resolved yet"
+                    );
+                },
+            },
+            (true, false) => {
+                self.remove_v4_guard_routes();
+                log::info!(
+                    "Windows v4 leak guard removed (physical global v4 gone)"
                 );
             },
             _ => {},
@@ -504,6 +622,14 @@ impl WindowsTunManager {
             }
         }
 
+        // v6-primary tunnel: the v4 split above only runs for a v4-capable
+        // tunnel, so on a dual-stack machine IPv4 would bypass the TUN (and the
+        // rules engine — STUN/WebRTC) entirely. The v4 leak guard captures it
+        // into the TUN instead (mirror of the v6 block above).
+        if matches!(self.tun_addr, IpAddr::V6(_)) {
+            self.reconcile_v4_guard();
+        }
+
         // DNS hijack host routes: the on-link subnet route beats the /1
         // funnel for LAN/ISP resolvers, so each system DNS server gets a
         // /32 or /128 into the TUN (see install_dns_hijack_routes).
@@ -526,6 +652,7 @@ impl WindowsTunManager {
     /// routes were ever created (macos.rs:808-812 rationale).
     pub fn cleanup_routing(&mut self) {
         self.remove_guard_routes();
+        self.remove_v4_guard_routes();
         self.remove_dns_routes();
         for route in self.v6_routes.drain(..) {
             if let Err(e) = windows_route::route_delete(
@@ -579,6 +706,7 @@ impl WindowsTunManager {
         if self.installed_routes.is_empty()
             && self.v6_routes.is_empty()
             && self.guard_routes.is_empty()
+            && self.v4_guard_routes.is_empty()
             && self.dns_routes.is_empty()
         {
             return;
@@ -589,5 +717,66 @@ impl WindowsTunManager {
     /// Whether TUN routing (split-default routes) is currently active.
     pub fn is_routing_enabled(&self) -> bool {
         !self.installed_routes.is_empty()
+    }
+}
+
+/// Whether an IPv4 address is a global unicast — the v4 leak guard's
+/// trigger predicate ("the physical interface carries a routable v4
+/// address"). Private (NAT'd) space included: it still means routable
+/// connectivity that could leak past the TUN. Excludes loopback (127/8),
+/// link-local (169.254/16), unspecified, multicast (224/4), broadcast
+/// (255.255.255.255) and TEST-NET-1 (192.0.2.0/24 — where the guard
+/// address `V4_GUARD_TUN_ADDR` lives). Pure and unit-testable, mirroring
+/// `is_global_v6` in platform/mod.rs.
+pub(crate) fn is_global_v4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !ip.octets().starts_with(&[192, 0, 2])
+}
+
+/// True when any adapter except the TUN's own carries a global unicast v4
+/// address — the v4 leak-guard trigger. Mirror of
+/// `windows_route::physical_iface_global_v6`, family-swapped, reusing the
+/// same `GetAdaptersAddresses` enumeration; the address-space exclusions
+/// live in [`is_global_v4`].
+fn physical_iface_global_v4(tun_ifindex: Option<u32>) -> bool {
+    windows_route::collect_adapter_addresses().into_iter().any(|a| {
+        Some(a.ifindex) != tun_ifindex
+            && a.addrs.iter().any(|ip| {
+                matches!(ip, IpAddr::V4(v4) if is_global_v4(*v4))
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_v4_on_physical_iface_is_detected() {
+        // Private LAN space still means routable (NAT'd) connectivity.
+        for text in ["192.168.50.30", "100.66.12.33", "223.5.5.5", "10.0.0.5"] {
+            let ip: Ipv4Addr = text.parse().unwrap();
+            assert!(is_global_v4(ip), "{text} must be global");
+        }
+    }
+
+    #[test]
+    fn loopback_link_local_multicast_and_test_net_are_not_global() {
+        for text in [
+            "127.0.0.1",       // loopback
+            "169.254.77.9",    // link-local
+            "0.0.0.0",         // unspecified
+            "224.0.0.251",     // multicast (mDNS)
+            "255.255.255.255", // broadcast
+            "192.0.2.1",       // TEST-NET-1 (the guard address)
+            "192.0.2.99",      // TEST-NET-1, other host
+        ] {
+            let ip: Ipv4Addr = text.parse().unwrap();
+            assert!(!is_global_v4(ip), "{text} must not be global");
+        }
     }
 }

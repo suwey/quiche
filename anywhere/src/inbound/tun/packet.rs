@@ -474,6 +474,135 @@ pub fn build_icmpv6_unreachable_ipv6(orig: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Build an ICMPv4 destination-unreachable (type 3, code 0 — network
+/// unreachable) replying to a captured packet a v6-primary tunnel cannot
+/// carry — the symmetric counterpart of [`build_icmpv6_unreachable_ipv6`]
+/// for the v4 guard capture. Code 0 is what Linux kernel `unreachable`
+/// routes emit for this guard shape, so all platforms report the same
+/// condition. Per RFC 792 the reply embeds the original internet header
+/// plus 64 bits of the data that followed it — the FULL header, options
+/// included: an embedded header truncated to 20 bytes while its IHL field
+/// still advertises the dropped option bytes is a malformed datagram, and
+/// Windows silently discards the whole ICMP then — observed in the field
+/// as clients running their complete SYN retransmit ladder (4318 dropped
+/// SYNs / 6 min) instead of aborting on the first reply.
+/// `None` when `orig` is not a full IPv4 packet (shorter than 20 bytes,
+/// version nibble != 4, or the IHL-declared header length past the
+/// buffer).
+pub fn build_icmpv4_unreachable_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 20 || orig[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = (orig[0] & 0x0F) as usize * 4;
+    if orig.len() < ihl {
+        return None;
+    }
+    // Outer IPv4(20) + ICMP(8) + embedded full header (IHL) + up to 8
+    // payload bytes.
+    let emb_payload_len = (orig.len() - ihl).min(8);
+    let emb_len = ihl + emb_payload_len;
+    let buf_len = 20 + 8 + emb_len;
+    let mut buf = vec![0u8; buf_len];
+
+    // Outer IPv4 header: endpoints swapped from the invoking packet.
+    buf[0] = 0x45;
+    buf[2..4].copy_from_slice(&(buf_len as u16).to_be_bytes());
+    buf[8] = 64; // TTL
+    buf[9] = 1; // protocol = ICMP
+    buf[12..16].copy_from_slice(&orig[16..20]); // src = original dst
+    buf[16..20].copy_from_slice(&orig[12..16]); // dst = original src
+
+    // ICMP header: type=3 (destination unreachable), code=0 (network
+    // unreachable); 4 unused/next-hop-MTU zero bytes follow.
+    let icmp_off = 20;
+    buf[icmp_off] = 3;
+    buf[icmp_off + 1] = 0;
+
+    // Embedded invoking packet: the full original header (options included,
+    // keeping its IHL self-consistent) + the first 8 bytes after the header.
+    let emb_off = icmp_off + 8;
+    buf[emb_off..emb_off + ihl].copy_from_slice(&orig[..ihl]);
+    buf[emb_off + ihl..emb_off + emb_len]
+        .copy_from_slice(&orig[ihl..ihl + emb_payload_len]);
+
+    // Checksums.
+    let icmp_csum = internet_checksum(&buf[icmp_off..]);
+    buf[icmp_off + 2..icmp_off + 4].copy_from_slice(&icmp_csum.to_be_bytes());
+    let ip_csum = internet_checksum(&buf[..20]);
+    buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    Some(buf)
+}
+
+/// Build a TCP RST replying to a captured TCP packet the tunnel cannot
+/// carry (the v4 guard's TCP rejection). RST instead of an ICMPv4
+/// unreachable because field testing showed Windows ignoring the ICMP —
+/// clients ran their complete SYN retransmit ladder (4318 dropped SYNs in
+/// 6 min) even with a structurally valid reply — while RST processing is
+/// mandatory in every stack and aborts the connect attempt immediately.
+///
+/// Mirrors the kernel's own closed-port RST: `RST|ACK`, ack = the
+/// offending packet's sequence + its footprint (SYN/FIN count as one
+/// byte), seq = the offending packet's ack number (0 for a bare SYN, whose
+/// ack field is unset — the SYN_SENT socket validates the RST by that ack).
+/// `None` when `orig` is not a full IPv4+TCP packet (short/option-truncated
+/// TCP header or a non-TCP protocol).
+pub fn build_tcp_rst_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 40 || orig[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = (orig[0] & 0x0F) as usize * 4;
+    if orig.len() < ihl + 20 || orig[9] != 6 {
+        return None; // truncated past TCP header, or not TCP
+    }
+    let tcp = &orig[ihl..];
+
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let flags = tcp[13];
+    let is_syn = flags & 0x02 != 0;
+    let is_fin = flags & 0x01 != 0;
+    // Footprint of the offending packet in sequence space.
+    let payload = (orig.len() - ihl - 20) as u32;
+    let footprint = payload + u32::from(is_syn) + u32::from(is_fin);
+
+    // Reply: RST|ACK, seq = their ack (0 for a bare SYN), ack = their
+    // sequence + footprint.
+    let rst_seq = if is_syn && flags & 0x10 == 0 { 0 } else { ack };
+    let rst_ack = seq.wrapping_add(footprint);
+
+    let mut buf = vec![0u8; 40];
+    // Outer IPv4 header: endpoints swapped from the invoking packet.
+    buf[0] = 0x45;
+    buf[2..4].copy_from_slice(&40u16.to_be_bytes());
+    buf[8] = 64; // TTL
+    buf[9] = 6; // protocol = TCP
+    buf[12..16].copy_from_slice(&orig[16..20]); // src = original dst
+    buf[16..20].copy_from_slice(&orig[12..16]); // dst = original src
+    // TCP header: ports swapped, RST|ACK (0x04|0x10 = 0x14), seq/ack as
+    // above, window 0.
+    buf[20..22].copy_from_slice(&tcp[2..4]); // sport = original dport
+    buf[22..24].copy_from_slice(&tcp[0..2]); // dport = original sport
+    buf[24..28].copy_from_slice(&rst_seq.to_be_bytes());
+    buf[28..32].copy_from_slice(&rst_ack.to_be_bytes());
+    buf[32] = 5 << 4; // data offset = 5 words
+    buf[33] = 0x14; // RST|ACK
+    buf[34..36].copy_from_slice(&0u16.to_be_bytes()); // window
+    // Checksums: TCP over the v4 pseudo-header, then the IP header.
+    let mut acc = CsumAccum::new();
+    acc.feed(&buf[12..16]); // src of outer = original dst
+    acc.feed(&buf[16..20]); // dst of outer = original src
+    acc.feed(&[0, 6]); // zero pad + protocol
+    acc.feed(&20u16.to_be_bytes()); // TCP length
+    acc.feed(&buf[20..40]);
+    let tcp_csum = acc.finalize();
+    buf[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+    let ip_csum = internet_checksum(&buf[..20]);
+    buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    Some(buf)
+}
+
 // ---------------------------------------------------------------------------
 // Checksum helpers
 // ---------------------------------------------------------------------------
@@ -761,6 +890,200 @@ mod tests {
         v4[0] = 0x45;
         assert!(build_icmpv6_unreachable_ipv6(&v4).is_none());
         assert!(build_icmpv6_unreachable_ipv6(&[0x60; 8]).is_none());
+    }
+
+    #[test]
+    fn test_icmpv4_unreachable_ipv4() {
+        // Synthetic IPv4+UDP packet: 20-byte IP header + 8-byte UDP header
+        // + 8 bytes payload.
+        let mut pkt = vec![0u8; 20 + 8 + 8];
+        pkt[0] = 0x45; // v4, IHL=5
+        pkt[2..4].copy_from_slice(&(36u16).to_be_bytes()); // total length
+        pkt[8] = 64; // TTL
+        pkt[9] = 17; // UDP
+        let src: Ipv4Addr = "192.168.1.1".parse().unwrap();
+        let dst: Ipv4Addr = "142.250.10.46".parse().unwrap();
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&54321u16.to_be_bytes()); // src port
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes()); // dst port
+        pkt[28..36].copy_from_slice(&[
+            0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44,
+        ]);
+
+        let reply = build_icmpv4_unreachable_ipv4(&pkt)
+            .expect("full v4 packet must produce a reply");
+
+        // Layout: outer IPv4(20) + ICMP(8) + embedded IPv4(20) + 8 bytes.
+        assert_eq!(reply.len(), 56);
+
+        // Outer IP: endpoints swapped, proto = ICMP, TTL = 64.
+        assert_eq!(&reply[12..16], &dst.octets(), "outer src = original dst");
+        assert_eq!(&reply[16..20], &src.octets(), "outer dst = original src");
+        assert_eq!(reply[9], 1);
+        assert_eq!(reply[8], 64);
+        assert_eq!(u16::from_be_bytes([reply[2], reply[3]]), 56);
+
+        // ICMP type=3 (dest unreachable), code=0 (network unreachable).
+        assert_eq!(reply[20], 3);
+        assert_eq!(reply[21], 0);
+
+        // Embedded original: IP header verbatim + the first 8 bytes after
+        // it (the UDP header here).
+        assert_eq!(&reply[28..48], &pkt[..20]);
+        assert_eq!(&reply[48..56], &pkt[20..28]);
+        assert_eq!(u16::from_be_bytes([reply[48], reply[49]]), 54321);
+        assert_eq!(u16::from_be_bytes([reply[50], reply[51]]), 443);
+
+        // ICMP checksum is valid (recompute with field zeroed -> matches
+        // stored).
+        let mut icmp = reply[20..].to_vec();
+        icmp[2..4].copy_from_slice(&[0, 0]);
+        assert_eq!(
+            internet_checksum(&icmp),
+            u16::from_be_bytes([reply[22], reply[23]])
+        );
+
+        // Outer IP header checksum is valid.
+        let mut ip = reply[..20].to_vec();
+        ip[10..12].copy_from_slice(&[0, 0]);
+        assert_eq!(
+            internet_checksum(&ip),
+            u16::from_be_bytes([reply[10], reply[11]])
+        );
+    }
+
+    #[test]
+    fn test_icmpv4_unreachable_ipv4_embeds_full_header_with_options() {
+        // IP options present (IHL=6) and 40 bytes after the header: the
+        // reply embeds the FULL 24-byte header (options included — the
+        // embedded header's IHL must stay self-consistent or validators
+        // like Windows discard the whole ICMP) + the first 8 bytes after
+        // the header.
+        let mut pkt = vec![0u8; 24 + 40];
+        pkt[0] = 0x46; // v4, IHL=6 (24-byte header)
+        pkt[2..4].copy_from_slice(&((24 + 40) as u16).to_be_bytes());
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 3]);
+        pkt[20] = 0x99; // option byte — must be preserved verbatim
+        pkt[24..].fill(0xAA); // L4 data; first 8 bytes embedded
+
+        let reply = build_icmpv4_unreachable_ipv4(&pkt).unwrap();
+        // 20 outer + 8 icmp + 24 embedded header + 8 payload.
+        assert_eq!(reply.len(), 60);
+        assert_eq!(&reply[28..52], &pkt[..24]); // full header incl. options
+        assert_eq!(reply[28] & 0x0F, 6); // embedded IHL still 6
+        assert_eq!(&reply[52..60], &pkt[24..32]); // first 8 bytes after hdr
+
+        // A datagram with fewer than 8 bytes after its header embeds what
+        // exists instead of padding.
+        let mut short = vec![0u8; 24 + 4];
+        short[0] = 0x46;
+        short[9] = 17;
+        let reply = build_icmpv4_unreachable_ipv4(&short).unwrap();
+        assert_eq!(reply.len(), 56);
+        assert_eq!(&reply[28..52], &short[..24]);
+        assert_eq!(&reply[52..56], &short[24..28]);
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv4_answers_syn() {
+        // A Windows-style SYN: IHL=6 (options), seq=1000, no ack, payload 0.
+        // The reply must be RST|ACK with ack = seq+1, seq = 0, ports
+        // swapped, and both checksums verifying.
+        let mut pkt = vec![0u8; 24 + 20]; // 24-byte IP header + TCP header
+        pkt[0] = 0x46;
+        pkt[2..4].copy_from_slice(&(44u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]); // src (client)
+        pkt[16..20].copy_from_slice(&[23, 211, 177, 205]); // dst (server)
+        pkt[20] = 0x01; // IP option byte (preserved in the capture only)
+        // TCP header at 24: sport, dport, seq=1000, ack=0, SYN.
+        pkt[24..26].copy_from_slice(&6515u16.to_be_bytes()); // sport
+        pkt[26..28].copy_from_slice(&443u16.to_be_bytes()); // dport
+        pkt[28..32].copy_from_slice(&1000u32.to_be_bytes()); // seq
+        pkt[36] = 5 << 4; // TCP data offset = 5 words
+        pkt[37] = 0x02; // SYN
+        let reply = build_tcp_rst_ipv4(&pkt).unwrap();
+        assert_eq!(reply.len(), 40);
+        assert_eq!(reply[9], 6);
+        assert_eq!(&reply[12..16], &[23, 211, 177, 205]); // src = server
+        assert_eq!(&reply[16..20], &[192, 0, 2, 1]); // dst = client
+        assert_eq!(&reply[20..22], &443u16.to_be_bytes()); // sport = dport
+        assert_eq!(&reply[22..24], &6515u16.to_be_bytes()); // dport = sport
+        assert_eq!(&reply[24..28], &0u32.to_be_bytes()); // seq = 0
+        assert_eq!(
+            &reply[28..32],
+            &1001u32.to_be_bytes() // ack = seq + SYN footprint
+        );
+        assert_eq!(reply[33], 0x14); // RST|ACK
+        // TCP checksum verifies to zero over the reply's pseudo-header.
+        let mut acc = CsumAccum::new();
+        acc.feed(&reply[12..16]);
+        acc.feed(&reply[16..20]);
+        acc.feed(&[0, 6]);
+        acc.feed(&20u16.to_be_bytes());
+        acc.feed(&reply[20..40]);
+        assert_eq!(acc.finalize(), 0);
+        // IP header checksum verifies to zero.
+        let mut ip_acc = CsumAccum::new();
+        ip_acc.feed(&reply[..20]);
+        assert_eq!(ip_acc.finalize(), 0);
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv4_mirrors_ack_for_data_packet() {
+        // An ACK/data packet from a half-dead flow: seq=5000, ack=9000,
+        // payload 10 bytes, flags ACK(0x10). The reply RST mirrors
+        // seq = their ack (9000) and ack = their seq + 10.
+        let mut pkt = vec![0u8; 20 + 20 + 10];
+        pkt[0] = 0x45;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        pkt[16..20].copy_from_slice(&[1, 2, 3, 4]);
+        let tcp = &mut pkt[20..];
+        tcp[0..2].copy_from_slice(&7000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&80u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&5000u32.to_be_bytes());
+        tcp[8..12].copy_from_slice(&9000u32.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = 0x10; // ACK
+        let reply = build_tcp_rst_ipv4(&pkt).unwrap();
+        assert_eq!(&reply[24..28], &9000u32.to_be_bytes()); // seq = their ack
+        assert_eq!(&reply[28..32], &5010u32.to_be_bytes()); // ack = seq+10
+        assert_eq!(reply[33], 0x14); // RST|ACK
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv4_rejects_malformed() {
+        // Too short to hold IPv4+TCP headers.
+        assert!(build_tcp_rst_ipv4(&[0u8; 30]).is_none());
+        // Not TCP (ICMP).
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[9] = 1;
+        assert!(build_tcp_rst_ipv4(&pkt).is_none());
+        // Wrong version nibble.
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x65;
+        v6[9] = 6;
+        assert!(build_tcp_rst_ipv4(&v6).is_none());
+    }
+
+    #[test]
+    fn test_icmpv4_unreachable_ipv4_rejects_malformed() {
+        // IPv6 version nibble, a short buffer, and an IHL-declared header
+        // length past the buffer are all rejected.
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        assert!(build_icmpv4_unreachable_ipv4(&v6).is_none());
+        assert!(build_icmpv4_unreachable_ipv4(&[0x45; 8]).is_none());
+
+        let mut opt = vec![0u8; 40];
+        opt[0] = 0x4F; // v4, IHL=15 -> 60-byte header, buffer is 40
+        assert!(build_icmpv4_unreachable_ipv4(&opt).is_none());
     }
 
     // ------------------------------------------------------------------

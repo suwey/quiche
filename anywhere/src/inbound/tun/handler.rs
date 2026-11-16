@@ -136,7 +136,9 @@ pub(crate) struct TunRelayCtx {
 
 /// Addresses assigned to the TUN interface, per family. IPv4-only tunnels
 /// leave `v6` as `None` (the leak guard then rejects v6 at the routing
-/// layer); a dual-stack tunnel (`tun.addr` + `tun.addr6`) carries both.
+/// layer); a v6-primary tunnel leaves `v4` as `None` symmetrically (guard
+/// capture is rejected with ICMPv4 net-unreachable); a dual-stack tunnel
+/// (`tun.addr` + `tun.addr6`) carries both.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TunAddrs {
     pub v4: Option<Ipv4Addr>,
@@ -285,12 +287,28 @@ pub async fn run_tun_handler(
                 {
                     if let Some(raw) = packet::build_icmpv6_unreachable_ipv6(
                         &buf[..meta.total_len],
-                    ) {
-                        if let Err(e) = writer.write(&raw).await {
-                            log::debug!(
-                                "TUN write error (icmpv6 no-route): {e}"
-                            );
-                        }
+                    ) && let Err(e) = writer.write(&raw).await
+                    {
+                        log::debug!("TUN write error (icmpv6 no-route): {e}");
+                    }
+                    continue;
+                }
+                // v6-primary tunnel (tun.addr is an IPv6 CIDR) + v4
+                // leak-guard capture: reject v4 UDP with ICMPv4
+                // net-unreachable instead of relaying it — the tunnel has
+                // no v4 data plane, and relaying would either hang the
+                // client or feed this same relay back into itself. Mirrors
+                // the v6 branch above for v4-only tunnels. No ICMP for
+                // multicast/broadcast/link-local destinations.
+                if addrs.v4.is_none()
+                    && meta.src_ip.is_ipv4()
+                    && !is_non_routable(meta.dst_ip)
+                {
+                    if let Some(raw) = packet::build_icmpv4_unreachable_ipv4(
+                        &buf[..meta.total_len],
+                    ) && let Err(e) = writer.write(&raw).await
+                    {
+                        log::debug!("TUN write error (icmpv4 no-route): {e}");
                     }
                     continue;
                 }
@@ -520,6 +538,22 @@ async fn handle_tcp_packet(
             && let Err(e) = tun.send(&raw).await
         {
             log::debug!("TUN write error (icmpv6 no-route): {e}");
+        }
+        // v6-primary tunnel + v4 leak-guard capture: the symmetric reject —
+        // the tunnel has no v4 data plane, so answer TCP RST instead of
+        // silently dropping (clients would otherwise hang). RST over ICMPv4
+        // because field testing showed Windows ignoring the ICMP (clients
+        // ran their full SYN retransmit ladder); RST processing is
+        // mandatory and aborts the connect attempt on the first reply.
+        if addrs.v4.is_none()
+            && meta.src_ip.is_ipv4()
+            && !is_non_routable(meta.dst_ip)
+            && let Some(raw) = packet::build_tcp_rst_ipv4(
+                &buf[..meta.total_len],
+            )
+            && let Err(e) = tun.send(&raw).await
+        {
+            log::debug!("TUN write error (tcp rst): {e}");
         }
         log::debug!(
             "TUN TCP FWD [{tcp_flags}] {src}:{sp} -> {dst}:{dp} - dropped (no local address for family)",

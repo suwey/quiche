@@ -634,11 +634,10 @@ impl Rules {
             || rule.domain_keyword.is_some()
             || rule.ip_cidr.is_some();
 
-        if host_matchers_present && !Self::host_matches(&dest.address, rule) {
-            return false;
-        }
-
-        true
+        // Host matchers present and none of them matched → no match;
+        // otherwise (no host matchers at all, i.e. catch-all, or a match)
+        // this rule hits.
+        !(host_matchers_present && !Self::host_matches(&dest.address, rule))
     }
 
     fn host_matches(address: &Address, rule: &Rule) -> bool {

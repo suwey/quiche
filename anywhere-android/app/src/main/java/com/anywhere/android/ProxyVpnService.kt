@@ -515,13 +515,11 @@ class ProxyVpnService : VpnService() {
      *  - `addr6` unset → v4-only VPN. A v4-only VPN does NOT stop the
      *    underlying network's v6: apps keep their physical-network global
      *    v6 addresses and would talk v6 around the tunnel entirely (the
-     *    leak the other platforms' leak guards close). `tun.ipv6_leak_guard`
-     *    (default true) therefore routes the whole v6 space into the TUN
+     *    leak the other platforms' leak guards close). The leak guard
+     *    (always on) therefore routes the whole v6 space into the TUN
      *    as well: the Rust engine's handler hijacks v6 DNS (dst_port 53)
      *    and rejects every other v6 packet with ICMPv6 no-route, so Happy
-     *    Eyeballs clients fall back to v4 immediately. Set
-     *    `ipv6_leak_guard = false` explicitly to restore the old (leaky)
-     *    v4-only behavior.
+     *    Eyeballs clients fall back to v4 immediately.
      *
      * Same lightweight-regex approach as [tomlStringArray] — the Kotlin side
      * only pre-reads the few fields that must be known before establish()
@@ -537,24 +535,17 @@ class ProxyVpnService : VpnService() {
         val addr6Regex = Regex("""(?m)\baddr6\s*=\s*["']([^"']+)["']""")
         val cidr = addr6Regex.find(config)?.groupValues?.get(1)?.trim()
         if (cidr.isNullOrEmpty()) {
-            // v4-only + leak guard: capture v6 into the TUN, where the
-            // engine's handler hijacks v6 DNS and rejects the rest with
-            // ICMPv6 no-route (no v6 data plane to relay through).
-            if (tomlBool(config, "ipv6_leak_guard", default = true)) {
-                try {
-                    builder.addRoute("::", 0)
-                    Log.i(
-                        TAG,
-                        "VPN v4-only + ipv6_leak_guard: v6 captured into TUN (no v6 data plane)"
-                    )
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to add v6 leak-guard route ::/0", e)
-                }
-            } else {
-                Log.w(
+            // v4-only + leak guard (always on): capture v6 into the TUN,
+            // where the engine's handler hijacks v6 DNS and rejects the
+            // rest with ICMPv6 no-route (no v6 data plane to relay through).
+            try {
+                builder.addRoute("::", 0)
+                Log.i(
                     TAG,
-                    "tun.ipv6_leak_guard=false with no addr6: v6 traffic bypasses the VPN (leak)"
+                    "VPN v4-only: v6 captured into TUN (no v6 data plane)"
                 )
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to add v6 leak-guard route ::/0", e)
             }
             return
         }
@@ -574,12 +565,6 @@ class ProxyVpnService : VpnService() {
         } catch (e: Exception) {
             Log.e(TAG, "Failed to add VPN IPv6 address $addr/$prefix", e)
         }
-    }
-
-    /** Minimal TOML bool reader (same philosophy as [tomlStringArray]). */
-    private fun tomlBool(config: String, key: String, default: Boolean): Boolean {
-        val regex = Regex("""(?m)\b$key\s*=\s*(true|false)""")
-        return regex.find(config)?.groupValues?.get(1)?.toBoolean() ?: default
     }
 
     /**

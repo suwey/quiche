@@ -583,36 +583,49 @@ async fn connect_tcp_bypass_macos(
 
     if bind_interface {
         let fd = socket.as_raw_fd();
-        if let Some(idx) = physical_iface_index() {
-            let ret = if addr.is_ipv4() {
-                const IP_BOUND_IF: libc::c_int = 25;
-                unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::IPPROTO_IP,
-                        IP_BOUND_IF,
-                        &idx as *const _ as *const _,
-                        std::mem::size_of::<u32>() as libc::socklen_t,
-                    )
-                }
-            } else {
-                const IPV6_BOUND_IF: libc::c_int = 125;
-                unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::IPPROTO_IPV6,
-                        IPV6_BOUND_IF,
-                        &idx as *const _ as *const _,
-                        std::mem::size_of::<u32>() as libc::socklen_t,
-                    )
-                }
-            };
-            if ret != 0 {
-                log::warn!(
-                    "macOS TCP bypass: IP_BOUND_IF failed: {}",
-                    io::Error::last_os_error()
-                );
+        // Failure is FATAL by design, mirroring the Windows set_unicast_if
+        // guard: an unbound socket follows the system routing table, and the
+        // TUN split routes capture it — the packet loops back into this very
+        // process (the 2026-11-16 self-DDoS retry storm).
+        let Some(idx) = physical_iface_index() else {
+            return Err(io::Error::other(
+                "macOS TCP bypass: no default-route physical interface — \
+                 an unbound socket would loop back into the TUN",
+            ));
+        };
+        let ret = if addr.is_ipv4() {
+            const IP_BOUND_IF: libc::c_int = 25;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    IP_BOUND_IF,
+                    &idx as *const _ as *const _,
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                )
             }
+        } else {
+            const IPV6_BOUND_IF: libc::c_int = 125;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    IPV6_BOUND_IF,
+                    &idx as *const _ as *const _,
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                )
+            }
+        };
+        if ret != 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::other(format!(
+                "macOS TCP bypass: {} failed (idx={idx}): {e}",
+                if addr.is_ipv4() {
+                    "IP_BOUND_IF"
+                } else {
+                    "IPV6_BOUND_IF"
+                }
+            )));
         }
     }
 
@@ -806,6 +819,11 @@ async fn bind_udp_bypass_macos(
 ) -> io::Result<UdpSocket> {
     use std::os::fd::AsRawFd;
 
+    // Failure is FATAL by design, mirroring the Windows set_unicast_if
+    // guard: an unbound-source or un-pinned socket follows the system
+    // routing table and loops back into the TUN (the 2026-11-16 self-DDoS
+    // retry storm).
+    //
     // Source-bind only the v4 family to the physical address. A v6 socket
     // must stay unspecified: binding it to the physical IPv4 is a family
     // mismatch (and would make every v6 dial fail outright); the v6 source
@@ -813,14 +831,16 @@ async fn bind_udp_bypass_macos(
     let effective_bind = if bind_addr.ip().is_unspecified()
         && bind_addr.is_ipv4()
     {
-        if let Some(src_ip) = physical_iface_ipv4() {
-            std::net::SocketAddr::new(
-                std::net::IpAddr::V4(src_ip),
-                bind_addr.port(),
-            )
-        } else {
-            bind_addr
-        }
+        let Some(src_ip) = physical_iface_ipv4() else {
+            return Err(io::Error::other(
+                "macOS UDP bypass: no physical IPv4 — an unbound-source \
+                 socket would loop back into the TUN",
+            ));
+        };
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(src_ip),
+            bind_addr.port(),
+        )
     } else {
         bind_addr
     };
@@ -828,45 +848,51 @@ async fn bind_udp_bypass_macos(
 
     if bind_interface {
         let fd = socket.as_raw_fd();
-        if let Some(idx) = physical_iface_index() {
-            // Match the socket option to the address family: IP_BOUND_IF
-            // (IPPROTO_IP) pins v4 sockets, IPV6_BOUND_IF (IPPROTO_IPV6)
-            // pins v6 sockets — the TCP bypass path below does the same
-            // split (see connect_tcp_bypass).
-            if bind_addr.is_ipv6() {
-                const IPV6_BOUND_IF: libc::c_int = 125;
-                let ret = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::IPPROTO_IPV6,
-                        IPV6_BOUND_IF,
-                        &idx as *const _ as *const _,
-                        std::mem::size_of::<u32>() as libc::socklen_t,
-                    )
-                };
-                if ret != 0 {
-                    log::warn!(
-                        "macOS UDP bypass: IPV6_BOUND_IF failed: {}",
-                        io::Error::last_os_error()
-                    );
-                }
-            } else {
-                const IP_BOUND_IF: libc::c_int = 25;
-                let ret = unsafe {
-                    libc::setsockopt(
-                        fd,
-                        libc::IPPROTO_IP,
-                        IP_BOUND_IF,
-                        &idx as *const _ as *const _,
-                        std::mem::size_of::<u32>() as libc::socklen_t,
-                    )
-                };
-                if ret != 0 {
-                    log::warn!(
-                        "macOS UDP bypass: IP_BOUND_IF failed: {}",
-                        io::Error::last_os_error()
-                    );
-                }
+        // Same fatal semantics as the source bind above: an un-pinned
+        // socket loops back into the TUN.
+        let Some(idx) = physical_iface_index() else {
+            return Err(io::Error::other(
+                "macOS UDP bypass: no default-route physical interface — \
+                 an unbound socket would loop back into the TUN",
+            ));
+        };
+        // Match the socket option to the address family: IP_BOUND_IF
+        // (IPPROTO_IP) pins v4 sockets, IPV6_BOUND_IF (IPPROTO_IPV6)
+        // pins v6 sockets — the TCP bypass path below does the same
+        // split (see connect_tcp_bypass).
+        if bind_addr.is_ipv6() {
+            const IPV6_BOUND_IF: libc::c_int = 125;
+            let ret = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    IPV6_BOUND_IF,
+                    &idx as *const _ as *const _,
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                )
+            };
+            if ret != 0 {
+                let e = io::Error::last_os_error();
+                return Err(io::Error::other(format!(
+                    "macOS UDP bypass: IPV6_BOUND_IF failed (idx={idx}): {e}"
+                )));
+            }
+        } else {
+            const IP_BOUND_IF: libc::c_int = 25;
+            let ret = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    IP_BOUND_IF,
+                    &idx as *const _ as *const _,
+                    std::mem::size_of::<u32>() as libc::socklen_t,
+                )
+            };
+            if ret != 0 {
+                let e = io::Error::last_os_error();
+                return Err(io::Error::other(format!(
+                    "macOS UDP bypass: IP_BOUND_IF failed (idx={idx}): {e}"
+                )));
             }
         }
     }

@@ -91,6 +91,50 @@ pub(crate) fn parse_status_line(line: &str) -> Result<u16> {
     })
 }
 
+/// Compact a rejected-upgrade response body for logging: whitespace-collapsed,
+/// anchored at `error code` when present (Cloudflare's restricted-edge 1034,
+/// WAF 1020, …), capped at 120 chars.
+fn compact_error_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start = compact.find("error code").unwrap_or(0);
+    compact
+        .get(start..)
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+/// Best-effort drain of a rejected upgrade response (headers + a bounded
+/// body) so the warn line carries the edge's reason — e.g. Cloudflare's
+/// `error code: 1034` "Edge IP Restricted": restricted anycast edges accept
+/// TCP/TLS like any other, so reachability probing cannot see them; only
+/// the HTTP layer does. Bounded: 16 KiB of headers, a `content-length` body
+/// capped at 4 KiB; returns "" when nothing usable arrives.
+fn read_upgrade_error_hint<R: Read>(r: &mut R) -> String {
+    let mut content_length: Option<usize> = None;
+    let mut header_bytes = 0usize;
+    while header_bytes < 16 * 1024 {
+        let Ok(line) = read_line(r) else { break };
+        header_bytes += line.len() + 2;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = header_value(&line, "content-length")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            content_length = Some(n.min(4096));
+        }
+    }
+    let Some(n) = content_length else { return String::new() };
+    let mut body = vec![0u8; n];
+    if r.read_exact(&mut body).is_err() {
+        return String::new();
+    }
+    compact_error_body(&body)
+}
+
 pub(crate) fn compute_accept(key: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
@@ -215,10 +259,20 @@ impl<T: Read + Write> WsConn<T> {
         let status_line = read_line(&mut inner)?;
         let code = parse_status_line(&status_line)?;
         if code != 101 {
-            log::warn!("ws upgrade: expected 101, got {code} ({status_line})");
+            // Drain the rejection body so the log shows the edge's reason
+            // (e.g. Cloudflare `error code: 1034` "Edge IP Restricted").
+            let hint = read_upgrade_error_hint(&mut inner);
+            let suffix = if hint.is_empty() {
+                String::new()
+            } else {
+                format!(" | body: {hint}")
+            };
+            log::warn!(
+                "ws upgrade: expected 101, got {code} ({status_line}){suffix}"
+            );
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                format!("expected 101, got {code}"),
+                format!("expected 101, got {code}{suffix}"),
             ));
         }
         let mut got_upgrade = false;
@@ -520,10 +574,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WsConnAsync<T> {
         let status_line = read_line_async(&mut inner).await?;
         let code = parse_status_line(&status_line)?;
         if code != 101 {
-            log::warn!("ws upgrade: expected 101, got {code} ({status_line})");
+            // Drain the rejection body so the log shows the edge's reason
+            // (e.g. Cloudflare `error code: 1034` "Edge IP Restricted").
+            let hint = read_upgrade_error_hint_async(&mut inner).await;
+            let suffix = if hint.is_empty() {
+                String::new()
+            } else {
+                format!(" | body: {hint}")
+            };
+            log::warn!(
+                "ws upgrade: expected 101, got {code} ({status_line}){suffix}"
+            );
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("expected 101, got {code}"),
+                format!("expected 101, got {code}{suffix}"),
             ));
         }
         let mut got_upgrade = false;
@@ -876,6 +940,39 @@ pub(crate) async fn read_line_async<T: AsyncRead + Unpin>(
     })
 }
 
+/// Async twin of [`read_upgrade_error_hint`] (same bounds and rationale),
+/// with a 2 s wall on the body drain so a server that lies about its
+/// `content-length` cannot wedge the retry loop on a stalled read.
+pub(crate) async fn read_upgrade_error_hint_async<T: AsyncRead + Unpin>(
+    r: &mut T,
+) -> String {
+    let mut content_length: Option<usize> = None;
+    let mut header_bytes = 0usize;
+    while header_bytes < 16 * 1024 {
+        let Ok(line) = read_line_async(r).await else { break };
+        header_bytes += line.len() + 2;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = header_value(&line, "content-length")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            content_length = Some(n.min(4096));
+        }
+    }
+    let Some(n) = content_length else { return String::new() };
+    let mut body = vec![0u8; n];
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        r.read_exact(&mut body),
+    )
+    .await
+    {
+        Ok(Ok(_)) => compact_error_body(&body),
+        _ => String::new(),
+    }
+}
+
 // ========== Tests (sync WsConn) ==========
 
 #[cfg(test)]
@@ -922,6 +1019,37 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::io::Write;
+
+    #[test]
+    fn upgrade_error_hint_extracts_edge_error_code() {
+        // Cloudflare's restricted-edge shape (the 优选IP 1034 case): the
+        // body must be anchored at `error code`, not the response preamble.
+        assert_eq!(
+            compact_error_body(b"error code: 1034\r\n\r\n"),
+            "error code: 1034"
+        );
+        // HTML error pages collapse to their leading content, capped.
+        let html = compact_error_body(b"<html><body>blocked</body></html>");
+        assert_eq!(html, "<html><body>blocked</body></html>");
+        // Overlong bodies truncate to 120 chars instead of flooding logs.
+        let long = compact_error_body(&[b'x'; 400]);
+        assert_eq!(long.chars().count(), 120);
+    }
+
+    #[test]
+    fn upgrade_error_hint_reads_bounded_body_from_stream() {
+        let response = b"HTTP/1.1 403 Forbidden\r\n\
+                         Server: cloudflare\r\n\
+                         Content-Length: 17\r\n\
+                         Connection: keep-alive\r\n\
+                         \r\n\
+                         error code: 1034\r\n";
+        let mut stream = std::io::Cursor::new(response.as_slice());
+        assert_eq!(read_upgrade_error_hint(&mut stream), "error code: 1034");
+        // No content-length → hint stays empty (best-effort only).
+        let mut bare = std::io::Cursor::new(&b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..]);
+        assert_eq!(read_upgrade_error_hint(&mut bare), "");
+    }
 
     /// A mock Read+Write that stores written data and serves pre-loaded
     /// read data for testing.

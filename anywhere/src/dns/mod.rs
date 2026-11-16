@@ -1077,7 +1077,10 @@ impl DnsHijack {
     /// Resolve a DNS query and return the raw response bytes, or `None` if
     /// the query could not be resolved. `None` is also returned when the
     /// matched outbound is missing — the caller should send a REFUSED response.
-    async fn resolve_query(
+    /// Also drives the TUN accept-loop's DNS-over-TCP hijack (see
+    /// `tun::serve_dns_over_tcp`), which frames the response per RFC 1035
+    /// §4.2.2 instead of handing it to `send_response`.
+    pub(crate) async fn resolve_query(
         &self, query: &[u8], src_ip: IpAddr,
     ) -> Option<Vec<u8>> {
         let q = parse_dns_query(query)?;

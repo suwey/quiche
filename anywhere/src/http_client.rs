@@ -106,9 +106,13 @@ async fn http_get_with_headers_inner(
             // Bound the connect like the TLS handshake below: a blackholed
             // SYN (poisoned DNS, filtered route) must fail fast instead of
             // hanging for the OS-level connect timeout.
+            // Subscription/openrung fetches must bypass TUN capture like every
+            // other egress socket: plain connects relied on being captured and
+            // re-proxied, which breaks under a v6-primary tunnel's IPv4 leak
+            // guard.
             let tcp = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::TcpStream::connect(addr),
+                crate::outbound::common::connect_tcp_bypass(addr),
             )
             .await
             .map_err(|_| format!("TCP connect timeout ({host})"))?
@@ -147,7 +151,7 @@ async fn http_get_with_headers_inner(
             // hanging for the OS-level connect timeout.
             let tcp = tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::TcpStream::connect(addr),
+                crate::outbound::common::connect_tcp_bypass(addr),
             )
             .await
             .map_err(|_| format!("TCP connect timeout ({host})"))?
@@ -178,7 +182,7 @@ async fn ech_tls_dial(
     // fast so the caller's front failover can move on.
     let tcp = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::net::TcpStream::connect(addr),
+        crate::outbound::common::connect_tcp_bypass(*addr),
     )
     .await
     .map_err(|_| plain_dial_error(format!("TCP connect timeout ({host})")))?

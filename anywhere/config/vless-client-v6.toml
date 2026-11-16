@@ -3,10 +3,10 @@
 # 使用前填入 vless 的 server/password。
 
 [dns]
-fakeip = "198.18.0.0/15"
+# fakeip = "198.18.0.0/15"
 # fake-ip v6 池：AAAA 应答来源。默认 fdfe:dcba:9876::/64，与 addr6 同段时
 # ::1 保留给 TUN 自身，分配从 ::2 开始。窄前缀（最小 /126）可配，分配循环使用。
-fakeip_inet6_range = "fdfe:dcba:9876::/64"
+# fakeip_inet6_range = "fdfe:dcba:9876::/64"
 # v6 only模式下direct默认会自动切换为v6地址
 # direct = ["fd00:1986::53"]
 # 真解析/fake-ip 应答策略：
@@ -26,8 +26,6 @@ addr = "10.0.0.1/24"
 # fake-ip AAAA 开始应答 v6 fake。不配（默认）则 v4-only，
 # 此时物理网口若出现全球 v6 会自动装 reject 路由防泄漏（ipv6_leak_guard）。
 addr6 = "fdfe:dcba:9876::1/64"
-# v6 泄漏防护（仅 v4-only 隧道下生效，双栈时自动让位；默认 true）。
-# ipv6_leak_guard = true
 # Linux desktop: set local_direct=false so systemd-resolved/Firefox DNS gets fake-ip.
 # Router default is true.
 local_direct = false

@@ -20,6 +20,12 @@ const ROUTE_ECHO_SUPPRESSION: Duration = Duration::from_secs(10);
 /// regular TUN routes when the tunnel has a v6 address.
 const V6_GUARD_ROUTES: [&str; 2] = ["::/1", "8000::/1"];
 
+/// IPv4 prefixes covered by the leak guard: 0.0.0.0/1 + 128.0.0.0/1 = the
+/// entire IPv4 space. Unlike the v6 pair, these never double as anything
+/// else — v4 split routes for a v4-capable tunnel are installed with the
+/// tunnel's own address; the guard only uses the TEST-NET-1 gateway.
+const V4_GUARD_ROUTES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+
 /// The project's ULA aggregate (`fdfe::/16`): covers the fake-ip v6 pool
 /// default (`fdfe:dcba:9876::/64`), the v6-primary DNS address
 /// (`fdfe:dcba:9876::2`) and the guard ULA (`fdfe:dcba:9877::1`). A /16
@@ -56,6 +62,25 @@ fn v6_split_route_args(tun_v6: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// [`v6_split_route_args`] for the v4 leak guard: the guard-only TEST-NET-1
+/// address (`V4_GUARD_TUN_ADDR`, put on the TUN by `TunInbound::new`) plays
+/// the gateway role. Shared by setup / reconcile / cleanup so the add and
+/// delete shapes stay symmetric; unit tests pin the exact arguments.
+/// Callers prepend the family flag (`-inet`) plus the operation (`-n add` /
+/// `-n delete`).
+///
+/// Why a gateway and not `-interface`: interface routes carry RTF_CLONING,
+/// and macOS clones from them at lookup time — see `v6_split_route_args`
+/// (an `-interface` route cloned a /64 -> en0 in the field and outranked
+/// the capture route itself). A gateway route is not cloning: lookups keep
+/// matching the /1 and the packet is handed to the utun gateway.
+fn v4_split_route_args(guard_v4: &str) -> Vec<Vec<String>> {
+    V4_GUARD_ROUTES
+        .iter()
+        .map(|dest| vec![dest.to_string(), guard_v4.to_string()])
+        .collect()
+}
+
 /// Route manager for macOS TUN interface.
 ///
 /// Manages:
@@ -86,12 +111,10 @@ pub struct MacosTunManager {
     physical_iface: Option<String>,
     /// Whether DNS hijacking is active (copied from config at startup).
     auto_hijack: bool,
-    /// IPv6 leak guard (from config, default on): when the physical network
-    /// has global IPv6 but the tunnel is IPv4-only, install reject routes so
-    /// v6 fails fast instead of leaking past the TUN.
-    ipv6_leak_guard: bool,
     /// Whether the v6 leak-guard reject routes are installed.
     v6_guard_installed: bool,
+    /// Whether the v4 leak-guard capture routes are installed.
+    v4_guard_installed: bool,
     /// Whether fake-ip mode is enabled (only set system DNS when fakeip is on).
     fakeip_enabled: bool,
     /// Original system DNS servers (saved for cleanup).
@@ -116,8 +139,8 @@ impl MacosTunManager {
             original_gateway: None,
             physical_iface: None,
             auto_hijack,
-            ipv6_leak_guard: true,
             v6_guard_installed: false,
+            v4_guard_installed: false,
             fakeip_enabled: false,
             original_dns: None,
             network_service: None,
@@ -132,11 +155,6 @@ impl MacosTunManager {
     /// expected when fake-ip is disabled).
     pub fn set_fakeip_enabled(&mut self, enabled: bool) {
         self.fakeip_enabled = enabled;
-    }
-
-    /// Set whether the IPv6 leak guard is enabled (default on).
-    pub fn set_ipv6_leak_guard(&mut self, enabled: bool) {
-        self.ipv6_leak_guard = enabled;
     }
 
     /// Set the tunnel's IPv6 address (`tun.addr6`). When set, the TUN
@@ -210,11 +228,62 @@ impl MacosTunManager {
         log::info!("macOS v6 leak guard: reject routes removed");
     }
 
-    /// Interface addressing is fully handled by tun_rs at creation time
-    /// (v4 via the builder's SIOCAIFADDR, v6 via `add_address_v6`'s
-    /// siocaifaddr_in6 ioctl — see `TunInbound::new`), so there is no
-    /// setup_interface step anymore; this manager only owns routing,
-    /// DNS and the leak guard.
+    /// Install the IPv4 leak-guard capture routes.
+    ///
+    /// `0.0.0.0/1` and `128.0.0.0/1` cover the whole v4 space; the LAN
+    /// bypass routes (172.16/12, 192.168/16, 169.254/16, 224/4) are more
+    /// specific and keep winning, so LAN, mDNS and other local v4 services
+    /// are unaffected. Packets captured by these routes reach the TUN
+    /// handler, which answers them with a synthesized ICMPv4
+    /// net-unreachable — the same capture-into-TUN mechanism the v6 guard
+    /// uses.
+    fn install_v4_guard_routes(&mut self) {
+        let mut any_failed = false;
+        // Gateway: the guard-only TEST-NET-1 address that TunInbound::new
+        // put on the TUN (an address-less interface cannot carry AF_INET
+        // routes at all).
+        let guard_gw = crate::inbound::tun::V4_GUARD_TUN_ADDR.to_string();
+        for args in v4_split_route_args(&guard_gw) {
+            if let Err(e) = run_route_args(&["-n", "add", "-inet"], &args) {
+                any_failed = true;
+                log::warn!(
+                    "macOS v4 leak guard: add {:?} failed: {e}",
+                    args.join(" ")
+                );
+            }
+        }
+        self.v4_guard_installed = !any_failed;
+        if any_failed {
+            log::warn!("macOS v4 leak guard: capture routes incomplete — \
+             IPv4 may leak until the next reconcile");
+        } else {
+            log::warn!(
+                "macOS v4 leak guard: capture routes installed (0.0.0.0/1 + \
+                 128.0.0.0/1 → TUN, handler answers ICMPv4 net-unreachable) — \
+                 the tunnel is v6-primary, so IPv4 is contained — \
+                 WebRTC/STUN over IPv4 cannot bypass the rules engine"
+            );
+        }
+    }
+
+    /// Remove the IPv4 leak-guard capture routes (cleanup, or the physical
+    /// network lost global IPv4 again).
+    fn remove_v4_guard_routes(&mut self) {
+        if !self.v4_guard_installed {
+            return;
+        }
+        for dest in V4_GUARD_ROUTES {
+            let _ = run_route_cmd(&["-n", "delete", "-inet", dest]);
+        }
+        self.v4_guard_installed = false;
+        log::info!("macOS v4 leak guard: capture routes removed");
+    }
+
+    // Interface addressing is fully handled by tun_rs at creation time
+    // (v4 via the builder's SIOCAIFADDR, v6 via `add_address_v6`'s
+    // siocaifaddr_in6 ioctl — see `TunInbound::new`), so there is no
+    // setup_interface step anymore; this manager only owns routing,
+    // DNS and the leak guard.
 
     /// Install routes to capture traffic via the TUN interface.
     ///
@@ -247,6 +316,13 @@ impl MacosTunManager {
             run_route_cmd(&["-n", "add", "-net", "0.0.0.0/1", &tun_addr_str])?;
 
             run_route_cmd(&["-n", "add", "-net", "128.0.0.0/1", &tun_addr_str])?;
+        } else if physical_iface_global_v4() {
+            // v4 leak guard for a v6-primary tunnel: the physical network
+            // almost always has global IPv4, which would bypass the tunnel
+            // (and the rules engine — STUN/WebRTC) entirely. Capture routes
+            // fail it fast at the handler with ICMPv4 net-unreachable
+            // instead. (mirror of the v6 branch)
+            self.install_v4_guard_routes();
         }
 
         // IPv6 half. With a tunnel v6 address, ::/1 + 8000::/1 point into
@@ -279,7 +355,7 @@ impl MacosTunManager {
                 V6_GUARD_ROUTES[0],
                 V6_PROJECT_ROUTE
             );
-        } else if self.ipv6_leak_guard && physical_iface_global_v6() {
+        } else if physical_iface_global_v6() {
             self.install_v6_guard_routes();
         }
 
@@ -852,10 +928,12 @@ impl MacosTunManager {
         }
 
         // Guard removal is its own idempotent step (tracked by
-        // `v6_guard_installed`), NOT nested in `routes_installed`: the guard
-        // installs mid-way through setup_routing, so a later pf/DNS failure
-        // can return before routes_installed is ever set.
+        // `v6_guard_installed` / `v4_guard_installed`), NOT nested in
+        // `routes_installed`: the guard installs mid-way through
+        // setup_routing, so a later pf/DNS failure can return before
+        // routes_installed is ever set.
         self.remove_v6_guard_routes();
+        self.remove_v4_guard_routes();
 
         // Restore original system DNS servers.
         self.restore_system_dns();
@@ -952,14 +1030,22 @@ impl MacosTunManager {
         // reconcile) or disappear again. Never runs for a dual-stack tunnel:
         // there the guard prefixes are the TUN's own capture routes.
         if self.v6_addr.is_none() {
-            if self.ipv6_leak_guard {
-                match (self.v6_guard_installed, physical_iface_global_v6()) {
-                    (false, true) => self.install_v6_guard_routes(),
-                    (true, false) => self.remove_v6_guard_routes(),
-                    _ => {},
-                }
-            } else {
-                self.remove_v6_guard_routes();
+            match (self.v6_guard_installed, physical_iface_global_v6()) {
+                (false, true) => self.install_v6_guard_routes(),
+                (true, false) => self.remove_v6_guard_routes(),
+                _ => {},
+            }
+        }
+
+        // Re-evaluate the v4 leak guard the same way: global v4 can appear
+        // or disappear mid-session, same as v6. Never runs for a
+        // v4-capable tunnel: there the guard prefixes are the TUN's own
+        // capture routes.
+        if self.v4_addr().is_none() {
+            match (self.v4_guard_installed, physical_iface_global_v4()) {
+                (false, true) => self.install_v4_guard_routes(),
+                (true, false) => self.remove_v4_guard_routes(),
+                _ => {},
             }
         }
 
@@ -1419,12 +1505,75 @@ fn ifconfig_output_has_global_v6(stdout: &str) -> bool {
     })
 }
 
-/// Global unicast = 2000::/3, i.e. the first hextet in 0x2000..=0x3fff.
+/// Global unicast = 2000::/3 — the shared predicate from
+/// `platform/mod.rs` applied to the ifconfig address token (the caller
+/// has already stripped any `%iface` scope suffix). One definition per
+/// platform family, per `is_global_v6`'s doc.
 fn global_v6_address(addr: &str) -> bool {
-    addr.split(':')
+    addr.parse::<std::net::Ipv6Addr>()
+        .map(super::is_global_v6)
+        .unwrap_or(false)
+}
+
+/// True when the physical interface holds a global IPv4 address — private
+/// (NAT'd) space included: it still means routable connectivity that could
+/// leak past the TUN.
+///
+/// Loopback (127/8), link-local (169.254/16), multicast (224/4) and
+/// TEST-NET-1 (192.0.2.0/24 — the guard address itself) never represent a
+/// routable v4 network that could leak, so they don't count.
+fn physical_iface_global_v4() -> bool {
+    let Some(iface) = default_physical_iface() else {
+        return false;
+    };
+    let output = Command::new("ifconfig").arg(&iface).output();
+    let stdout = match output {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(_) => return false,
+    };
+    ifconfig_output_has_global_v4(&stdout)
+}
+
+/// Pure parser for [`physical_iface_global_v4`], unit-testable.
+///
+/// Unlike the v6 parser — where the TUN can be assumed to carry no v6 of
+/// its own — the TUN here DOES carry the guard-only TEST-NET-1 v4 address,
+/// so utun output is rejected outright: the probe must only ever judge the
+/// physical interface's addresses.
+fn ifconfig_output_has_global_v4(stdout: &str) -> bool {
+    // utun skip: the TUN carries the guard v4 address (TEST-NET-1 is
+    // excluded below anyway, belt-and-braces); utun must never count as
+    // the physical network having global IPv4.
+    let is_utun = stdout
+        .lines()
         .next()
-        .and_then(|hextet| u16::from_str_radix(hextet, 16).ok())
-        .is_some_and(|first| (0x2000..=0x3fff).contains(&first))
+        .is_some_and(|first| first.trim_start().starts_with("utun"));
+    if is_utun {
+        return false;
+    }
+    stdout.lines().any(|line| {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix("inet ") else {
+            return false;
+        };
+        // First token is the address, e.g. "inet 192.168.50.30 netmask ..."
+        // — with an optional `--> peer` suffix on point-to-point links.
+        let addr = rest.split_whitespace().next().unwrap_or(rest);
+        global_v4_address(addr)
+    })
+}
+
+/// Global v4 = anything real: not loopback (127/8), link-local
+/// (169.254/16), unspecified (0.0.0.0), multicast (224/4) or TEST-NET-1
+/// (192.0.2.0/24 — where the guard address itself lives).
+fn global_v4_address(addr: &str) -> bool {
+    addr.parse::<Ipv4Addr>().ok().is_some_and(|ip| {
+        !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.octets().starts_with(&[192, 0, 2])
+    })
 }
 
 fn interface_output_is_ready(stdout: &str, require_ipv4: bool) -> bool {
@@ -1510,6 +1659,13 @@ pub fn cleanup_stale_routing() {
     }
     let _ = run_route_cmd(&["-n", "delete", "-inet6", V6_PROJECT_ROUTE]);
 
+    // Stale v4 guard captures from a crashed run; these double as the
+    // v4-primary split-default pair, so a crashed v4-primary run's routes
+    // are swept too (same accepted hazard as the ::/1 sweep above: another
+    // VPN's identical route dies with ours).
+    let _ = run_route_cmd(&["-n", "delete", "-inet", "0.0.0.0/1"]);
+    let _ = run_route_cmd(&["-n", "delete", "-inet", "128.0.0.0/1"]);
+
     // NDP leftovers for the project ULA range: failed resolutions leave
     // HOST routes (/128) that outrank every prefix route and survive the
     // process.
@@ -1538,10 +1694,12 @@ pub fn cleanup_stale_routing() {
 
 #[cfg(test)]
 mod tests {
+    use super::ifconfig_output_has_global_v4;
     use super::ifconfig_output_has_global_v6;
     use super::interface_output_is_ready;
     use super::route_event_pid;
     use super::route_event_requires_reconciliation;
+    use super::v4_split_route_args;
     use super::v6_split_route_args;
 
     #[test]
@@ -1566,6 +1724,31 @@ mod tests {
         // ::/1 = 0000::..7fff:, 8000::/1 = 8000::..ffff:.
         let joined = format!("{} {}", args[0][0], args[1][0]);
         assert_eq!(joined, "::/1 8000::/1");
+    }
+
+    #[test]
+    fn v4_split_route_args_cover_the_whole_v4_space() {
+        let args = v4_split_route_args("192.0.2.1");
+        assert_eq!(args.len(), 2);
+
+        // Gateway routes, same shape as the v6 pair: the guard-only
+        // TEST-NET-1 address plays the point-to-point gateway (an
+        // `-interface` route CLONEs and can be outranked — see
+        // v6_split_route_args).
+        assert_eq!(
+            args[0],
+            vec!["0.0.0.0/1".to_string(), "192.0.2.1".to_string()]
+        );
+        assert_eq!(
+            args[1],
+            vec!["128.0.0.0/1".to_string(), "192.0.2.1".to_string()]
+        );
+
+        // The two halves must tile the v4 space exactly (no gap, no
+        // overlap): 0.0.0.0/1 = 0.0.0.0..127.255.255.255, 128.0.0.0/1 =
+        // 128.0.0.0..255.255.255.255.
+        let joined = format!("{} {}", args[0][0], args[1][0]);
+        assert_eq!(joined, "0.0.0.0/1 128.0.0.0/1");
     }
 
     #[test]
@@ -1598,6 +1781,59 @@ mod tests {
         ));
         assert!(!ifconfig_output_has_global_v6(""));
         assert!(!ifconfig_output_has_global_v6("en0: flags=<UP>\n\tinet 192.168.50.3\n"));
+    }
+
+    #[test]
+    fn global_v4_on_physical_iface_is_detected() {
+        // Private LAN space still means routable (NAT'd) connectivity.
+        let lan = "\
+            en0: flags=<UP, RUNNING>\n\
+            \tinet 192.168.50.30 netmask 0xffffff00 broadcast 192.168.50.255\n";
+        assert!(ifconfig_output_has_global_v4(lan));
+        assert!(ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet 100.66.12.33 netmask 0xfffffc00\n"
+        ));
+        assert!(ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet 223.5.5.5\n"
+        ));
+    }
+
+    #[test]
+    fn loopback_link_local_multicast_and_test_net_are_not_global() {
+        assert!(!ifconfig_output_has_global_v4(
+            "lo0: flags=<UP,RUNNING>\n\tinet 127.0.0.1 netmask 0xff000000\n"
+        ));
+        assert!(!ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet 169.254.77.9\n"
+        ));
+        assert!(!ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet 0.0.0.0\n"
+        ));
+        assert!(!ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet 224.0.0.251\n"
+        ));
+        // TEST-NET-1 hosts the guard address itself.
+        assert!(!ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet 192.0.2.1\n"
+        ));
+        assert!(!ifconfig_output_has_global_v4(""));
+        // inet6 lines never count as global v4.
+        assert!(!ifconfig_output_has_global_v4(
+            "en0: flags=<UP>\n\tinet6 240e:f7:c010:119:3::41 prefixlen 64\n"
+        ));
+    }
+
+    #[test]
+    fn utun_carried_v4_is_ignored() {
+        // The TUN carries the guard TEST-NET-1 address on a v6-primary
+        // tunnel; utun output must never count as physical v4 — even when
+        // the carried address would parse as global on a physical iface.
+        assert!(!ifconfig_output_has_global_v4(
+            "utun5: flags=<UP, RUNNING>\n\tinet 192.0.2.1 --> 192.0.2.1\n"
+        ));
+        assert!(!ifconfig_output_has_global_v4(
+            "utun4: flags=<UP>\n\tinet 192.168.50.30\n"
+        ));
     }
 
     #[test]

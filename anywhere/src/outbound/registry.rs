@@ -447,7 +447,6 @@ impl OutboundRegistry {
         // becomes a deferred client that retries on each dial / urltest
         // probe (fault recovery), instead of vanishing until the next
         // engine restart.
-        let dns_direct = config.dns.direct.clone();
         // Mode-scoped direct upstreams for ECH/HTTPS bootstrap: a v6-primary
         // tunnel must bootstrap via public v6 resolvers (the v4 ones are
         // unreachable from the bypass sockets).

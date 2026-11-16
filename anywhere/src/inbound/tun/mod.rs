@@ -10,6 +10,9 @@ pub(crate) mod platform;
 pub mod reverse_dns;
 
 pub use handler::TunWriter;
+// macOS is the only consumer (setup_system_dns's v6 DNS hijack address);
+// gating keeps the re-export from warning as unused on windows/linux.
+#[cfg(target_os = "macos")]
 pub(crate) use handler::next_addr_v6;
 
 #[cfg(target_os = "linux")]
@@ -25,9 +28,25 @@ pub use platform::windows::cleanup_stale_routing;
 /// different /64 than the fake-ip pool (`fdfe:dcba:9876::/64`) and than the
 /// guard DNS address, so nothing collides with on-link /128 semantics. See
 /// `TunInbound::new` (macOS address block) and `macos.rs` guard routes.
+/// macOS-only: Linux/Windows guard mechanics need no interface address.
+#[cfg(target_os = "macos")]
 pub(crate) const V6_GUARD_TUN_ADDR: std::net::Ipv6Addr = std::net::Ipv6Addr::new(
     0xfdfe, 0xdcba, 0x9877, 0, 0, 0, 0, 1,
 );
+
+/// Guard-only IPv4 address configured on a v6-primary macOS/Windows TUN so
+/// the `0.0.0.0/1` + `128.0.0.0/1` v4 capture routes can be installed (an
+/// address-less interface cannot carry AF_INET routes — same rationale as
+/// `V6_GUARD_TUN_ADDR`). TEST-NET-1 (RFC 5737, documentation range): never
+/// a real LAN subnet, outside the fake-ip pool (198.18.0.0/15 default), the
+/// default TUN subnet (10.0.0.1/24) and every LAN bypass range
+/// (172.16/12, 192.168/16, 169.254/16, 224/4). Added as /32 so the only
+/// connected route is the address itself (mirror of the v6 /128 rationale).
+/// macOS/Windows-only: Linux's guard captures at the policy-rule level and
+/// Android's VPN builder has no equivalent address slot.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) const V4_GUARD_TUN_ADDR: std::net::Ipv4Addr =
+    std::net::Ipv4Addr::new(192, 0, 2, 1);
 
 /// The async TUN device type shared across the handler, writer and session
 /// tasks. Android borrows VpnService's file descriptor
@@ -154,9 +173,6 @@ pub struct TunConfig {
     /// system DNS servers are changed to public IPs (only when fakeip is on).
     /// Set by runner from DnsConfig before setup_routing is called.
     pub fakeip_enabled: bool,
-    /// IPv6 leak guard (macOS TUN, default true): see
-    /// `InboundConfig::ipv6_leak_guard`.
-    pub ipv6_leak_guard: bool,
 }
 
 impl TunConfig {
@@ -277,7 +293,6 @@ impl TunConfig {
             sniff,
             bypass_ips: Vec::new(),
             fakeip_enabled: false,
-            ipv6_leak_guard: cfg.ipv6_leak_guard.unwrap_or(true),
         })
     }
 }
@@ -551,6 +566,15 @@ impl TunInbound {
             let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu).enable(true);
             if addr.is_ipv4() {
                 builder = builder.ipv4(addr, mask_len, None::<std::net::IpAddr>);
+            } else if config.auto_route {
+                // v6-primary + v4 leak guard: the guard-only TEST-NET-1
+                // address lets the 0.0.0.0/1 + 128.0.0.0/1 capture routes
+                // install (macos.rs).
+                builder = builder.ipv4(
+                    crate::inbound::tun::V4_GUARD_TUN_ADDR,
+                    32,
+                    None::<std::net::Ipv4Addr>,
+                );
             }
             // Do NOT set tun_name on macOS — the kernel assigns utunN
             // automatically; the real name is read from the device below.
@@ -566,6 +590,16 @@ impl TunInbound {
             let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu).enable(true);
             if addr.is_ipv4() {
                 builder = builder.ipv4(addr, mask_len, None::<std::net::IpAddr>);
+            } else if config.auto_route {
+                // v6-primary + v4 leak guard: the guard-only TEST-NET-1
+                // address lets the 0.0.0.0/1 + 128.0.0.0/1 capture routes
+                // install (the Windows manager consumes it — macos.rs is the
+                // reference implementation).
+                builder = builder.ipv4(
+                    crate::inbound::tun::V4_GUARD_TUN_ADDR,
+                    32,
+                    None::<std::net::Ipv4Addr>,
+                );
             }
             // Wintun adapter: tun_rs loads wintun.dll from the working
             // directory (`.wintun_file()` overrides), matching the previous
@@ -661,7 +695,6 @@ impl TunInbound {
             // the handler, which answers ICMPv6 no-route. Linux/Windows use
             // different guard mechanics (unreachable routes / VpnService).
             if v6_addr.is_none()
-                && config.ipv6_leak_guard
                 && config.auto_route
                 && let Err(e) = device.add_address_v6(V6_GUARD_TUN_ADDR, 128)
             {
@@ -739,7 +772,6 @@ impl TunInbound {
                 monitor_wan_ifaces,
                 bypass_lan_ifaces,
             );
-            mgr.set_ipv6_leak_guard(config.ipv6_leak_guard);
 
             if let Err(e) = mgr.setup_interface().await {
                 log::warn!(
@@ -764,11 +796,13 @@ impl TunInbound {
             }
             let mgr = Arc::new(std::sync::Mutex::new(mgr));
             if config.auto_route {
-                // v4-only leak-guard poll watcher (10 s, same as Windows):
-                // re-evaluate the guard when the physical interfaces gain or
-                // lose a global v6 address mid-session. Linux has no route
-                // monitor equivalent wired up; the `ip -o -6 addr` probe is
-                // cheap enough for a poll.
+                // Leak-guard poll watcher (10 s, same as Windows):
+                // re-evaluate both guards when the physical interfaces gain
+                // or lose a global v6 address (v4-primary tunnels) or a
+                // global v4 address (v6-primary tunnels) mid-session. Linux
+                // has no route monitor equivalent wired up; the
+                // `ip -o -6 addr` / `ip -o -4 addr` probes are cheap enough
+                // for a poll.
                 let watcher_mgr = mgr.clone();
                 let watcher_shutdown = shutdown.clone();
                 tun_handles.push(tokio::spawn(async move {
@@ -785,6 +819,7 @@ impl TunInbound {
                                     "Linux TUN manager mutex poisoned",
                                 );
                                 m.reconcile_v6_guard();
+                                m.reconcile_v4_guard();
                             },
                         }
                     }
@@ -808,7 +843,6 @@ impl TunInbound {
             let mut mgr =
                 MacosTunManager::new(name.clone(), addr, config.auto_hijack);
             mgr.set_fakeip_enabled(config.fakeip_enabled);
-            mgr.set_ipv6_leak_guard(config.ipv6_leak_guard);
             mgr.set_v6_addr(v6_addr, config.v6_prefix);
 
             if config.auto_route
@@ -847,7 +881,6 @@ impl TunInbound {
         #[cfg(target_os = "windows")]
         let guard = {
             let mut mgr = WindowsTunManager::new(name.clone(), addr);
-            mgr.set_ipv6_leak_guard(config.ipv6_leak_guard);
             mgr.set_v6_addr(v6_addr, config.v6_prefix);
 
             if config.auto_route {
@@ -865,9 +898,10 @@ impl TunInbound {
             let mgr = Arc::new(std::sync::Mutex::new(mgr));
             if config.auto_route {
                 // Leak-guard poll watcher: the physical interface can gain
-                // or lose a global v6 address mid-session (router RA after
-                // tunnel start, Wi-Fi roam). A 10 s poll re-evaluates the
-                // guard state machine; the iphlpapi calls are quick enough
+                // or lose a global v6 or v4 address mid-session (router RA
+                // after tunnel start, Wi-Fi roam). A 10 s poll re-evaluates
+                // both guard state machines (each is internally a no-op
+                // when not applicable); the iphlpapi calls are quick enough
                 // that no event-driven FFI is needed (macOS uses a real
                 // route monitor, `mod.rs` watcher above).
                 let watcher_mgr = mgr.clone();
@@ -885,6 +919,7 @@ impl TunInbound {
                                     "Windows TUN manager mutex poisoned",
                                 );
                                 m.reconcile_v6_guard();
+                                m.reconcile_v4_guard();
                             },
                         }
                     }
@@ -1087,6 +1122,28 @@ async fn accept_loop(
 
         match session {
             Some(session) => {
+                // DNS-over-TCP hijack: Windows resolvers fall back to TCP/53
+                // when a UDP answer is late or truncated (RFC 1035 §4.2.2);
+                // without this the flow is dialed through an outbound
+                // (direct → the ISP resolver, frequently unreachable) and
+                // the domain simply dies — the failure class observed on
+                // v6-primary tunnels as `Failed to dial [240e:…]:53 via
+                // direct`. Same engine instance as the UDP hijack, so the
+                // fake-ip table and rules stay consistent. Framed per RFC
+                // 1035 (2-byte big-endian length prefix per message).
+                if session.target_addr.port() == 53
+                    && let Some(hijack) = ctx.dns_hijack.clone()
+                {
+                    let client_ip = session.client_addr.ip();
+                    let nat_dns = nat.clone();
+                    tokio::spawn(async move {
+                        serve_dns_over_tcp(stream, hijack, client_ip).await;
+                        // Reclaim the NAT entry the packet handler allocated
+                        // for this flow (TunTcpRelay would normally do it).
+                        nat_dns.lock().await.remove(nat_port);
+                    });
+                    continue;
+                }
                 let address = match (session.target_addr.ip(), &ctx.reverse_dns)
                 {
                     (std::net::IpAddr::V4(v4), Some(rev)) => {
@@ -1339,6 +1396,100 @@ impl StreamRelay for TunTcpRelay {
     }
 }
 
+/// Read one RFC 1035 §4.2.2 TCP-DNS frame (2-byte big-endian length prefix
+/// + payload).
+///
+/// Returns `Ok(None)` on clean EOF before any frame byte; `Err` on malformed
+/// frames (zero / oversized length) or a stalled client.
+async fn read_dns_tcp_frame(
+    stream: &mut TcpStream, max_len: usize, idle: Duration,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut len_buf = [0u8; 2];
+    match tokio::time::timeout(idle, stream.read_exact(&mut len_buf)).await {
+        // EOF before the first length byte = clean client close.
+        Ok(Ok(0)) => return Ok(None),
+        Ok(Ok(_)) => {},
+        // EOF mid-frame or idle timeout — both end the flow.
+        _ => return Ok(None),
+    }
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("dns-tcp frame out of bounds ({len})"),
+        ));
+    }
+    let mut query = vec![0u8; len];
+    if tokio::time::timeout(idle, stream.read_exact(&mut query))
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(query))
+}
+
+/// Frame a DNS message for TCP transport (2-byte big-endian length prefix).
+fn frame_dns_tcp_message(msg: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(2 + msg.len());
+    frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    frame.extend_from_slice(msg);
+    frame
+}
+
+/// Serve DNS-over-TCP on a hijacked tun TCP/53 flow. Windows resolvers fall
+/// back to TCP when a UDP answer is late or truncated; without this hijack
+/// the flow is dialed through an outbound (direct → the ISP resolver,
+/// frequently unreachable) and the domain simply dies. Each flow is one
+/// spawned task; queries are answered by the same engine instance as the
+/// UDP hijack (shared fake-ip table + rules). REFUSED when the engine has
+/// no answer, so the client sees a real DNS response either way.
+async fn serve_dns_over_tcp(
+    mut stream: TcpStream, hijack: Arc<DnsHijack>, client_ip: IpAddr,
+) {
+    const IDLE: Duration = Duration::from_secs(30);
+    // EDNS0 practical bound; a larger frame is malformed for our purposes.
+    const MAX_QUERY: usize = 4096;
+
+    loop {
+        let Some(query) = (match read_dns_tcp_frame(&mut stream, MAX_QUERY, IDLE)
+            .await
+        {
+            Ok(frame) => frame,
+            Err(e) => {
+                log::debug!("TUN dns-tcp: malformed frame: {e}");
+                return;
+            },
+        }) else {
+            return; // clean EOF
+        };
+        log::debug!(
+            "TUN dns-tcp: {}-byte query from {client_ip}",
+            query.len()
+        );
+        let response = match hijack.resolve_query(&query, client_ip).await {
+            Some(r) if r.len() <= u16::MAX as usize => r,
+            Some(r) => {
+                log::warn!(
+                    "TUN dns-tcp: response too large to frame ({})",
+                    r.len()
+                );
+                return;
+            },
+            None => {
+                match crate::dns::wire::build_refused_response(&query) {
+                    Some(r) => r,
+                    None => return,
+                }
+            },
+        };
+        if stream.write_all(&frame_dns_tcp_message(&response)).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
 fn ip_to_addr(ip: std::net::IpAddr) -> Address {
     match ip {
         std::net::IpAddr::V4(v4) => Address::Ipv4(v4.octets()),
@@ -1399,6 +1550,74 @@ mod tests {
         let cfg: crate::config::InboundConfig =
             toml::from_str(toml_text).unwrap();
         TunConfig::from_inbound_config(&cfg).unwrap()
+    }
+
+    // ---- DNS-over-TCP framing (serve_dns_over_tcp helpers) ----
+
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_frame_roundtrip() {
+        let (mut client, mut server) = loopback_pair().await;
+        let msg = b"\x12\x34\x01\x00fake-query";
+        client
+            .write_all(&frame_dns_tcp_message(msg))
+            .await
+            .unwrap();
+        let frame = read_dns_tcp_frame(
+            &mut server,
+            4096,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap()
+        .expect("frame expected");
+        assert_eq!(frame, msg);
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_frame_eof_before_frame_is_clean_none() {
+        let (client, mut server) = loopback_pair().await;
+        drop(client);
+        let frame = read_dns_tcp_frame(
+            &mut server,
+            4096,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(frame.is_none(), "EOF must map to None, not an error");
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_frame_rejects_oversized_length() {
+        let (mut client, mut server) = loopback_pair().await;
+        client.write_all(&[0xFF, 0xFF]).await.unwrap();
+        let err = read_dns_tcp_frame(
+            &mut server,
+            4096,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("out of bounds"));
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_frame_rejects_zero_length() {
+        let (mut client, mut server) = loopback_pair().await;
+        client.write_all(&[0x00, 0x00]).await.unwrap();
+        assert!(
+            read_dns_tcp_frame(&mut server, 4096, Duration::from_secs(5))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

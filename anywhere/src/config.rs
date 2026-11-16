@@ -102,16 +102,6 @@ pub struct InboundConfig {
     #[serde(default)]
     pub bypass_lan_ifaces: Option<Vec<String>>,
 
-    /// IPv6 leak guard (TUN, default true): when the physical network has a
-    /// global IPv6 address but the tunnel is IPv4-only, block the v6 egress
-    /// so clients fall back to IPv4 instead of leaking past the TUN. All
-    /// platforms: macOS reject routes (route watcher), Linux `ip -6 route
-    /// unreachable` + 10 s poll, Windows capture routes into the TUN where
-    /// the handler answers ICMPv6 no-route + 10 s poll, Android
-    /// `VpnService.addRoute("::", 0)` capture.
-    #[serde(default)]
-    pub ipv6_leak_guard: Option<bool>,
-
     /// Secondary TUN interface IPv6 address in CIDR form, e.g.
     /// "fdfe:dcba:9876::1/64". Enables the IPv6 data plane: the interface
     /// gets the v6 address, `::/1` + `8000::/1` point at the TUN, and

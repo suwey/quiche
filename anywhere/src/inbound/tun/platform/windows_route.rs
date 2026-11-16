@@ -13,16 +13,15 @@ use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_NOT_FOUND, NO_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CreateIpForwardEntry2, CreateUnicastIpAddressEntry, DeleteIpForwardEntry2,
-    FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2,
-    InitializeUnicastIpAddressEntry, IP_ADAPTER_ADDRESSES_LH,
+    CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable,
+    GetAdaptersAddresses, GetIpForwardTable2, IP_ADAPTER_ADDRESSES_LH,
     IP_ADAPTER_UNICAST_ADDRESS_LH, IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2,
-    MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_ROW,
+    MIB_IPFORWARD_TABLE2,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0,
-    IpDadStatePreferred, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6,
-    SOCKADDR_IN6_0, SOCKADDR_INET,
+    MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
+    SOCKADDR_INET,
 };
 
 /// Resolve an adapter's IfIndex by FriendlyName or Description
@@ -188,13 +187,13 @@ pub fn collect_adapter_addresses() -> Vec<AdapterAddresses> {
             let mut addrs = Vec::new();
             let mut sa = a.FirstUnicastAddress;
             while !sa.is_null() {
-                if let Some(ip) = socket_address_to_ip(unsafe { &*sa }) {
+                if let Some(ip) = socket_address_to_ip(&*sa) {
                     addrs.push(ip);
                 }
-                sa = unsafe { (*sa).Next };
+                sa = (*sa).Next;
             }
             out.push(AdapterAddresses {
-                ifindex: unsafe { a.Anonymous1.Anonymous.IfIndex },
+                ifindex: a.Anonymous1.Anonymous.IfIndex,
                 addrs,
             });
             // `Next` points inside the same buffer, valid until it is dropped.
@@ -242,17 +241,16 @@ pub fn collect_dns_servers(exclude_ifindex: Option<u32>) -> Vec<IpAddr> {
             if Some(a.Anonymous1.Anonymous.IfIndex) != exclude_ifindex {
                 let mut da = a.FirstDnsServerAddress;
                 while !da.is_null() {
-                    let sa = &unsafe { &*da }.Address;
+                    let sa = &(*da).Address;
                     if !sa.lpSockaddr.is_null() && sa.iSockaddrLength >= 4 {
-                        let inet =
-                            unsafe { &*(sa.lpSockaddr as *const SOCKADDR_INET) };
+                        let inet = &*(sa.lpSockaddr as *const SOCKADDR_INET);
                         if let Some(ip) = sockaddr_inet_to_ip(inet)
                             && !out.contains(&ip)
                         {
                             out.push(ip);
                         }
                     }
-                    da = unsafe { (*da).Next };
+                    da = (*da).Next;
                 }
             }
             // `Next` points inside the same buffer, valid until it is dropped.
