@@ -252,29 +252,36 @@ impl DohClient {
         }
 
         if !self.bootstrap.is_empty() {
-            let idx = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as usize % self.bootstrap.len())
-                .unwrap_or(0);
-            let up = &self.bootstrap[idx];
-            // Strategy-ordered qtypes on the same upstream: AAAA first under
-            // prefer_ipv6, A only otherwise (ipv4_only never emits AAAA).
-            for qtype in bootstrap_qtypes(self.strategy) {
-                let q = build_dns_query(host, *qtype);
-                let parsed = match self.bootstrap_via_udp(&q, up).await {
-                    Some(resp) => match qtype {
-                        28 => first_aaaa_record(&resp),
-                        _ => first_a_record(&resp),
-                    },
-                    None => None,
-                };
-                if let Some(ip) = parsed {
-                    self.hosts.lock().await.insert(
-                        host.to_string(),
-                        (ip, Instant::now() + BOOTSTRAP_TTL),
-                    );
-                    return Some(ip);
+            // Rotated start index + failover across every bootstrap server.
+            // The old "nanoseconds % len" pick was a constant 0 on macOS
+            // (CLOCK_REALTIME granularity), pinning bootstrap[0] forever;
+            // now a dead first server simply falls through to the next.
+            let n = self.bootstrap.len();
+            let start = crate::dns::rotating_index(n);
+            for offset in 0..n {
+                let up = &self.bootstrap[(start + offset) % n];
+                // Strategy-ordered qtypes on the same upstream: AAAA first
+                // under prefer_ipv6, A only otherwise (ipv4_only never emits
+                // AAAA).
+                for qtype in bootstrap_qtypes(self.strategy) {
+                    let q = build_dns_query(host, *qtype);
+                    let parsed = match self.bootstrap_via_udp(&q, up).await {
+                        Some(resp) => match qtype {
+                            28 => first_aaaa_record(&resp),
+                            _ => first_a_record(&resp),
+                        },
+                        None => None,
+                    };
+                    if let Some(ip) = parsed {
+                        self.hosts.lock().await.insert(
+                            host.to_string(),
+                            (ip, Instant::now() + BOOTSTRAP_TTL),
+                        );
+                        return Some(ip);
+                    }
                 }
+                // This bootstrap server answered nothing usable — try the
+                // next one before dropping to the system resolver.
             }
         }
 

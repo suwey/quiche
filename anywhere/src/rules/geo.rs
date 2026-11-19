@@ -1163,7 +1163,15 @@ impl GeoRuleSet {
 
         let query = build_a_query(host);
         for up in dns_plain {
-            let sock = match bind_udp_bypass("0.0.0.0:0".parse().unwrap()).await {
+            // Bind in the upstream's family: an AF_INET socket cannot
+            // connect() to a v6 upstream — hardcoding the v4 wildcard
+            // silently skipped every v6 resolver (v6-primary tunnels ship
+            // v6-only direct defaults).
+            let sock = match bind_udp_bypass(
+                crate::outbound::common::wildcard_bind_addr_for(*up),
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(_) => continue,
             };

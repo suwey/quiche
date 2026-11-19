@@ -135,10 +135,13 @@ async fn udp_dns_query(query: &[u8], up: &Upstream) -> Option<Vec<u8>> {
 
     // bind_udp_bypass: in TUN mode a plain socket would be routed into the
     // tunnel (loop). Bypass keeps the bootstrap query on the physical path.
-    let socket =
-        crate::outbound::common::bind_udp_bypass("0.0.0.0:0".parse().ok()?)
-            .await
-            .ok()?;
+    // Bind in the upstream's family — a hardcoded v4 wildcard cannot
+    // connect() to a v6 upstream.
+    let socket = crate::outbound::common::bind_udp_bypass(
+        crate::outbound::common::wildcard_bind_addr_for(addr),
+    )
+    .await
+    .ok()?;
     socket.connect(addr).await.ok()?;
     socket.send(query).await.ok()?;
     let mut buf = vec![0u8; 4096];

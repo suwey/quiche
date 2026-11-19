@@ -400,21 +400,29 @@ impl MacosTunManager {
         // address (10.0.0.1) via en0, making IP_BOUND_IF ineffective
         // (split routes' gateway resolves via en0, not utun).
         // The host route (/32) is more specific than the /8 bypass route.
-        let _ = run_route_cmd(&[
+        if let Err(e) = run_route_cmd(&[
             "-n",
             "add",
             "-host",
             &self.tun_addr.to_string(),
             "-interface",
             &tun_iface,
-        ]);
-        log::info!("Added host route {} via {}", self.tun_addr, tun_iface);
+        ]) {
+            log::warn!(
+                "failed to add host route {} via {}: {}",
+                self.tun_addr,
+                tun_iface,
+                e
+            );
+        } else {
+            log::info!("Added host route {} via {}", self.tun_addr, tun_iface);
+        }
         // Add default routes scoped to en0 for IP_BOUND_IF.
         // macOS IP_BOUND_IF may require scoped routes to find a path.
         if let Some(gw) = self.original_gateway {
             let gw_s = gw.to_string();
             let iface = self.physical_iface.as_deref().unwrap_or("en0");
-            let _ = run_route_cmd(&[
+            let v4_ok = run_route_cmd(&[
                 "-n",
                 "add",
                 "-net",
@@ -422,8 +430,9 @@ impl MacosTunManager {
                 "-ifscope",
                 iface,
                 &gw_s,
-            ]);
-            let _ = run_route_cmd(&[
+            ])
+            .is_ok();
+            let v4b_ok = run_route_cmd(&[
                 "-n",
                 "add",
                 "-net",
@@ -431,8 +440,19 @@ impl MacosTunManager {
                 "-ifscope",
                 iface,
                 &gw_s,
-            ]);
-            log::info!("Added {iface}-scoped default routes via {gw_s}");
+            ])
+            .is_ok();
+            if v4_ok && v4b_ok {
+                log::info!("Added {iface}-scoped default routes via {gw_s}");
+            } else {
+                log::warn!(
+                    "failed to add {iface}-scoped default routes via {gw_s} \
+                     (0.0.0.0/1: {}, 128.0.0.0/1: {}) — bypass sockets that \
+                     rely on scoped lookups may hit the TUN capture routes",
+                    if v4_ok { "ok" } else { "FAILED" },
+                    if v4b_ok { "ok" } else { "FAILED" }
+                );
+            }
         }
 
         crate::outbound::common::refresh_macos_physical_iface_cache();

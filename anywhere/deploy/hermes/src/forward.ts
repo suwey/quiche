@@ -89,22 +89,34 @@ export async function connectStreams(
 		.then(() => { 远端主动关闭 = true; return true; })
 		.catch(() => { 远端主动关闭 = true; return true; });
 	try {
-		if (!useBYOB && defaultReader) {
+			if (!useBYOB && defaultReader) {
+			let 连续done = 0;
 			for (;;) {
 				if (中止?.已中止) break;
-				await 等待窗口();
-				const { done, value } = await defaultReader.read();
-				if (done) {
-					// BYOB done 误报检测：若 socket 未关闭则继续读
-					const 已关闭 = await Promise.race([
-						连接关闭.then(() => true),
-						new Promise<boolean>(resolve => setTimeout(() => resolve(false), 50)),
-					]);
-					if (已关闭) break;
-					// 客户端已 CLOSE：done 误报重试不得把已销毁的流重新拉起来
-					if (中止?.已中止) break;
+			await 等待窗口();
+			const { done, value } = await defaultReader.read();
+			if (done) {
+				// BYOB done 误报检测：若 socket 未关闭则继续读
+				const 已关闭 = await Promise.race([
+					连接关闭.then(() => true),
+					new Promise<boolean>(resolve => setTimeout(() => resolve(false), 50)),
+				]);
+				if (已关闭) {
+					// FIN 时 reader 可能提前 done：workerd 的队列里仍有未投递
+					// 的数据（2026-11-19 实测：64MB 响应只读到 10.6MB 就 done，
+					// 直接 break 会把剩余 ~53MB 连同 cancel 一起丢弃，客户端拿到
+					// 截断的流）。排水：继续读，连续两次 done 才真正结束；中间
+					// 吐出的数据走正常处理路径，窗口门仍然限速。
+					连续done++;
+					if (连续done >= 2) break;
 					continue;
 				}
+				连续done = 0;
+				// 客户端已 CLOSE：done 误报重试不得把已销毁的流重新拉起来
+				if (中止?.已中止) break;
+				continue;
+			}
+			连续done = 0;
 				if (!value || value.byteLength === 0) continue;
 				if (首字节 === null) 首字节 = value.slice(0, Math.min(value.byteLength, 8));
 				hasData = true;
@@ -120,6 +132,7 @@ export async function connectStreams(
 			}
 		} else if (byobReader) {
 			let readBuffer = new ArrayBuffer(BYOB单次读取上限);
+			let 连续done = 0;
 			for (;;) {
 				if (中止?.已中止) break;
 				await 等待窗口();
@@ -131,11 +144,22 @@ export async function connectStreams(
 						连接关闭.then(() => true),
 						new Promise<boolean>(resolve => setTimeout(() => resolve(false), 50)),
 					]);
-					if (已关闭) break;
+					if (已关闭) {
+						// FIN 时 BYOB reader 可能提前 done：workerd 的队列里仍有
+						// 未投递的数据（2026-11-19 实测：64MB 响应只读到 10.6MB 就
+						// done，直接 break 会把剩余 ~53MB 连同 cancel 一起丢弃，
+						// 客户端拿到截断的流）。排水：继续读，连续两次 done 才真正
+						// 结束；中间吐出的数据走正常处理路径，窗口门仍然限速。
+						连续done++;
+						if (连续done >= 2) break;
+						continue;
+					}
+					连续done = 0;
 					// 客户端已 CLOSE：done 误报重试不得把已销毁的流重新拉起来
 					if (中止?.已中止) break;
 					continue;
 				}
+				连续done = 0;
 				if (!value || value.byteLength === 0) continue;
 				if (首字节 === null) 首字节 = value.slice(0, Math.min(value.byteLength, 8));
 				hasData = true;

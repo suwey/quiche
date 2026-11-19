@@ -1004,10 +1004,15 @@ struct CreditTracker {
 }
 
 impl CreditTracker {
-    /// Credit granularity. Large enough that credit frames are rare
-    /// (1 per ~512 KiB of downlink), small enough that the server's window
-    /// tracks the client's actual drain rate tightly.
-    const CHUNK: u32 = 512 * 1024;
+    /// Credit granularity. Must stay BELOW the server's send window (hermes
+    /// 发送窗口字节 = 192 KiB, 2026-11-19): the client grants credit only for
+    /// CONSUMED bytes, and a chunk larger than the window deadlocks the
+    /// pipeline — the window fills, the client never accumulates a full
+    /// chunk (nothing more is in flight to consume), the pump waits forever.
+    /// 64 KiB = window/3: credits keep flowing ~1/s even on a slow
+    /// (debug-build) consumer, and the extra sid=0 frames are negligible
+    /// (plaintext, no obfuscation-counter cost).
+    const CHUNK: u32 = 64 * 1024;
 
     fn new() -> Self {
         Self { unconsumed: 0 }

@@ -1,6 +1,6 @@
 // 下行 Grain 发送器 + 上行 Grain 合包流：批量合包 + microtask/timer flush。
 
-import { 下行Grain包字节, 下行Grain尾部阈值, 下行Grain静默毫秒, 上行合包目标字节 } from './state';
+import { 下行Grain包字节, 下行Grain尾部阈值, 下行Grain静默毫秒, 上行合包目标字节, log } from './state';
 import { 数据转Uint8Array, WebSocket发送并等待, closeSocketQuietly } from './utils';
 
 interface SocketLikeSend {
@@ -29,9 +29,31 @@ export function 创建下行Grain发送器(webSocket: SocketLikeSend, headerData
 	let waitRounds = 0;
 	let flushPromise: Promise<void> | null = null;
 
+	// workerd 的 ws.send() 返回 promise，发送缓冲满时会 reject——这是背压信号，
+	// 不是致命错误。2026-11-19：debug 客户端排空慢时，一次 reject 经
+	// flush().catch(closeSocketQuietly) 直接杀掉整条隧道（transport EOF 风暴，
+	// 所有流陪葬，客户端秒失败）。改为等待排空 + 退避重试：readyState 已非
+	// OPEN 或 30s 重试耗尽才原样抛出，由调用方收尾。发送窗口（192KB）把缓冲
+	// 压在阈值之下，重试只是兜底保险，正常流量永远走不到。
 	const 发送原始块 = async (chunk: Uint8Array): Promise<void> => {
-		if (webSocket.readyState !== WebSocket.OPEN) throw new Error('ws.readyState is not open');
-		await WebSocket发送并等待(webSocket, chunk);
+		const deadline = Date.now() + 30_000;
+		let backoffMs = 20;
+		for (let attempt = 0; ; attempt++) {
+			if (webSocket.readyState !== WebSocket.OPEN) {
+				throw new Error('ws.readyState is not open');
+			}
+			try {
+				await WebSocket发送并等待(webSocket, chunk);
+				return;
+			} catch (err) {
+				if (webSocket.readyState !== WebSocket.OPEN || Date.now() >= deadline) {
+					throw err;
+				}
+				log(`[下行Grain] send 背压拒绝，${backoffMs}ms 后重试 (第${attempt + 1}次): ${err}`);
+				await new Promise((resolve) => setTimeout(resolve, backoffMs));
+				backoffMs = Math.min(backoffMs * 2, 500);
+			}
+		}
 	};
 
 	const 附加响应头 = (chunk: Uint8Array): Uint8Array => {
@@ -67,14 +89,14 @@ export function 创建下行Grain发送器(webSocket: SocketLikeSend, headerData
 			microtaskQueued = false;
 			if (!pendingBytes || flushTimer) return;
 			if (packetCap - pendingBytes < tailBytes) {
-				flush().catch(() => closeSocketQuietly(webSocket));
+				flush().catch((err) => { log(`[下行Grain] flush 重试耗尽，关闭隧道: ${err}`); closeSocketQuietly(webSocket); });
 				return;
 			}
 			flushTimer = setTimeout(() => {
 				flushTimer = null;
 				if (!pendingBytes) return;
 				if (packetCap - pendingBytes < tailBytes) {
-					flush().catch(() => closeSocketQuietly(webSocket));
+					flush().catch((err) => { log(`[下行Grain] flush 重试耗尽，关闭隧道: ${err}`); closeSocketQuietly(webSocket); });
 					return;
 				}
 				if (waitRounds < 4 && (generation !== scheduledGeneration || pendingBytes < lowWaterBytes)) {
@@ -83,7 +105,7 @@ export function 创建下行Grain发送器(webSocket: SocketLikeSend, headerData
 					scheduleFlush();
 					return;
 				}
-				flush().catch(() => closeSocketQuietly(webSocket));
+				flush().catch((err) => { log(`[下行Grain] flush 重试耗尽，关闭隧道: ${err}`); closeSocketQuietly(webSocket); });
 			}, Math.max(下行Grain静默毫秒, 1));
 		});
 	};

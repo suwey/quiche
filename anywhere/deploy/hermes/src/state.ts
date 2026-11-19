@@ -70,7 +70,12 @@ export const 上行队列最大条目 = 4096;
 // Client side is size-agnostic: decode_frame is length-driven (varint +
 // zero-copy slice, no cap) and the io_loop read buffer is 256KB, so old
 // clients parse 64KB frames unchanged. Keep < 256KB.
-export const 下行Grain包字节 = 64 * 1024;
+/// 32KB（勿加回 64KB）：ws 消息越大，发给慢消费者时的 flush 时间越长，
+/// workerd 的自动关闭（"data can't be sent → socket closed"）越容易在消息刷到一半时触发，
+/// 客户端表现为 "ws: peer closed mid-frame" → transport EOF 风暴（2026-11-19 实测：
+/// 64KB 帧 + debug 客户端 = 分钟级必死；32KB + 192KB 窗口 = 存活）。CPU 开销可接受：
+/// word-wise XOR（7.3x）下每帧常数成本减半即可。
+export const 下行Grain包字节 = 32 * 1024;
 export const 下行Grain尾部阈值 = 512;
 export const 下行Grain静默毫秒 = 0;
 

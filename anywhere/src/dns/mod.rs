@@ -307,7 +307,10 @@ fn upstreams_all_v4(raw: &[String]) -> bool {
 /// family the tunnel can actually reach — on a v6-primary tunnel the v4
 /// public resolvers sit behind the void (no v4 capture routes; the hijack
 /// engine's bypass sockets time out against them, observed in the field),
-/// so public v6 resolvers are the correct defaults there.
+/// so public v6 resolvers are the correct defaults there. The v6 defaults
+/// carry the v4 pair as a tail-end failover: with the engine's per-query
+/// failover, a physically v4-only link degrades to the v4 resolvers instead
+/// of refusing every direct query.
 pub fn effective_direct(config: &DnsConfig, v4_plane: bool) -> Vec<String> {
     match config.direct.clone() {
         Some(entries) => {
@@ -328,7 +331,20 @@ pub fn effective_direct(config: &DnsConfig, v4_plane: bool) -> Vec<String> {
             if v4_plane {
                 default_direct()
             } else {
-                default_direct_v6()
+                // v6-primary defaults with the v4 public pair appended as a
+                // LAST-RESORT failover: a v6-primary tunnel whose physical
+                // link actually lacks IPv6 (v4-only LAN; the tunnel egress
+                // itself rides v4) cannot reach any v6 resolver, and without
+                // the fallback every direct-domain query was REFUSED for the
+                // whole session (observed 2026-11-17: 102/102 EHOSTUNREACH
+                // against the v6 pair). The bypass sockets' interface pin
+                // keeps these v4 queries on the physical NIC, outside the
+                // leak guard's capture routes. On a healthy v6 link the v4
+                // pair is never consulted. Explicit `[dns].direct` configs
+                // are untouched — the v4-only warning above covers those.
+                let mut v6 = default_direct_v6();
+                v6.extend(default_direct());
+                v6
             }
         },
     }
@@ -417,17 +433,31 @@ where
     })
 }
 
-/// Pick a random index in `[0, len)` using the current nanosecond count
-/// as a cheap entropy source.  Good enough for load-balancing DNS upstreams
-/// without pulling in a `rand` dependency.
-fn nanos_random(len: usize) -> usize {
+/// Pick the next index in `[0, len)` from a process-wide rotating counter.
+///
+/// Replaces the previous "nanoseconds since epoch % len" trick: macOS
+/// reports CLOCK_REALTIME at microsecond granularity, so the nanosecond low
+/// bits are always zero and `% len` collapsed to a constant 0 — every query
+/// pinned upstream[0] and the rest of the list was dead weight (observed
+/// 2026-11-17: 102/102 direct queries to one v6 server, the configured
+/// second upstream never attempted once). A monotonic counter cycles the
+/// whole list deterministically and needs no entropy at all.
+pub(crate) fn rotating_index(len: usize) -> usize {
+    static COUNTER: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     if len <= 1 {
         return 0;
     }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as usize % len)
-        .unwrap_or(0)
+    rotating_offset(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), len)
+}
+
+/// Pure rotation math behind [`rotating_index`], split out so tests can pin
+/// it without racing the process-wide counter.
+fn rotating_offset(counter: usize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    counter % len
 }
 
 /// Zero out everything past the first `prefix` bits of `ip`. The fake-ip v6
@@ -1297,31 +1327,63 @@ impl DnsHijack {
         }
     }
 
-    /// Resolve a DNS query through a pooled direct UDP socket.
+    /// Resolve a DNS query through pooled direct UDP sockets, failing over
+    /// across every plain upstream.
     ///
-    /// Pops a socket from the pool (or creates one on miss), sends the query,
-    /// reads the response, and returns the socket to the pool. Each socket is
-    /// `connect()`-ed to the upstream so the kernel filters responses by source
-    /// address — no cross-talk between concurrent queries.
+    /// Candidates are tried in rotated order (the start index rotates per
+    /// query, so healthy multi-upstream setups still load-balance). A
+    /// candidate that fails instantly — bind/connect/send error, e.g.
+    /// EHOSTUNREACH on a v6-primary tunnel whose physical link has no IPv6
+    /// — advances to the next upstream at zero cost. A candidate that times
+    /// out costs `QUERY_TIMEOUT`, so the stale-interface-cache diagnostics
+    /// plus fresh-socket retry run only once, after every candidate had its
+    /// chance. Returns the response and the upstream that answered it.
     async fn resolve_direct_udp(
-        &self, query: &[u8], upstream: &Destination,
-    ) -> Option<Vec<u8>> {
-        let addr: std::net::SocketAddr = upstream.to_string().parse().ok()?;
-        log::debug!("resolve_direct_udp: upstream={addr}");
-        let (result, timed_out) =
-            self.resolve_direct_udp_attempt(query, addr, true).await;
-        if !timed_out {
-            return result;
+        &self, query: &[u8],
+    ) -> Option<(Vec<u8>, String)> {
+        let n = self.direct_plain.len();
+        if n == 0 {
+            return None;
+        }
+        let start = rotating_index(n);
+        let mut timed_out_upstream: Option<std::net::SocketAddr> = None;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let dest = match &self.direct_plain[idx] {
+                Upstream::Plain(dest) => dest,
+                _ => continue,
+            };
+            let Some(addr) = dest.to_string().parse().ok() else {
+                continue;
+            };
+            log::debug!(
+                "resolve_direct_udp: upstream={addr} (candidate {}/{})",
+                offset + 1,
+                n
+            );
+            let (result, timed_out) =
+                self.resolve_direct_udp_attempt(query, addr, true).await;
+            if result.is_some() {
+                return result.map(|resp| (resp, addr.to_string()));
+            }
+            if timed_out && timed_out_upstream.is_none() {
+                timed_out_upstream = Some(addr);
+            }
         }
 
         #[cfg(target_os = "macos")]
         crate::outbound::common::refresh_macos_physical_iface_cache();
+        // A timeout (unlike an instant EHOSTUNREACH) means the route existed
+        // but the packets vanished — on macOS the physical-interface cache
+        // may be stale (e.g. Wi-Fi roam), so dump diagnostics and retry the
+        // first timed-out upstream on a fresh socket before giving up.
+        let addr = timed_out_upstream?;
         #[cfg(target_os = "macos")]
         crate::inbound::tun::platform::macos::log_network_diagnostics(addr.ip());
         log::info!("resolve_direct_udp: retrying {addr} with a fresh socket");
         let (retry, _) =
             self.resolve_direct_udp_attempt(query, addr, false).await;
-        retry
+        retry.map(|resp| (resp, addr.to_string()))
     }
 
     async fn resolve_direct_udp_attempt(
@@ -1668,7 +1730,7 @@ impl DnsHijack {
 
         // --- DoH phase: direct domains only ---
         if is_direct && !self.direct_doh_upstreams.is_empty() {
-            let idx = nanos_random(self.direct_doh_upstreams.len());
+            let idx = rotating_index(self.direct_doh_upstreams.len());
             let up = &self.direct_doh_upstreams[idx];
             let host = match up {
                 Upstream::Doh { host, .. } => host.as_str(),
@@ -1682,16 +1744,11 @@ impl DnsHijack {
         }
         // --- Plain UDP fallback phase ---
         if is_direct {
-            if !self.direct_plain.is_empty() {
-                let idx = nanos_random(self.direct_plain.len());
-                if let Upstream::Plain(dest) = &self.direct_plain[idx] {
-                    let d = dest.to_string();
-                    if let Some(resp) = self.resolve_direct_udp(query, dest).await
-                    {
-                        log::debug!("DNS: {qname} (type {qtype}) -> UDP({d}) OK");
-                        return Some(resp);
-                    }
-                }
+            // Failover across every plain upstream (rotated start index):
+            // an instantly-failing upstream no longer strands the query.
+            if let Some((resp, d)) = self.resolve_direct_udp(query).await {
+                log::debug!("DNS: {qname} (type {qtype}) -> UDP({d}) OK");
+                return Some(resp);
             }
         } else {
             // Remote: random proxy UDP relay.
@@ -1704,7 +1761,7 @@ impl DnsHijack {
                 })
                 .collect();
             if !plain.is_empty() && client.is_some() {
-                let idx = nanos_random(plain.len());
+                let idx = rotating_index(plain.len());
                 let dest = plain[idx];
                 let d = dest.to_string();
                 let tag = plan.outbound_tag.clone();
@@ -2165,9 +2222,16 @@ mod tests {
             effective_direct(&cfg, true),
             vec!["223.5.5.5", "114.114.114.114"]
         );
+        // v6-primary defaults carry the v4 pair as a tail-end failover for
+        // physically v4-only links (see effective_direct).
         assert_eq!(
             effective_direct(&cfg, false),
-            vec!["2400:3200::1", "2402:4e00::"]
+            vec![
+                "2400:3200::1",
+                "2402:4e00::",
+                "223.5.5.5",
+                "114.114.114.114"
+            ]
         );
         assert_eq!(cfg.remote, vec!["8.8.8.8", "1.1.1.1"]);
         assert_eq!(cfg.fakeip, Some("198.18.0.0/15".to_string()));
@@ -2189,6 +2253,21 @@ mod tests {
             effective_direct(&cfg, false),
             vec!["223.5.5.5", "2400:3200::1"]
         );
+    }
+
+    #[test]
+    fn rotating_offset_cycles_through_every_upstream() {
+        // The old nanoseconds-%-len pick collapsed to a constant 0 on macOS
+        // (µs CLOCK_REALTIME granularity): 102/102 direct queries hit
+        // upstream[0] and the configured second upstream was never attempted
+        // once (2026-11-17 log). The counter must cover every index instead.
+        let seq: Vec<usize> = (0..6).map(|c| rotating_offset(c, 2)).collect();
+        assert_eq!(seq, vec![0, 1, 0, 1, 0, 1]);
+        let seq: Vec<usize> = (0..5).map(|c| rotating_offset(c, 3)).collect();
+        assert_eq!(seq, vec![0, 1, 2, 0, 1]);
+        assert_eq!(rotating_offset(0, 1), 0);
+        assert_eq!(rotating_offset(9, 0), 0); // no div-by-zero on empty lists
+        assert_eq!(rotating_offset(usize::MAX, 2), 1); // counter wrap is fine
     }
 
     #[test]

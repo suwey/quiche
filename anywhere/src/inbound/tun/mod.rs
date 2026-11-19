@@ -175,6 +175,120 @@ pub struct TunConfig {
     pub fakeip_enabled: bool,
 }
 
+/// Probe targets for the uplink family check: plain-IP public anycast
+/// resolvers — the same literals that lead the mode-scoped DNS defaults
+/// (`default_direct` / `default_direct_v6`). UDP `connect()` is a pure
+/// kernel route lookup: no packets are sent, no reply is awaited, so the
+/// probe generates no traffic and returns instantly with the verdict.
+const UPLINK_PROBE_V4: (&str, &str) = ("IPv4", "223.5.5.5:53");
+const UPLINK_PROBE_V6: (&str, &str) = ("IPv6", "[2400:3200::1]:53");
+
+/// A boxed route-probe future: `Ok` = the family has a route on the
+/// physical uplink, `Err` = the reason it does not.
+type ProbeFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+>;
+
+/// Which families the tunnel will capture, from the parsed [`TunConfig`]:
+/// a v6 CIDR in `tun.addr` is v6-primary (v6 only), a v4 `addr` with
+/// `addr6` is dual-stack (both), a bare v4 `addr` is v4-only.
+fn tunnel_plane_requirements(
+    addr: &IpAddr, v6_addr: &Option<Ipv6Addr>,
+) -> (bool, bool) {
+    match addr {
+        IpAddr::V4(_) => (true, v6_addr.is_some()),
+        IpAddr::V6(_) => (false, true),
+    }
+}
+
+fn tunnel_mode_name(want_v4: bool, want_v6: bool) -> &'static str {
+    match (want_v4, want_v6) {
+        (true, true) => "dual-stack",
+        (true, false) => "v4-primary",
+        (false, true) => "v6-primary",
+        (false, false) => "addressless",
+    }
+}
+
+/// Refuse to start when the tunnel captures a family the physical uplink
+/// cannot route.
+///
+/// A tunnel whose primary family has no route on the physical link would
+/// come up "Ready" and then refuse every direct dial and every direct DNS
+/// query for the whole session (observed 2026-11-17: a v6-primary tunnel on
+/// a v4-only LAN — 102/102 direct DNS queries EHOSTUNREACH against the v6
+/// resolver defaults, every direct-ruled domain answered REFUSED). Failing
+/// fast at startup with the reason beats a silently half-broken VPN.
+///
+/// The probe dials a public anycast address through the platform bypass
+/// socket — IP_BOUND_IF/IPV6_BOUND_IF on macOS, IP[_V6]_UNICAST_IF on
+/// Windows, SO_MARK on Linux, VpnService.protect on Android — so the route
+/// lookup is scoped to the default-route physical interface and immune to
+/// stale capture routes left behind by a crashed previous run. On Android
+/// the protector may not be wired up yet when this runs; an unprotected
+/// probe can then follow the already-established VpnService routes and
+/// report the family reachable even when the physical network lacks it
+/// (false pass, never a false refusal — the check stays advisory there).
+pub async fn verify_uplink_families(tun: &InboundConfig) -> Result<(), String> {
+    verify_uplink_families_in(tun, |target| {
+        Box::pin(probe_uplink_family(target))
+    })
+    .await
+}
+
+/// Test-injectable core of [`verify_uplink_families`]: `probe(target)`
+/// yields the route-lookup verdict for one probe address, Ok = routable.
+async fn verify_uplink_families_in(
+    tun: &InboundConfig, probe: impl Fn(String) -> ProbeFuture,
+) -> Result<(), String> {
+    let tc = TunConfig::from_inbound_config(tun)?;
+    let (want_v4, want_v6) =
+        tunnel_plane_requirements(&tc.addr, &tc.v6_addr);
+    let mut probed: Vec<&str> = Vec::new();
+    for (wanted, (family, target)) in
+        [(want_v4, UPLINK_PROBE_V4), (want_v6, UPLINK_PROBE_V6)]
+    {
+        if !wanted {
+            continue;
+        }
+        probed.push(family);
+        if let Err(e) = probe(target.to_string()).await {
+            let mode = tunnel_mode_name(want_v4, want_v6);
+            return Err(format!(
+                "{mode} tunnel captures {family} but the physical uplink has \
+                 no route to {target} ({e}) — direct {family} traffic and \
+                 direct DNS cannot leave the machine. Bring {family} up on \
+                 the network, or point tun.addr/addr6 at a family the uplink \
+                 actually has"
+            ));
+        }
+    }
+    if !probed.is_empty() {
+        log::info!(
+            "uplink probe: {} routable on the physical uplink",
+            probed.join(" + ")
+        );
+    }
+    Ok(())
+}
+
+/// Route-lookup probe against one public address, pinned to the physical
+/// uplink via the platform bypass bind. Instant by construction: UDP
+/// connect either finds a route or fails with EHOSTUNREACH/ENETUNREACH.
+async fn probe_uplink_family(target: String) -> Result<(), String> {
+    let addr: SocketAddr = target
+        .parse()
+        .map_err(|e| format!("invalid probe target '{target}': {e}"))?;
+    let sock = crate::outbound::common::bind_udp_bypass(
+        crate::outbound::common::wildcard_bind_addr_for(addr),
+    )
+    .await
+    .map_err(|e| format!("bypass bind: {e}"))?;
+    sock.connect(addr)
+        .await
+        .map_err(|e| format!("connect: {e}"))
+}
+
 impl TunConfig {
     /// Parse from an InboundConfig.
     pub fn from_inbound_config(cfg: &InboundConfig) -> Result<Self, String> {
@@ -1618,6 +1732,108 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn gate_inbound(toml_text: &str) -> crate::config::InboundConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn uplink_gate_refuses_when_required_family_unroutable() {
+        // v6-primary on a v4...er, v6-less link: exactly the 2026-11-17
+        // field failure, replayed with a mock probe — the gate must refuse
+        // instead of coming up "Ready" and REFUSING every direct query.
+        let cfg =
+            gate_inbound("type = \"tun\"\naddr = \"fdfe:dcba:9876::1/64\"");
+        let no_route = |_target: String| {
+            Box::pin(async {
+                Err("connect: No route to host (os error 65)".to_string())
+                    as Result<(), String>
+            }) as ProbeFuture
+        };
+        let err = verify_uplink_families_in(&cfg, no_route)
+            .await
+            .unwrap_err();
+        assert!(err.contains("v6-primary"), "{err}");
+        assert!(err.contains("IPv6"), "{err}");
+        assert!(err.contains("[2400:3200::1]:53"), "{err}");
+
+        // Healthy v6 link: the gate passes.
+        let routable = |_target: String| {
+            Box::pin(async { Ok(()) }) as ProbeFuture
+        };
+        verify_uplink_families_in(&cfg, routable)
+            .await
+            .expect("v6-primary on a routable v6 uplink must start");
+
+        // Dual-stack on a v6-less link: v4 probes fine, v6 refusal says so.
+        let cfg = gate_inbound(
+            "type = \"tun\"\naddr = \"10.0.0.1/24\"\naddr6 = \"fdfe:dcba:9876::1/64\"",
+        );
+        let v4_ok_v6_dead = |target: String| {
+            Box::pin(async move {
+                // v6 probe targets are bracketed literals ("[2400:...]:53");
+                // the v4 one is "223.5.5.5:53" — which also contains a ':'
+                // for the port, so the bracket is the family discriminator.
+                if target.starts_with('[') {
+                    Err("connect: No route to host".to_string())
+                } else {
+                    Ok(())
+                }
+            }) as ProbeFuture
+        };
+        let err = verify_uplink_families_in(&cfg, v4_ok_v6_dead)
+            .await
+            .unwrap_err();
+        assert!(err.contains("dual-stack"), "{err}");
+        assert!(err.contains("IPv6"), "{err}");
+
+        // v4-primary on a v4-less (pure v6) link: refused, family named.
+        let cfg = gate_inbound("type = \"tun\"");
+        let v4_dead = |target: String| {
+            Box::pin(async move {
+                if target.starts_with('[') {
+                    Ok(())
+                } else {
+                    Err("connect: No route to host".to_string())
+                }
+            }) as ProbeFuture
+        };
+        let err =
+            verify_uplink_families_in(&cfg, v4_dead).await.unwrap_err();
+        assert!(err.contains("v4-primary"), "{err}");
+        assert!(err.contains("IPv4"), "{err}");
+    }
+
+    #[test]
+    fn uplink_probe_requirements_match_tunnel_planes() {
+        // The uplink family gate must require exactly the planes the TUN
+        // will bring up — derived from the same from_inbound_config the
+        // runtime uses, so the config shape and the check cannot drift.
+        let v4_only = tun_config_from("type = \"tun\"");
+        assert_eq!(
+            tunnel_plane_requirements(&v4_only.addr, &v4_only.v6_addr),
+            (true, false)
+        );
+
+        let dual = tun_config_from(
+            "type = \"tun\"\naddr = \"10.0.0.1/24\"\naddr6 = \"fdfe:dcba:9876::1/64\"",
+        );
+        assert_eq!(
+            tunnel_plane_requirements(&dual.addr, &dual.v6_addr),
+            (true, true)
+        );
+
+        let v6_primary =
+            tun_config_from("type = \"tun\"\naddr = \"fdfe:dcba:9876::1/64\"");
+        assert_eq!(
+            tunnel_plane_requirements(&v6_primary.addr, &v6_primary.v6_addr),
+            (false, true)
+        );
+
+        assert_eq!(tunnel_mode_name(true, true), "dual-stack");
+        assert_eq!(tunnel_mode_name(true, false), "v4-primary");
+        assert_eq!(tunnel_mode_name(false, true), "v6-primary");
     }
 
     #[test]

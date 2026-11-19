@@ -7,9 +7,16 @@
 // xvideos 缩略图僵尸泵积压 ~7MB → "peer closed mid-frame" → 两槽同秒 EOF，
 // 站点卡死）。客户端按消费量发 sid=0 credit 帧，泵在窗口耗尽时等待排空，
 // 缓冲永不越过窗口 —— 真正的端到端背压。
-const 发送窗口字节 = 1_000_000;
-// 窗口等待的轮询间隔（ms）。
-const 窗口轮询毫秒 = 20;
+//
+// 窗口深度必须显著低于 workerd 的实际关闭阈值——2026-11-19 实测（debug 客户端
+// 排空慢）：1MB 窗口下缓冲越过阈值 → workerd 静默杀掉整条 ws → transport EOF
+// 风暴（重连后 ~9s 再次 EOF，session 全部流陪葬），反推阈值在 ~200-300KB 量级。
+// 192KB ≈ 阈值的 3/4，留足轮询粒度的过冲余量；credit 粒度（客户端 64KB）<
+// 窗口，流水线不断流。视频单流 5-8Mbps 对应 ~1MB/s，窗口足够；并发下载的
+// 聚合上限 = 窗口/credit往返延迟，5 slot 聚合仍有 ~10-15MB/s。
+const 发送窗口字节 = 192 * 1024;
+// 窗口等待的轮询间隔（ms）。5ms：压缩两次检查之间的过冲幅度。
+const 窗口轮询毫秒 = 5;
 
 import { log } from './state';
 import { 帧首帧标记, 帧关闭标记, WS早期数据最大字节, WS早期数据最大头长度 } from './state';
@@ -165,7 +172,9 @@ export class WebSocketSession {
 		const 本次任务 = this.发送串行链.then(async () => {
 			const frame = await framePromise;
 			try {
-				this.serverSock.send(frame);
+				// await：workerd 的 send 在缓冲满时 reject（并自动关闭 socket）。
+				// 不 await 的话拒绝被静默吞掉，帧丢失 + 失败不可见。
+				await this.serverSock.send(frame);
 				this.累计发送字节 += frame.byteLength;
 				this.自上次让出字节 += frame.byteLength;
 				// 发送窗口记账：DATA 帧（含响应头）占用的缓冲由客户端 credit

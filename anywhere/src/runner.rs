@@ -320,6 +320,25 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     // setup_routing paths clean their own prefixes anyway), which is the
     // correct trade-off for keeping socks mode fully unprivileged.
     if !config.inbounds_by_type("tun").is_empty() {
+        // Family-plane gate BEFORE anything touches the routing tables: a
+        // tunnel that captures a family the physical uplink cannot route
+        // comes up "Ready" and then refuses every direct dial and every
+        // direct DNS query for the whole session (2026-11-17: v6-primary on
+        // a v4-only LAN — 102/102 direct DNS EHOSTUNREACH, every
+        // direct-ruled domain answered REFUSED). Refuse to start with the
+        // reason on the status feed instead of running half-broken.
+        if let Some(tun_inbound) = config.inbounds_by_type("tun").first()
+            && let Err(e) =
+                crate::inbound::tun::verify_uplink_families(tun_inbound).await
+        {
+            sink.emit(cache::StatusEvent::Notice {
+                level: cache::NoticeLevel::Error,
+                msg: format!("Refusing to start: {e}"),
+            });
+            log::error!("Refusing to start: {e}");
+            return Err(e.into());
+        }
+
         #[cfg(target_os = "linux")]
         crate::inbound::tun::cleanup_stale_routing();
 
