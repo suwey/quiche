@@ -26,6 +26,8 @@ use crate::inbound::quic::QuicInbound;
 use crate::inbound::shadowsocks::ShadowsocksInbound;
 use crate::inbound::socks5::Socks5Inbound;
 use crate::inbound::vless::VlessInbound;
+use crate::inbound::xdns::XdnsInbound;
+use crate::inbound::xicmp::XicmpInbound;
 use crate::outbound::registry::OutboundRegistry;
 use crate::relay::CountedPacketRelay;
 use crate::relay::CountedStreamRelay;
@@ -938,6 +940,35 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
             },
             None => {
                 log::warn!("MlessInbound::from_config returned None");
+            },
+        }
+    }
+
+    // --- XDNS (DNS tunnel) inbounds ---
+    // Unlike TLS-based inbounds, an xdns server coexists with TUN (its UDP
+    // 53 listener answers the tunnel domain; TUN traffic is untouched).
+    for cfg in config.inbounds_by_type("xdns") {
+        match XdnsInbound::from_config(cfg, config.passwords()) {
+            Some(inbound) => {
+                log::info!("Starting xdns inbound");
+                tasks.push(tokio::spawn(run_inbound(inbound, ctx.clone())));
+            },
+            None => {
+                log::warn!("XdnsInbound::from_config returned None");
+            },
+        }
+    }
+
+    // --- XICMP (ICMP tunnel) inbounds ---
+    // Server requires raw-socket privileges (root/CAP_NET_RAW on Linux).
+    for cfg in config.inbounds_by_type("xicmp") {
+        match XicmpInbound::from_config(cfg, config.passwords()) {
+            Some(inbound) => {
+                log::info!("Starting xicmp inbound");
+                tasks.push(tokio::spawn(run_inbound(inbound, ctx.clone())));
+            },
+            None => {
+                log::warn!("XicmpInbound::from_config returned None");
             },
         }
     }

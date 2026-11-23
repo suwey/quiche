@@ -557,9 +557,7 @@ fn build_http_request(host: &str, port: &str, data: &[u8]) -> Vec<u8> {
     getrandom::fill(&mut key).expect("getrandom: system CSPRNG failed");
     let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
 
-    let mut ua = [0u8; 2];
-    getrandom::fill(&mut ua).expect("getrandom: system CSPRNG failed");
-    let user_agent = format!("curl/7.{}.{}", ua[0] % 54, ua[1] % 2);
+    let user_agent = crate::fingerprint::curl_ua();
 
     let host_header = if port == "80" {
         host.to_string()

@@ -391,11 +391,13 @@ pub fn parse_settings(data: &[u8]) -> io::Result<HashMap<String, String>> {
 }
 
 /// Build the client settings body sent in `CMD_SETTINGS`.
+///
+/// No client name/version: the field is protocol-optional and pure
+/// fingerprint — sing-box's 2026-08 disclosure showed commercial servers
+/// using it to identify and ban specific clients (see
+/// sing-box docs anytls-client-metadata.md).
 pub fn build_client_settings_body(padding_md5: &str) -> String {
-    format!(
-        "v={}\nclient=anywhere/0.1.0\npadding-md5={}",
-        PROTOCOL_VERSION, padding_md5
-    )
+    format!("v={}\npadding-md5={}", PROTOCOL_VERSION, padding_md5)
 }
 
 /// Build the server settings body sent in `CMD_SERVER_SETTINGS`.

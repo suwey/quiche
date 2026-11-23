@@ -43,7 +43,7 @@ struct Args {
     sub_openrung: Option<String>,
 
     /// User-Agent for subscription fetch.
-    /// Default: `clash-verge/v{ver} Platform/{os}`.
+    /// Default: `fingerprint::subscription_ua()` (clash-verge impersonation).
     #[arg(long = "sub-ua")]
     sub_ua: Option<String>,
 
@@ -220,13 +220,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => return Err(e.into()),
     };
     if let Some(plan) = plan {
-        let ua = args.sub_ua.clone().unwrap_or_else(|| {
-            format!(
-                "clash-verge/v{} Platform/{}",
-                "20.0.0",
-                std::env::consts::OS
-            )
-        });
+        let ua = args
+            .sub_ua
+            .clone()
+            .unwrap_or_else(|| anywhere::fingerprint::subscription_ua());
         match plan {
             ImportPlan::Subscription { url, out } => {
                 anywhere::subscription::run_subscription(&url, &ua, &out)

@@ -173,6 +173,12 @@ impl SeqReorderBuffer {
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
+
+    /// Seq numbers of chunks buffered out of order (ascending). Used by
+    /// ARQ receivers to build SACK ranges.
+    pub fn buffered_seq_numbers(&self) -> Vec<u64> {
+        self.buffer.keys().copied().collect()
+    }
 }
 
 // ---------------------------------------------------------------------------

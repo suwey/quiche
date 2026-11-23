@@ -1100,7 +1100,7 @@ impl GeoRuleSet {
             .method("GET")
             .uri(path_query)
             .header("Host", host)
-            .header("User-Agent", "anywhere/geo-rules")
+            .header("User-Agent", crate::fingerprint::chrome_ua())
             .header("Connection", "close")
             .body(Empty::<Bytes>::new())
         {

@@ -310,7 +310,7 @@ if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     else
         echo "ERROR: ANDROID_NDK_HOME is not set."
         echo "  Set it to your NDK path, e.g.:"
-        echo "  export ANDROID_NDK_HOME=\$HOME/Library/Android/sdk/ndk/28.0.12674087"
+        echo "  export ANDROID_NDK_HOME=\$HOME/Library/Android/sdk/ndk/30.0.16248370"
         exit 1
     fi
 else
@@ -334,7 +334,8 @@ for target in "${TARGETS[@]}"; do
     # cargo-ndk simplifies Android cross-compilation (installs with: cargo install cargo-ndk)
     # It handles setting CC, CXX, and linker for the NDK automatically.
     if command -v cargo-ndk &>/dev/null; then
-        cargo ndk -t "$target" build $PROFILE_FLAG -p anywhere
+        cargo ndk -t "$target" rustc $PROFILE_FLAG -p anywhere --lib \
+            --crate-type cdylib
     else
         # Fallback: manual cargo build with NDK linker
         export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang"

@@ -1128,10 +1128,7 @@ impl AnyTlsOutboundClient {
             // in a single TLS write, so we hand it to the IO loop to merge
             // with the first OpenStream instead of writing it separately.
             let settings_md5 = padding_cache.lock().unwrap().md5().to_string();
-            let settings = format!(
-                "v=2\nclient=anywhere/0.1.0\npadding-md5={}",
-                settings_md5
-            );
+            let settings = format!("v=2\npadding-md5={}", settings_md5);
             let mut initial_settings: Option<Vec<u8>> = None;
             if let Ok(frame) = encode_frame(CMD_SETTINGS, 0, settings.as_bytes())
             {

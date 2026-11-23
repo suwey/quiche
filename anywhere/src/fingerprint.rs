@@ -90,3 +90,65 @@ impl ConnectionHook for FingerprintHook {
             }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Outbound HTTP User-Agent library
+// ---------------------------------------------------------------------------
+//
+// Every User-Agent this binary ever puts on the wire is built here, next to
+// the TLS fingerprint: DPI correlates TLS ClientHello shape with HTTP header
+// style, so header text must not drift per call site (cf. Xray #5658 — one
+// Chrome UA for all process-internal outbound HTTP).
+
+use std::sync::LazyLock;
+
+/// Plausible desktop-Chrome User-Agent, randomized once per process.
+///
+/// Constant for the process lifetime (every first-party fetch — geodata,
+/// geo rules, relay directory — shares one fingerprint), but different
+/// between runs so a frozen version string is not itself a distinguisher.
+/// Desktop UA even on Android: the OS segment is uncorrelatable by DPI and
+/// a mobile UA would require a real device model, which fingerprints worse.
+pub fn chrome_ua() -> &'static str {
+    static UA: LazyLock<String> = LazyLock::new(|| {
+        let mut r = [0u8; 3];
+        getrandom::fill(&mut r).expect("getrandom: system CSPRNG failed");
+        let os = match std::env::consts::OS {
+            "macos" => "Macintosh; Intel Mac OS X 10_15_7",
+            "windows" => "Windows NT 10.0; Win64; x64",
+            // Linux and Android: Chrome's desktop Linux UA.
+            _ => "X11; Linux x86_64",
+        };
+        format!(
+            "Mozilla/5.0 ({os}) AppleWebKit/537.36 (KHTML, like Gecko) \
+             Chrome/{}.0.{}.{} Safari/537.36",
+            140 + (r[0] % 16) as u32, // recent Chrome majors
+            5000 + (r[1] as u32) * 8, // plausible 4-digit build
+            61 + (r[2] % 160) as u32, // plausible patch
+        )
+    });
+    UA.as_str()
+}
+
+/// Default User-Agent for subscription fetching.
+///
+/// Deliberately NOT the Chrome UA: many airport backends gate the returned
+/// format on a known proxy-client UA (clash / sing-box / v2ray), so the
+/// default poses as a mainstream Clash GUI. Per-invocation `--sub-ua`
+/// overrides this.
+pub fn subscription_ua() -> String {
+    format!(
+        "clash-verge/v{} Platform/{}",
+        "20.0.0",
+        std::env::consts::OS
+    )
+}
+
+/// Random plausible curl version for probe-style HTTP (ss obfs plugin's
+/// websocket handshake). Intentionally NOT a browser UA: that handshake
+/// looks like a scripted tool, matching what a real plugin install does.
+pub fn curl_ua() -> String {
+    let mut ua = [0u8; 2];
+    getrandom::fill(&mut ua).expect("getrandom: system CSPRNG failed");
+    format!("curl/7.{}.{}", ua[0] % 54, ua[1] % 2)
+}

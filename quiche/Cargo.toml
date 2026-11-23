@@ -99,4 +99,4 @@ rstest = { workspace = true }
 url = { workspace = true }
 
 [lib]
-crate-type = ["lib", "staticlib", "cdylib"]
+crate-type = ["lib"]

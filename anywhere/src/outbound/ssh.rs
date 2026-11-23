@@ -1054,6 +1054,11 @@ mod tests {
             mode: None,
             certificate: None,
             certificate_pin: None,
+            xdns_domains: Vec::new(),
+            xdns_resolvers: Vec::new(),
+            xdns_extra_poll: 0,
+            xicmp_dgram: false,
+            xicmp_ips: Vec::new(),
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1093,6 +1098,11 @@ mod tests {
             mode: None,
             certificate: None,
             certificate_pin: None,
+            xdns_domains: Vec::new(),
+            xdns_resolvers: Vec::new(),
+            xdns_extra_poll: 0,
+            xicmp_dgram: false,
+            xicmp_ips: Vec::new(),
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1132,6 +1142,11 @@ mod tests {
             mode: None,
             certificate: None,
             certificate_pin: None,
+            xdns_domains: Vec::new(),
+            xdns_resolvers: Vec::new(),
+            xdns_extra_poll: 0,
+            xicmp_dgram: false,
+            xicmp_ips: Vec::new(),
         };
         // from_config does NOT fail on spawn failure or port timeout — it
         // logs a warning and returns the client.

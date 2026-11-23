@@ -15,6 +15,8 @@ pub mod shadowsocks;
 pub mod socks5;
 pub mod tun;
 pub mod vless;
+pub mod xdns;
+pub mod xicmp;
 
 // ---------------------------------------------------------------------------
 // Address / Destination / Network

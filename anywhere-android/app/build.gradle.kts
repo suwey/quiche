@@ -1,6 +1,8 @@
+// AGP 9 built-in Kotlin: no org.jetbrains.kotlin.android plugin here.
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    // Kotlin 2.0+ bundles the Compose compiler; replaces composeOptions.
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // Keep the APK version in sync with the Rust crate: read the [package]
@@ -41,17 +43,9 @@ android {
         compose = true
     }
 
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.14"
-    }
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildTypes {
@@ -65,6 +59,14 @@ android {
             // Sign with debug key for personal use (not Play Store)
             signingConfig = signingConfigs.getByName("debug")
         }
+    }
+
+    // AGP only strips jniLibs when it can resolve an NDK to get
+    // toolchains/llvm/prebuilt/*/bin/llvm-strip; its pinned default is not
+    // installed here, so the libs were packaged "as is". Use the same NDK the
+    // cargo-ndk leg built against (ANDROID_NDK_HOME / NDK_HOME).
+    (System.getenv("ANDROID_NDK_HOME") ?: System.getenv("NDK_HOME"))?.let {
+        ndkVersion = file(it).name
     }
 
     // Pack the Rust .so into the APK
@@ -81,6 +83,13 @@ android {
     }
 }
 
+// Replacement for the removed kotlinOptions DSL (Kotlin 2.x compilerOptions).
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
 dependencies {
     // Compose BOM
     val composeBom = platform("androidx.compose:compose-bom:2024.06.00")
@@ -94,7 +103,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
 
     // Lifecycle
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")

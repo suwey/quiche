@@ -129,6 +129,14 @@ pub struct InboundConfig {
     #[serde(default)]
     pub padding_scheme: Option<String>,
 
+    /// XDNS tunnel domains (`[[inbounds.xdns_domains]]`). xdns inbound only.
+    #[serde(default)]
+    pub xdns_domains: Vec<crate::protocol::xdns::XdnsDomainCfg>,
+
+    /// XICMP client source-IP whitelist (server side). xicmp inbound only.
+    #[serde(default, alias = "ips")]
+    pub xicmp_ips: Vec<String>,
+
     /// Shadowsocks 2022 加密方法 (e.g. "2022-blake3-aes-256-gcm").
     /// 用户取自顶层 `[[users]]`：每条 password 与 outbound 的 password
     /// 同构（colon 分隔多段 base64 PSK，客户端填同样的串）。
@@ -392,6 +400,31 @@ pub struct OutboundConfig {
     /// `reality` section.
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub certificate_pin: Option<Vec<String>>,
+
+    // --- xdns flat fields (DNS-tunnel outbound) ---
+    /// Tunnel domains: each query name is `<base32>.<name>`; the name's NS
+    /// must point at the xdns server. Mirrors Xray `xdns.domains`
+    /// (snake_case canonical; Xray camelCase aliases accepted).
+    #[serde(default)]
+    pub xdns_domains: Vec<crate::protocol::xdns::XdnsDomainCfg>,
+    /// Query carriers: plain UDP (default port 53), DNS-over-TCP
+    /// (`tcp://`), or DoH (`https://`). Mirrors Xray `xdns.resolvers`.
+    #[serde(default)]
+    pub xdns_resolvers: Vec<crate::protocol::xdns::XdnsResolverCfg>,
+    /// Extra poll queries after each write (0–3, default 0). Mirrors Xray
+    /// `xdns.extraPoll`.
+    #[serde(default, alias = "extraPoll")]
+    pub xdns_extra_poll: u8,
+
+    // --- xicmp flat fields (ICMP-tunnel outbound) ---
+    /// Use an unprivileged ping socket (SOCK_DGRAM + IPPROTO_ICMP) instead
+    /// of a raw socket. Mirrors Xray `xicmp.dgram`. Default false (raw).
+    #[serde(default, alias = "dgram")]
+    pub xicmp_dgram: bool,
+    /// Server literal IPs (ICMP has no name resolution). Mirrors Xray
+    /// `xicmp.ips`. Required for the outbound.
+    #[serde(default, alias = "ips")]
+    pub xicmp_ips: Vec<String>,
     /// Nested transport config.
     #[serde(default)]
     pub transport: Option<TransportConfig>,

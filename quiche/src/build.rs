@@ -49,9 +49,11 @@ fn main() {
         println!("cargo:rustc-link-lib=static=crypto");
     }
 
-    // MacOS: Allow cdylib to link with undefined symbols
+    // MacOS: Allow cdylib to link with undefined symbols. Only meaningful
+    // when the FFI cdylib is actually being built (the `ffi` feature);
+    // without a cdylib target the directive makes cargo warn.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
-    if target_os == "macos" {
+    if target_os == "macos" && cfg!(feature = "ffi") {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-undefined,dynamic_lookup");
     }
 

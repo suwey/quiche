@@ -326,6 +326,12 @@ impl OutboundRegistry {
             "shadowsocks" => Arc::new(
                 ShadowsocksOutboundClient::from_config(cfg).await?,
             ) as Arc<dyn OutboundClient>,
+            "xdns" => Arc::new(crate::outbound::xdns::XdnsOutboundClient::from_config(
+                vec![cfg],
+            )?) as Arc<dyn OutboundClient>,
+            "xicmp" => Arc::new(crate::outbound::xicmp::XicmpOutboundClient::from_config(
+                vec![cfg],
+            )?) as Arc<dyn OutboundClient>,
             "direct" => Arc::new(DirectOutboundClient::new(tls_fragment))
                 as Arc<dyn OutboundClient>,
             t if Self::is_group_type(t) => {
@@ -795,6 +801,11 @@ mod tests {
             mode: None,
             certificate: None,
             certificate_pin: None,
+            xdns_domains: Vec::new(),
+            xdns_resolvers: Vec::new(),
+            xdns_extra_poll: 0,
+            xicmp_dgram: false,
+            xicmp_ips: Vec::new(),
         }
     }
 

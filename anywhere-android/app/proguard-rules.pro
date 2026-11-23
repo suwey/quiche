@@ -8,9 +8,9 @@
     public void onEngineRestart();
 }
 
-# Keep Compose runtime
+# Compose ships its own consumer R8 rules; a blanket -keep here only pins
+# every library class against shrinking.
 -dontwarn androidx.compose.**
--keep class androidx.compose.** { *; }
 
 # Rust .so is not affected by ProGuard, but keep native method declarations
 -keepclasseswithmembernames class * {

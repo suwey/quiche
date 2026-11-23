@@ -5,7 +5,7 @@ edition = { workspace = true }
 
 [lib]
 name = "anywhere"
-crate-type = ["lib", "cdylib"]
+crate-type = ["lib"]
 
 [lints]
 # Deliberately empty (silences cargo's missing-lints-inheritance warning):

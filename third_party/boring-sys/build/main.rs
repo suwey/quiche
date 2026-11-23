@@ -467,6 +467,18 @@ fn get_extra_clang_args_for_bindgen(config: &Config) -> Vec<String> {
             android_sysroot.push("sysroot");
             params.push("--sysroot".to_string());
             params.push(android_sysroot.into_os_string().into_string().unwrap());
+            // NDK r30's sysroot #errors when __ANDROID_MIN_SDK_VERSION__ is
+            // undefined ("Unversioned target triples are not supported!"), so
+            // bindgen must be given a versioned target triple. Use the same
+            // API level as the cmake leg above (ANDROID_NATIVE_API_LEVEL).
+            let versioned_target = match config.target_arch.as_str() {
+                "aarch64" => "aarch64-linux-android21",
+                "arm" => "armv7a-linux-androideabi21",
+                "x86" => "i686-linux-android21",
+                "x86_64" => "x86_64-linux-android21",
+                _ => return params,
+            };
+            params.push(format!("--target={versioned_target}"));
         }
         _ => {}
     }
