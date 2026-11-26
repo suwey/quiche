@@ -327,6 +327,15 @@ async fn spawn_server(
 fn client(
     server: SocketAddr, password: &str, up_drop: f64, handles: &Handles,
 ) -> XicmpOutboundClient {
+    client_counted(server, password, up_drop, handles, &Arc::new(AtomicUsize::new(0)))
+}
+
+/// `builds` counts carrier constructions: every session of one client must
+/// share a single carrier.
+fn client_counted(
+    server: SocketAddr, password: &str, up_drop: f64, handles: &Handles,
+    builds: &Arc<AtomicUsize>,
+) -> XicmpOutboundClient {
     let toml = format!(
         r#"
 type = "xicmp"
@@ -337,9 +346,11 @@ xicmp_ips = ["127.0.0.1"]
     );
     let cfg: OutboundConfig = toml::from_str(&toml).unwrap();
     let handles = handles.clone();
+    let builds = Arc::clone(builds);
     XicmpOutboundClient::from_config(vec![&cfg])
         .expect("xicmp client must build")
         .with_carrier_factory(Arc::new(move || {
+            builds.fetch_add(1, Ordering::Relaxed);
             Ok(Arc::new(UdpCarrier::client(
                 server,
                 up_drop,
@@ -503,7 +514,7 @@ async fn downlink_retransmit_on_dropped_replies() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ack_pump_backs_off_and_goes_silent() {
+async fn ack_pump_backs_off_to_cap_and_keeps_pulling() {
     let handles = Handles::default();
     let server = spawn_server("pump-pw", 0.0, 0).await;
     let echo = spawn_echo_server().await;
@@ -515,48 +526,137 @@ async fn ack_pump_backs_off_and_goes_silent() {
     transfer_roundtrip(relay.as_mut(), b"pump").await;
     let t_done = Instant::now();
 
-    // Nothing more happens — let the pump run out its schedule.
-    tokio::time::sleep(Duration::from_secs(20)).await;
+    // Nothing more happens — let the pump run out its backoff.
+    tokio::time::sleep(Duration::from_secs(30)).await;
 
     let log = handles.uplink_log.lock().unwrap().clone();
     // ACK-only frames are exactly 42 bytes on the wire.
     let acks: Vec<Instant> = log
         .iter()
-        .filter(|(_, len)| *len == 42)
+        .filter(|(t, len)| *len == 42 && *t >= t_done)
         .map(|(t, _)| *t)
         .collect();
-    // 300ms → ×2 → 5s cap, cut off 10s after the last downlink:
-    // fires at ~0.3/0.9/2.1/4.5/9.3s ⇒ 5 pulls (paused-time I/O waits
-    // can auto-advance the clock a little, so allow 4–6).
+    // 300ms → ×2 → 5s cap: ~0.3/0.9/2.1/4.5/9.3/14.3/19.3/24.3/29.3s
+    // ⇒ 9 pulls (paused-time I/O waits can auto-advance the clock a little).
     assert!(
-        (4..=6).contains(&acks.len()),
-        "expected ~5 ACK-pump pulls, got {}: {:?}",
+        acks.len() >= 7,
+        "pump must keep pulling at the cap, got {}: {:?}",
         acks.len(),
         log.iter().map(|(t, l)| (t.duration_since(t_done), l)).collect::<Vec<_>>()
     );
-    // Inter-pull gaps must grow (×2 backoff) and stay under the 5s cap.
-    // Tolerances absorb paused-clock auto-advance during real UDP I/O.
     let gaps: Vec<f64> = acks
         .windows(2)
         .map(|w| (w[1] - w[0]).as_secs_f64())
         .collect();
+    // Exponential backoff until the cap, then a steady 5s heartbeat.
+    // Tolerances absorb paused-clock auto-advance during real UDP I/O.
     for w in gaps.windows(2) {
-        assert!(
-            w[1] > w[0] * 1.4,
-            "pump must back off exponentially, gaps: {gaps:?}"
-        );
+        if w[0] < 4.0 {
+            assert!(
+                w[1] > w[0] * 1.4,
+                "pump must back off exponentially, gaps: {gaps:?}"
+            );
+        }
     }
     assert!(
-        gaps.last().copied().unwrap_or(0.0) <= 5.5,
+        gaps.iter().all(|g| *g <= 5.5),
         "pump interval must cap at 5s, gaps: {gaps:?}"
     );
-    // Zero idle traffic: after the cutoff (~10s) not a single uplink byte.
-    let silence_from = t_done + Duration::from_secs(12);
-    assert!(
-        log.iter().all(|(t, _)| *t < silence_from),
-        "client must be fully silent once the pump cuts off"
-    );
-    // Keep the relay alive until after the assertions (dropping it would
-    // send a FIN and pollute the idle-silence check).
+    // A silent client is a deaf one: the server can only speak inside a
+    // reply, so pulls must continue for as long as the session is open.
+    let late = acks
+        .iter()
+        .filter(|t| t.duration_since(t_done) > Duration::from_secs(12))
+        .count();
+    assert!(late >= 3, "pump stopped while the session was still open");
     drop(relay);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_sessions_share_one_carrier() {
+    let handles = Handles::default();
+    let server = spawn_server("share-pw", 0.0, 0).await;
+    let echo = spawn_echo_server().await;
+    let builds = Arc::new(AtomicUsize::new(0));
+    let client = client_counted(server, "share-pw", 0.0, &handles, &builds);
+    let dest: Destination = format!("127.0.0.1:{echo}").parse().unwrap();
+    let mut a = client.dial(&dest).await.expect("dial a failed");
+    let mut b = client.dial(&dest).await.expect("dial b failed");
+    assert_eq!(
+        builds.load(Ordering::Relaxed),
+        1,
+        "two sessions must share one echo carrier"
+    );
+
+    // Distinct payloads: a reply routed to the wrong session fails that
+    // session's AEAD check and stalls the transfer instead of corrupting it.
+    let pa: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let pb: Vec<u8> = (0..4096u32).map(|i| ((i * 3) % 197) as u8 ^ 0x5a).collect();
+    tokio::time::timeout(Duration::from_secs(180), async {
+        tokio::join!(
+            transfer_roundtrip(a.as_mut(), &pa),
+            transfer_roundtrip(b.as_mut(), &pb),
+        )
+    })
+    .await
+    .expect("concurrent roundtrips timed out — reply routing failed");
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+
+    // The carrier outlives its sessions: a later dial reuses it.
+    let mut c = client.dial(&dest).await.expect("dial c failed");
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        transfer_roundtrip(c.as_mut(), b"still the same socket"),
+    )
+    .await
+    .expect("post-reuse roundtrip timed out");
+    let _ = c.shutdown().await;
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn server_push_arrives_while_idle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A TCP peer that reads once, then pushes unsolicited data 12s later —
+    // past the point where the ACK pump used to go silent.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let _ = sock.write_all(b"server-initiated data").await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let handles = Handles::default();
+    let server = spawn_server("push-pw", 0.0, 0).await;
+    let client = client(server, "push-pw", 0.0, &handles);
+    let dest: Destination = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut relay = client.dial(&dest).await.expect("dial failed");
+    let t_write = Instant::now();
+    relay.write(b"hi").await.unwrap();
+
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(30), relay.read(&mut buf))
+        .await
+        .expect("server-initiated data never arrived — the client went deaf")
+        .expect("read failed");
+    assert_eq!(&buf[..n], b"server-initiated data");
+
+    // The uplink must have been ACKed by the server's record-less (5-byte)
+    // replies: no DATA retransmits after the write.
+    let log = handles.uplink_log.lock().unwrap().clone();
+    let retransmits = log
+        .iter()
+        .filter(|(t, len)| *t > t_write + Duration::from_secs(1) && *len != 42)
+        .count();
+    assert_eq!(
+        retransmits, 0,
+        "record-less ACK replies must be applied, uplink log: {:?}",
+        log.iter().map(|(t, l)| (t.duration_since(t_write).as_millis(), l)).collect::<Vec<_>>()
+    );
+    let _ = relay.shutdown().await;
 }

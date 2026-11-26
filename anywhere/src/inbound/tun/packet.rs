@@ -18,6 +18,7 @@ use etherparse::UdpHeader;
 pub enum IpPacket {
     Tcp(IpPacketMeta),
     Udp(IpPacketMeta),
+    Icmp(IcmpMeta),
     Other,
 }
 
@@ -31,6 +32,17 @@ pub struct IpPacketMeta {
     /// Offset where the TCP/UDP header starts (after IP header).
     pub l4_offset: usize,
     /// Total packet length (IP header + L4 header + payload).
+    pub total_len: usize,
+}
+
+/// Extracted addressing information from an ICMP/ICMPv6 packet of any type.
+#[derive(Debug, Clone)]
+pub struct IcmpMeta {
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    /// Offset where the ICMP header starts (after IP header + options).
+    pub l4_offset: usize,
+    /// Total packet length (IP header + ICMP header + payload).
     pub total_len: usize,
 }
 
@@ -73,6 +85,17 @@ fn classify_ipv4(buf: &[u8]) -> Option<IpPacket> {
                 dst_ip,
                 src_port: udp.source_port,
                 dst_port: udp.destination_port,
+                l4_offset,
+                total_len,
+            }))
+        }
+        1 /* ICMP */ => {
+            if buf.len() < l4_offset + 8 {
+                return Some(IpPacket::Other);
+            }
+            Some(IpPacket::Icmp(IcmpMeta {
+                src_ip,
+                dst_ip,
                 l4_offset,
                 total_len,
             }))
@@ -164,9 +187,18 @@ fn classify_ipv6(buf: &[u8]) -> Option<IpPacket> {
                 next_header = buf[offset];
                 offset += 8;
             }
+            // ICMPv6 (58): a header of its own, same walk to reach it.
+            58 if offset + 8 <= bound => {
+                return Some(IpPacket::Icmp(IcmpMeta {
+                    src_ip,
+                    dst_ip,
+                    l4_offset: offset,
+                    total_len,
+                }));
+            }
             proto => {
                 log::debug!(
-                    "TUN packet: IPv6 next-header {proto} not proxied (ICMP or unknown)"
+                    "TUN packet: IPv6 next-header {proto} not proxied (unknown)"
                 );
                 return Some(IpPacket::Other);
             }
@@ -531,6 +563,69 @@ pub fn build_icmpv4_unreachable_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
     let ip_csum = internet_checksum(&buf[..20]);
     buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
+    Some(buf)
+}
+
+/// Whether the packet carries an ICMP echo request (v4 type 8 / v6 type 128).
+pub fn is_echo_request(orig: &[u8], icmp_off: usize) -> bool {
+    match orig.first().map(|b| b >> 4) {
+        Some(4) => orig.get(icmp_off..).is_some_and(|icmp| {
+            icmp.len() >= 8 && icmp[0] == 8 && icmp[1] == 0
+        }),
+        Some(6) => orig.get(icmp_off..).is_some_and(|icmp| {
+            icmp.len() >= 8 && icmp[0] == 128 && icmp[1] == 0
+        }),
+        _ => false,
+    }
+}
+
+/// Build the echo reply for a captured echo request: a copy of the request
+/// with the endpoints swapped and the type flipped to 0 (v4) / 129 (v6).
+/// Identifier, sequence and payload stay byte-identical, so the sender's
+/// socket matches it like a real pong. `None` for anything but an echo
+/// request.
+pub fn build_echo_reply(orig: &[u8], icmp_off: usize) -> Option<Vec<u8>> {
+    if !is_echo_request(orig, icmp_off) {
+        return None;
+    }
+    let mut buf = orig.to_vec();
+    match orig[0] >> 4 {
+        4 => {
+            let ihl = (orig[0] & 0x0F) as usize * 4;
+            if ihl < 20 || ihl != icmp_off || orig[9] != 1 {
+                return None;
+            }
+            let (src, dst) = buf[12..20].split_at_mut(4);
+            src.swap_with_slice(dst);
+            buf[8] = 64; // TTL
+            buf[icmp_off] = 0; // echo reply
+            buf[icmp_off + 2..icmp_off + 4].fill(0);
+            let icmp_csum = internet_checksum(&buf[icmp_off..]);
+            buf[icmp_off + 2..icmp_off + 4]
+                .copy_from_slice(&icmp_csum.to_be_bytes());
+            buf[10..12].fill(0);
+            let ip_csum = internet_checksum(&buf[..ihl]);
+            buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        },
+        6 => {
+            let (src, dst) = buf[8..40].split_at_mut(16);
+            src.swap_with_slice(dst);
+            buf[7] = 64; // hop limit
+            buf[icmp_off] = 129; // echo reply
+            buf[icmp_off + 2..icmp_off + 4].fill(0);
+            let icmp_len = buf.len() - icmp_off;
+            let mut acc = CsumAccum::new();
+            acc.feed(&buf[24..40]);
+            acc.feed(&buf[8..24]);
+            acc.feed(&(icmp_len as u32).to_be_bytes());
+            acc.feed(&[0, 0, 0, 58]);
+            acc.feed(&buf[icmp_off..]);
+            let icmp_csum = acc.finalize();
+            buf[icmp_off + 2..icmp_off + 4]
+                .copy_from_slice(&icmp_csum.to_be_bytes());
+        },
+        _ => return None,
+    }
     Some(buf)
 }
 
@@ -1258,14 +1353,160 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_ipv6_icmp_and_unknown_are_other() {
-        // ICMPv6 (58) is not proxied.
+    fn test_classify_ipv6_icmp_is_icmp_unknown_is_other() {
+        // ICMPv6 (58) is classified on its own; the handler answers echo.
         let pkt = build_v6_packet(58, 0, 0, &[]);
-        assert!(matches!(classify(&pkt), Some(IpPacket::Other)));
+        match classify(&pkt) {
+            Some(IpPacket::Icmp(meta)) => {
+                assert_eq!(meta.l4_offset, 40);
+                assert_eq!(meta.total_len, pkt.len());
+            },
+            other => panic!("ICMPv6 must classify as Icmp, got {other:?}"),
+        }
+
+        // Behind a hop-by-hop header the offset skips the extension chain.
+        let pkt = build_v6_packet(58, 0, 0, &[(0, vec![0u8; 7])]);
+        match classify(&pkt) {
+            Some(IpPacket::Icmp(meta)) => assert_eq!(meta.l4_offset, 48),
+            other => panic!("ICMPv6 must classify as Icmp, got {other:?}"),
+        }
 
         // A next-header value nobody uses is dropped too.
         let pkt = build_v6_packet(254, 0, 0, &[]);
         assert!(matches!(classify(&pkt), Some(IpPacket::Other)));
+    }
+
+    #[test]
+    fn test_classify_ipv4_icmp() {
+        let mut pkt = vec![0u8; 20 + 8 + 16];
+        let total = pkt.len() as u16;
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[9] = 1;
+        pkt[20] = 8;
+        match classify(&pkt) {
+            Some(IpPacket::Icmp(meta)) => {
+                assert_eq!(meta.l4_offset, 20);
+                assert_eq!(meta.total_len, 44);
+            },
+            other => panic!("ICMP must classify as Icmp, got {other:?}"),
+        }
+
+        // An ICMP header cut short is not classifiable.
+        pkt.truncate(24);
+        assert!(matches!(classify(&pkt), Some(IpPacket::Other)));
+    }
+
+    /// An echo request: IP header + ICMP(type, code, csum, id, seq) + payload.
+    fn echo_request(v6: bool, icmp_type: u8, payload: &[u8]) -> Vec<u8> {
+        let ip_len = if v6 { 40 } else { 20 };
+        let mut pkt = vec![0u8; ip_len + 8];
+        if v6 {
+            pkt[0] = 0x60;
+            pkt[6] = 58;
+            pkt[7] = 255;
+            pkt[8..24].copy_from_slice(&[0x20; 16]);
+            pkt[24..40].copy_from_slice(&[0x30; 16]);
+        } else {
+            pkt[0] = 0x45;
+            pkt[8] = 255;
+            pkt[9] = 1;
+            pkt[12..16].copy_from_slice(&[192, 168, 1, 10]);
+            pkt[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        }
+        let icmp = ip_len;
+        pkt[icmp] = icmp_type;
+        pkt[icmp + 4..icmp + 6].copy_from_slice(&0x1234u16.to_be_bytes());
+        pkt[icmp + 6..icmp + 8].copy_from_slice(&7u16.to_be_bytes());
+        pkt.extend_from_slice(payload);
+        let total = pkt.len();
+        if v6 {
+            pkt[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
+        } else {
+            pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        }
+        pkt
+    }
+
+    #[test]
+    fn test_echo_reply_ipv4() {
+        // Odd payload length exercises the odd-byte checksum tail.
+        let req = echo_request(false, 8, &[0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
+        let reply = build_echo_reply(&req, 20).expect("echo request");
+
+        assert_eq!(reply.len(), req.len());
+        assert_eq!(reply[9], 1, "protocol unchanged");
+        assert_eq!(reply[8], 64, "TTL");
+        assert_eq!(&reply[12..16], &[8, 8, 8, 8], "src = request dst");
+        assert_eq!(&reply[16..20], &[192, 168, 1, 10], "dst = request src");
+        assert_eq!(reply[20], 0, "echo reply");
+        assert_eq!(reply[21], 0, "code");
+        assert_eq!(&reply[24..28], &req[24..28], "id + seq preserved");
+        assert_eq!(&reply[28..], &req[28..], "payload preserved");
+
+        // Both checksums verify to zero.
+        assert_eq!(internet_checksum(&reply[..20]), 0, "IP checksum");
+        assert_eq!(internet_checksum(&reply[20..]), 0, "ICMP checksum");
+    }
+
+    #[test]
+    fn test_echo_reply_ipv4_keeps_ip_options() {
+        let mut req = echo_request(false, 8, &[1, 2, 3, 4]);
+        let mut with_opts = vec![0u8; 24];
+        with_opts[0] = 0x46; // IHL=6
+        with_opts[2..4].copy_from_slice(&((req.len() + 4) as u16).to_be_bytes());
+        with_opts[8] = 255;
+        with_opts[9] = 1;
+        with_opts[12..20].copy_from_slice(&req[12..20]);
+        with_opts[20..24].copy_from_slice(&[7, 11, 0, 0]);
+        with_opts.extend_from_slice(&req[20..]);
+        req = with_opts;
+
+        let reply = build_echo_reply(&req, 24).expect("echo request");
+        assert_eq!(reply[0] & 0x0F, 6);
+        assert_eq!(&reply[20..24], &[7, 11, 0, 0], "options preserved");
+        assert_eq!(reply[24], 0);
+        assert_eq!(internet_checksum(&reply[..24]), 0, "IP checksum");
+        assert_eq!(internet_checksum(&reply[24..]), 0, "ICMP checksum");
+
+        // An ICMP offset that disagrees with IHL is not a v4 packet we know
+        // how to answer.
+        assert!(build_echo_reply(&req, 20).is_none());
+    }
+
+    #[test]
+    fn test_echo_reply_ipv6() {
+        let req = echo_request(true, 128, &[0xCA, 0xFE, 0xBA, 0xBE]);
+        let reply = build_echo_reply(&req, 40).expect("echo request");
+
+        assert_eq!(reply.len(), req.len());
+        assert_eq!(reply[6], 58, "next header unchanged");
+        assert_eq!(reply[7], 64, "hop limit");
+        assert_eq!(&reply[8..24], &[0x30; 16], "src = request dst");
+        assert_eq!(&reply[24..40], &[0x20; 16], "dst = request src");
+        assert_eq!(reply[40], 129, "echo reply");
+        assert_eq!(&reply[44..52], &req[44..52], "id + seq + payload");
+
+        // Checksum verifies over the pseudo-header + message.
+        let mut acc = CsumAccum::new();
+        acc.feed(&reply[24..40]);
+        acc.feed(&reply[8..24]);
+        acc.feed(&((reply.len() - 40) as u32).to_be_bytes());
+        acc.feed(&[0, 0, 0, 58]);
+        acc.feed(&reply[40..]);
+        assert_eq!(acc.finalize(), 0, "checksum must verify");
+    }
+
+    #[test]
+    fn test_echo_reply_rejects_non_echo() {
+        assert!(!is_echo_request(&echo_request(false, 0, &[1, 2, 3, 4]), 20));
+        assert!(!is_echo_request(&echo_request(false, 3, &[]), 20));
+        assert!(!is_echo_request(&echo_request(true, 129, &[]), 40));
+        assert!(!is_echo_request(&echo_request(true, 135, &[]), 40));
+        assert!(build_echo_reply(&echo_request(true, 129, &[]), 40).is_none());
+        // ICMP header shorter than 8 bytes, and an offset past the packet.
+        assert!(!is_echo_request(&echo_request(false, 8, &[])[..22], 20));
+        assert!(!is_echo_request(&echo_request(false, 8, &[]), 999));
     }
 
     #[test]

@@ -62,12 +62,52 @@ use crate::rules::Rules;
 use doh::DohClient;
 use upstream::{Upstream, parse_upstream, parse_upstreams_ordered};
 use wire::{
-    apply_txn_id, build_a_response, build_aaaa_response, build_empty_response,
-    build_refused_response, parse_dns_query, txn_id,
+    age_answer_ttls, apply_txn_id, build_a_response, build_aaaa_response,
+    build_empty_response, build_refused_response, parse_dns_query,
+    response_cache_ttl, txn_id,
 };
+#[cfg(test)]
+use wire::build_dns_query;
+
+/// A cached DNS response. `body` keeps the upstream's original TTLs; the
+/// remaining lifetime is `ttl` minus the age, applied per answer on the way
+/// out.
+#[derive(Clone)]
+struct CachedResponse {
+    body: Vec<u8>,
+    inserted: Instant,
+    ttl: Duration,
+}
+
+/// How long an upstream response may be served from cache.
+fn upstream_cache_ttl(response: &[u8]) -> Duration {
+    Duration::from_secs(
+        response_cache_ttl(response)
+            .map(u64::from)
+            .unwrap_or(0)
+            .clamp(CACHE_TTL_MIN.as_secs(), CACHE_TTL.as_secs()),
+    )
+}
+
+/// Whether a cache entry is still valid.
+fn cached_is_fresh(c: &CachedResponse) -> bool {
+    c.inserted.elapsed() < c.ttl
+}
+
+/// The bytes to send for a cache entry: answer TTLs aged by the time already
+/// spent in cache, transaction ID patched to the current query.
+fn serve_cached(c: &CachedResponse, txn: u16) -> Vec<u8> {
+    let mut body = c.body.clone();
+    age_answer_ttls(&mut body, c.inserted.elapsed().as_secs() as u32);
+    apply_txn_id(&body, txn)
+}
 
 const CACHE_CAPACITY: usize = 1024;
+/// Upper bound on how long a cached response is served.
 const CACHE_TTL: Duration = Duration::from_secs(300);
+/// Lower bound: an upstream TTL of 0 (or a response whose TTLs cannot be
+/// read) must not turn every client retry into a fresh upstream query.
+const CACHE_TTL_MIN: Duration = Duration::from_secs(10);
 /// Cap concurrent in-flight DNS resolutions. Each one holds an outbound
 /// UDP socket until the response arrives; without a cap, a burst of
 /// reverse lookups can exhaust the process fd budget.
@@ -485,7 +525,27 @@ struct FakeIpPair {
     v6: std::net::Ipv6Addr,
 }
 
-#[derive(Clone)]
+/// Longest a fake-ip persistence change waits before it is committed.
+const FAKEIP_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+/// Pending persistence changes that trigger an immediate commit.
+const FAKEIP_FLUSH_BATCH: usize = 64;
+
+/// Fake-ip changes not yet written to cache.db, committed together.
+#[derive(Default)]
+struct FakeIpPending {
+    upserts: Vec<(String, String)>,
+    deletes: Vec<String>,
+    /// Allocation counters as of the newest pending change.
+    next4: u32,
+    next6: u64,
+}
+
+impl FakeIpPending {
+    fn len(&self) -> usize {
+        self.upserts.len() + self.deletes.len()
+    }
+}
+
 struct FakeIpPool {
     base: u32,
     size: u32,
@@ -503,10 +563,11 @@ struct FakeIpPool {
     /// Domain → allocated address pair, so repeated queries for the same
     /// domain return the same FakeIPs instead of burning new addresses.
     domain_map: Arc<tokio::sync::Mutex<lru::LruCache<String, FakeIpPair>>>,
-    /// Write-through persistence sink (cache.db). When set, every new
-    /// allocation is saved and LRU evictions are removed, so the same
-    /// domain keeps the same fake-ip across restarts/reloads.
+    /// Persistence sink (cache.db). When set, new allocations and LRU
+    /// evictions are buffered in `pending` and committed in batches, so the
+    /// same domain keeps the same fake-ip across restarts/reloads.
     store: Option<Arc<crate::cache::CacheStore>>,
+    pending: std::sync::Mutex<FakeIpPending>,
 }
 
 /// Parse the fake-ip v6 pool CIDR. Returns the network address masked to the
@@ -569,6 +630,7 @@ impl FakeIpPool {
                 std::num::NonZeroUsize::new(4096).unwrap(),
             ))),
             store: None,
+            pending: std::sync::Mutex::new(FakeIpPending::default()),
         })
     }
 
@@ -647,20 +709,45 @@ impl FakeIpPool {
             .map(|(domain, _)| domain);
         map.put(domain.to_string(), pair);
         if let Some(store) = &self.store {
-            // Write-through: domain record (seq-prefixed for restore
-            // ordering) plus both counters, one transaction.
-            let value = format!("{n}|{v4}|{v6}");
-            store.save_fakeip(
-                domain,
-                &value,
-                self.next.load(std::sync::atomic::Ordering::Relaxed),
-                self.v6_next.load(std::sync::atomic::Ordering::Relaxed),
-            );
-            if let Some(evicted_domain) = evicted_domain {
-                store.delete_fakeip(&evicted_domain);
+            // Domain record is seq-prefixed for restore ordering. The
+            // commit is deferred: it is an fsync, and running it per
+            // allocation serialized DNS behind the disk.
+            let mut pending = self.pending.lock().unwrap();
+            pending
+                .upserts
+                .push((domain.to_string(), format!("{n}|{v4}|{v6}")));
+            pending.deletes.extend(evicted_domain);
+            pending.next4 =
+                self.next.load(std::sync::atomic::Ordering::Relaxed);
+            pending.next6 =
+                self.v6_next.load(std::sync::atomic::Ordering::Relaxed);
+            if pending.len() >= FAKEIP_FLUSH_BATCH {
+                flush_pending(store, &mut pending);
             }
         }
         pair
+    }
+
+    /// Commit every pending change in one transaction.
+    fn flush(&self) {
+        if let Some(store) = &self.store {
+            flush_pending(store, &mut self.pending.lock().unwrap());
+        }
+    }
+
+    /// Commit pending changes every [`FAKEIP_FLUSH_INTERVAL`] until
+    /// `shutdown` is cancelled, then once more.
+    async fn run_flusher(self: Arc<Self>, shutdown: CancellationToken) {
+        let mut tick = tokio::time::interval(FAKEIP_FLUSH_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => self.flush(),
+                _ = shutdown.cancelled() => {
+                    self.flush();
+                    return;
+                },
+            }
+        }
     }
 
     /// Re-seed the pool from persisted entries so the same domain keeps the
@@ -725,6 +812,32 @@ impl FakeIpPool {
         }
         restored
     }
+}
+
+/// Commit `pending` to the store and leave it empty.
+impl Drop for FakeIpPool {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Commit `pending` to the store and leave it empty.
+fn flush_pending(
+    store: &crate::cache::CacheStore, pending: &mut FakeIpPending,
+) {
+    if pending.len() == 0 {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    // The persisted counters stay one batch ahead of memory: an allocation
+    // lost to a crash then never has its address re-issued under another
+    // domain while clients still hold the old mapping (fake-ip TTL is 60s).
+    store.save_fakeip_batch(
+        &batch.upserts,
+        &batch.deletes,
+        batch.next4.saturating_add(FAKEIP_FLUSH_BATCH as u32),
+        batch.next6.wrapping_add(FAKEIP_FLUSH_BATCH as u64),
+    );
 }
 
 /// Per-DNS-resolution context: which outbound to dispatch through, and the
@@ -850,13 +963,13 @@ pub struct DnsHijack {
     /// Used as bootstrap for DoH and as fallback when DoH fails.
     direct_plain: Vec<Upstream>,
     doh: DohClient,
-    fakeip: Option<FakeIpPool>,
+    fakeip: Option<Arc<FakeIpPool>>,
     /// FakeIP domain filter - matched domains use real DNS instead of FakeIP.
     fakeip_filter: Option<crate::dns::fakeip_filter::FakeIPFilter>,
     /// When true, DNS queries from 127.0.0.1 skip rule matching and go
     /// directly to the direct upstream.
     local_direct: bool,
-    cache: Mutex<LruCache<String, (Instant, Vec<u8>)>>,
+    cache: Mutex<LruCache<String, CachedResponse>>,
     reverse_cache: Arc<ReverseDnsCache>,
     rules: Arc<Rules>,
     registry: Arc<HashMap<String, Arc<dyn OutboundClient>>>,
@@ -1018,6 +1131,10 @@ impl DnsHijack {
                             }
                         });
                     }
+                }
+                let pool = Arc::new(pool);
+                if pool.store.is_some() {
+                    tokio::spawn(pool.clone().run_flusher(shutdown.clone()));
                 }
                 Some(pool)
             },
@@ -1202,22 +1319,20 @@ impl DnsHijack {
         let cache_key = format!("{}/{}", cache_key_base, plan.outbound_tag);
         {
             let mut guard = self.cache.lock().await;
-            if let Some((_, cached)) = guard
+            let cached = guard
                 .get(&cache_key)
-                .cloned()
-                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
-            {
-                drop(guard);
-                self.populate_reverse_cache(&cached, &q.name).await;
-                return Some(apply_txn_id(&cached, txn_id(query)));
+                .filter(|c| cached_is_fresh(c))
+                .cloned();
+            drop(guard);
+            if let Some(cached) = cached {
+                let resp = serve_cached(&cached, txn_id(query));
+                self.populate_reverse_cache(&resp, &q.name).await;
+                return Some(resp);
             }
         }
 
         if let Some(resp) = reject_plan_response(&plan.outbound_tag, query) {
-            self.cache
-                .lock()
-                .await
-                .put(cache_key, (Instant::now(), resp.clone()));
+            self.cache_put(&cache_key, &resp, CACHE_TTL).await;
             log::debug!("DNS: {} (type {}) → reject", q.name, q.qtype);
             return Some(resp);
         }
@@ -1225,10 +1340,7 @@ impl DnsHijack {
         if proxy_plan_cannot_answer_svcb(q.qtype, &plan.outbound_tag)
             && let Some(resp) = build_empty_response(query)
         {
-            self.cache
-                .lock()
-                .await
-                .put(cache_key, (Instant::now(), resp.clone()));
+            self.cache_put(&cache_key, &resp, CACHE_TTL).await;
             log::debug!(
                 "DNS: {} (type 65) → empty (no proxy SVCB)",
                 q.name
@@ -1261,10 +1373,7 @@ impl DnsHijack {
                 _ => fakeip_aaaa_response(query, pair, self.v6_plane),
             } {
                 self.populate_reverse_cache(&resp, &q.name).await;
-                self.cache
-                    .lock()
-                    .await
-                    .put(cache_key, (Instant::now(), resp.clone()));
+                self.cache_put(&cache_key, &resp, CACHE_TTL).await;
                 log::debug!(
                     "DNS: {} (type {}) → fake-ip {}/{} via {}",
                     q.name,
@@ -1300,15 +1409,25 @@ impl DnsHijack {
             None => return None,
         };
 
-        self.cache
-            .lock()
-            .await
-            .put(cache_key, (Instant::now(), response.clone()));
+        self.cache_put(&cache_key, &response, upstream_cache_ttl(&response))
+            .await;
 
         // Populate reverse cache so TUN handler can resolve IP → domain.
         self.populate_reverse_cache(&response, &q.name).await;
 
         Some(response)
+    }
+
+    /// Cache `resp` under `key` for `ttl`.
+    async fn cache_put(&self, key: &str, resp: &[u8], ttl: Duration) {
+        self.cache.lock().await.put(
+            key.to_string(),
+            CachedResponse {
+                body: resp.to_vec(),
+                inserted: Instant::now(),
+                ttl,
+            },
+        );
     }
 
     /// Populate the reverse cache (IP → domain) from a DNS response's A and
@@ -1816,6 +1935,63 @@ impl DnsHijack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response_with_ttls(ttls: &[u32]) -> Vec<u8> {
+        let mut r = build_dns_query("cdn.example.com", 1);
+        r[2] |= 0x80;
+        r[6..8].copy_from_slice(&(ttls.len() as u16).to_be_bytes());
+        for ttl in ttls {
+            r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+            r.extend_from_slice(&ttl.to_be_bytes());
+            r.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+        }
+        r
+    }
+
+    #[test]
+    fn upstream_cache_ttl_follows_the_smallest_answer_ttl_within_bounds() {
+        let secs = |ttls: &[u32]| {
+            upstream_cache_ttl(&response_with_ttls(ttls)).as_secs()
+        };
+        // A short CDN TTL is honored instead of the old fixed 300s.
+        assert_eq!(secs(&[300, 45, 120]), 45);
+        // The fixed window stays as the ceiling.
+        assert_eq!(secs(&[86400]), 300);
+        // TTL 0 and an unreadable response are floored, not skipped.
+        assert_eq!(secs(&[0]), 10);
+        assert_eq!(upstream_cache_ttl(&[1, 2, 3]).as_secs(), 10);
+    }
+
+    #[test]
+    fn cached_response_ages_ttls_and_expires_with_the_upstream_ttl() {
+        let body = response_with_ttls(&[300, 45]);
+        let entry = CachedResponse {
+            body: body.clone(),
+            inserted: Instant::now() - Duration::from_secs(30),
+            ttl: upstream_cache_ttl(&body),
+        };
+        let served = serve_cached(&entry, 0xBEEF);
+        assert_eq!(&served[..2], &0xBEEFu16.to_be_bytes());
+        assert_eq!(response_cache_ttl(&served), Some(15), "45 − 30s in cache");
+        // Serving does not modify the stored body.
+        assert_eq!(response_cache_ttl(&entry.body), Some(45));
+        assert!(cached_is_fresh(&entry));
+
+        // Past the upstream TTL the entry is dead, long before 300s.
+        let stale = CachedResponse {
+            inserted: Instant::now() - Duration::from_secs(46),
+            ..entry
+        };
+        assert!(!cached_is_fresh(&stale));
+
+        // A locally generated response keeps the full fixed window.
+        let local = CachedResponse {
+            body: build_empty_response(&build_dns_query("a.b", 65)).unwrap(),
+            inserted: Instant::now() - Duration::from_secs(299),
+            ttl: CACHE_TTL,
+        };
+        assert!(cached_is_fresh(&local));
+    }
 
     #[test]
     fn dns_config_deserialize_single_string() {
@@ -2460,6 +2636,70 @@ mod tests {
             "evicted entry must be deleted from the store: {domains:?}"
         );
         assert!(domains.contains(&"b.test") && domains.contains(&"c.test"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fakeip_persistence_commits_in_batches() {
+        let (store, dir) = fakeip_test_store("batch");
+        let pool = fakeip_pool(Some(store.clone()));
+
+        // A full batch commits on the spot...
+        for i in 0..FAKEIP_FLUSH_BATCH {
+            pool.allocate(&format!("d{i}.test")).await;
+        }
+        let (entries, next4, next6) = store.load_fakeip();
+        assert_eq!(entries.len(), FAKEIP_FLUSH_BATCH);
+
+        // ...with counters one batch ahead of memory (65 after 64
+        // allocations from a counter that starts at 1).
+        assert_eq!(next4, Some(65 + FAKEIP_FLUSH_BATCH as u32));
+        assert_eq!(next6, Some(64 + FAKEIP_FLUSH_BATCH as u64));
+
+        // One more stays buffered until the next batch or an explicit flush.
+        pool.allocate("late.test").await;
+        assert_eq!(store.load_fakeip().0.len(), FAKEIP_FLUSH_BATCH);
+        pool.flush();
+        let (entries, _, _) = store.load_fakeip();
+        assert_eq!(entries.len(), FAKEIP_FLUSH_BATCH + 1);
+        assert!(entries.iter().any(|(d, _)| d == "late.test"));
+
+        // Dropping the pool flushes what is left.
+        pool.allocate("on-drop.test").await;
+        assert_eq!(store.load_fakeip().0.len(), FAKEIP_FLUSH_BATCH + 1);
+        drop(pool);
+        assert_eq!(store.load_fakeip().0.len(), FAKEIP_FLUSH_BATCH + 2);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fakeip_flusher_commits_on_a_timer_and_at_shutdown() {
+        let (store, dir) = fakeip_test_store("flusher");
+        let pool = Arc::new(fakeip_pool(Some(store.clone())));
+        let shutdown = CancellationToken::new();
+        let flusher = tokio::spawn(pool.clone().run_flusher(shutdown.clone()));
+
+        // Below the batch threshold nothing reaches the store before the tick.
+        pool.allocate("a.test").await;
+        assert!(store.load_fakeip().0.is_empty());
+        tokio::time::advance(FAKEIP_FLUSH_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.load_fakeip().0.len(), 1);
+
+        // Shutdown flushes the rest and ends the task.
+        pool.allocate("b.test").await;
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), flusher)
+            .await
+            .expect("flusher exits on shutdown")
+            .unwrap();
+        let (entries, _, _) = store.load_fakeip();
+        assert_eq!(entries.len(), 2);
+
+        drop(pool);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

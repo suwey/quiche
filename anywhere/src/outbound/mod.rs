@@ -5,6 +5,7 @@ use crate::relay::PacketRelay;
 use crate::relay::StreamRelay;
 
 pub mod anytls;
+pub(crate) mod carrier_session;
 pub mod common;
 pub mod direct;
 pub mod quic;

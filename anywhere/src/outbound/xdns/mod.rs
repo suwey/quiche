@@ -6,19 +6,20 @@
 //! stream shape. All sessions of this client share one resolver pool and
 //! one response dispatcher that routes answers to sessions by ClientID.
 //!
-//! The session loop (see [`session`]) owns the ARQ sender/receiver, the
-//! AEAD ciphers, and Xray's poll pump (500ms → ×2 → 10s, `extra_poll`
-//! after writes); uplink DATA queries carry cumulative ACKs, POLL queries
-//! add up-to-8 SACK ranges. Responses are routed to sessions by the
-//! dispatcher (spawned in [`XdnsOutboundClient::from_config`]) after
-//! suffix-matching the question name against the tunnel domains.
+//! The session loop itself lives in
+//! [`crate::outbound::carrier_session`]; this module is its DNS carrier:
+//! uplink frames are sealed, encoded into the question name and sent as
+//! queries; responses are routed to sessions by the dispatcher (spawned in
+//! [`XdnsOutboundClient::from_config`]) after suffix-matching the question
+//! name against the tunnel domains. Downlink is pulled on Xray's poll
+//! cadence (500ms → ×2 → 10s, `extra_poll` after writes); DATA queries carry
+//! the cumulative ACK, POLL queries add up-to-8 SACK ranges.
 
 pub mod resolver;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -27,42 +28,32 @@ use tokio::sync::Mutex;
 use crate::inbound::Destination;
 use crate::config::OutboundConfig;
 use crate::outbound::registry::ConfigError;
-use crate::protocol::carrier::encode_dest;
 use crate::protocol::carrier::seal_frame;
-use crate::protocol::carrier::SessionCipher;
 use crate::protocol::carrier::session_keys;
-use crate::protocol::carrier::split_records;
-use crate::protocol::carrier::FLAG_DATA;
-use crate::protocol::carrier::FLAG_FIN;
-use crate::protocol::carrier::FLAG_POLL;
+use crate::protocol::carrier::SessionCipher;
+use crate::protocol::carrier::UplinkFrame;
 use crate::protocol::carrier::NONCE_C2S;
 use crate::protocol::carrier::NONCE_S2C;
 use crate::protocol::carrier::QUERY_OVERHEAD;
-use crate::protocol::carrier::SESSION_IDLE_TIMEOUT;
-use crate::protocol::carrier::UplinkFrame;
 use crate::protocol::uot::UotPacketRelay;
 use crate::protocol::xdns::build_tunnel_query;
 use crate::protocol::xdns::new_client_id;
 use crate::protocol::xdns::qtype_code;
 use crate::protocol::xdns::INIT_POLL_DELAY;
+use crate::protocol::xdns::MAX_POLL_DELAY;
+use crate::protocol::xdns::POLL_DELAY_MULTIPLIER;
 use crate::protocol::xdns::XdnsDomain;
 use crate::relay::PacketRelay;
 use crate::relay::StreamRelay;
+use crate::outbound::carrier_session::spawn_session;
+use crate::outbound::carrier_session::ClientStreamRelay;
+use crate::outbound::carrier_session::MODE_TCP;
+use crate::outbound::carrier_session::MODE_UDP;
+use crate::outbound::carrier_session::Downlink;
+use crate::outbound::carrier_session::Recv;
+use crate::outbound::carrier_session::SessionCarrier;
 
 use resolver::ResolverPool;
-
-/// Session stream prelude: version, mode, and (TCP only) the SOCKS-encoded
-/// target; UDP sessions carry UoT frames with per-packet targets.
-const STREAM_VERSION: u8 = 0x01;
-const MODE_TCP: u8 = 0x01;
-const MODE_UDP: u8 = 0x02;
-
-/// Control messages from the relay front-end to the session task.
-#[derive(Debug)]
-enum Ctrl {
-    /// App closed the write side ([`StreamRelay::shutdown`]).
-    Fin,
-}
 
 type SessionsMap = Arc<Mutex<HashMap<[u8; 8], mpsc::Sender<Vec<u8>>>>>;
 
@@ -189,26 +180,6 @@ impl XdnsOutboundClient {
         let client_id = new_client_id();
         let (c2s_key, s2c_key) =
             session_keys("xdns", &self.shared.password, &client_id);
-        let c2s = SessionCipher::new(&c2s_key, NONCE_C2S, &client_id);
-        let s2c = SessionCipher::new(&s2c_key, NONCE_S2C, &client_id);
-
-        let (app_tx, app_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Ctrl>(8);
-        let (resp_tx, resp_rx) = mpsc::channel::<Vec<u8>>(64);
-        let error = Arc::new(std::sync::Mutex::new(None::<String>));
-
-        // Register for dispatcher routing.
-        let shared = Arc::clone(&self.shared);
-        let client_id_reg = client_id;
-        tokio::spawn(async move {
-            shared
-                .sessions
-                .lock()
-                .await
-                .insert(client_id_reg, resp_tx);
-        });
-
         let min_cap = self
             .shared
             .domains
@@ -217,86 +188,63 @@ impl XdnsOutboundClient {
             .min()
             .unwrap_or(0);
         let chunk_size = min_cap.saturating_sub(QUERY_OVERHEAD).max(1);
+        let (resp_tx, resp_rx) = mpsc::channel::<Vec<u8>>(64);
 
-        let mut task = ClientSessionTask {
+        spawn_session(
             client_id,
-            domains: self.shared.domains.clone(),
-            pool: self.shared.pool.clone(),
-            sessions: Arc::clone(&self.shared.sessions),
-            c2s,
-            s2c,
-            tx_counter: 0,
-            sender: crate::protocol::carrier::ArqSender::new(chunk_size),
-            receiver: crate::protocol::carrier::ArqReceiver::new(),
-            resp_rx,
-            app_rx,
-            ctrl_rx,
-            data_tx,
-            error: Arc::clone(&error),
-            extra_poll: self.extra_poll,
-            poll_delay: INIT_POLL_DELAY,
-            last_activity: Instant::now(),
-            closed_writing: false,
-            prelude: Some(prelude(mode, dest)),
-        };
-        tokio::spawn(async move {
-            task.run().await;
-        });
-
-        ClientStreamRelay {
-            app_tx,
-            data_rx,
-            ctrl_tx,
-            error,
-        }
+            XdnsCarrier {
+                domains: self.shared.domains.clone(),
+                pool: self.shared.pool.clone(),
+                sessions: Arc::clone(&self.shared.sessions),
+                client_id,
+                c2s: SessionCipher::new(&c2s_key, NONCE_C2S, &client_id),
+                s2c: SessionCipher::new(&s2c_key, NONCE_S2C, &client_id),
+                resp_tx,
+                resp_rx,
+                tx_counter: 0,
+                extra_poll: self.extra_poll,
+                poll_delay: INIT_POLL_DELAY,
+            },
+            chunk_size,
+            mode,
+            dest,
+        )
     }
 }
 
-/// First bytes of the session stream: version, mode, and (TCP only) the
-/// SOCKS-encoded target.
-fn prelude(mode: u8, dest: Option<&Destination>) -> Vec<u8> {
-    let mut v = vec![STREAM_VERSION, mode];
-    if let Some(d) = dest {
-        v.extend_from_slice(&encode_dest(d));
-    }
-    v
-}
-
-// ---------------------------------------------------------------------------
-// Session task
-// ---------------------------------------------------------------------------
-
-struct ClientSessionTask {
-    client_id: [u8; 8],
+/// The DNS half of a session: turns uplink frames into tunnel queries and
+/// tunnel answers into downlink batches.
+struct XdnsCarrier {
     domains: Vec<XdnsDomain>,
     pool: ResolverPool,
     sessions: SessionsMap,
+    client_id: [u8; 8],
     c2s: SessionCipher,
     s2c: SessionCipher,
-    tx_counter: u64,
-    sender: crate::protocol::carrier::ArqSender,
-    receiver: crate::protocol::carrier::ArqReceiver,
+    /// Registered with the dispatcher while the session runs.
+    resp_tx: mpsc::Sender<Vec<u8>>,
+    /// Answers routed here by the dispatcher.
     resp_rx: mpsc::Receiver<Vec<u8>>,
-    app_rx: mpsc::Receiver<Vec<u8>>,
-    ctrl_rx: mpsc::Receiver<Ctrl>,
-    data_tx: mpsc::Sender<Vec<u8>>,
-    error: Arc<std::sync::Mutex<Option<String>>>,
+    tx_counter: u64,
     extra_poll: u8,
+    /// Current poll cadence; doubles per silent poll, reset by downlink.
     poll_delay: Duration,
-    last_activity: Instant,
-    closed_writing: bool,
-    prelude: Option<Vec<u8>>,
 }
 
-impl ClientSessionTask {
-    fn set_error(&self, e: String) {
-        *self.error.lock().unwrap() = Some(e);
+#[async_trait]
+impl SessionCarrier for XdnsCarrier {
+    /// DATA/FIN carry only the cumulative ACK; POLL adds SACK ranges.
+    fn ack_window(&self, pull: bool) -> u8 {
+        if pull {
+            8
+        } else {
+            0
+        }
     }
 
     /// Send one frame through a random domain/qtype (Xray client.go:120).
-    async fn send_frame(&mut self, frame: UplinkFrame) {
-        let d_idx = rand_index(self.domains.len());
-        let domain = &self.domains[d_idx];
+    async fn send_frame(&mut self, frame: &UplinkFrame) {
+        let domain = &self.domains[rand_index(self.domains.len())];
         let dns_type = *domain
             .types
             .get(rand_index(domain.types.len()))
@@ -305,10 +253,13 @@ impl ClientSessionTask {
             return;
         };
         self.tx_counter = self.tx_counter.wrapping_add(1);
+        // The low two bits of the wire ClientID carry the query type; the
+        // server's records are sealed with that same wire ID as AAD.
         let mut wire_id = self.client_id;
         wire_id[0] |= qcode & 0x03;
         let Some(wire) =
-            seal_frame(&self.c2s, &wire_id, &frame, self.tx_counter) else {
+            seal_frame(&self.c2s, &wire_id, frame, self.tx_counter)
+        else {
             return;
         };
         let Some(qname) = domain.encode(&wire) else {
@@ -319,219 +270,82 @@ impl ClientSessionTask {
         self.pool.send(query).await;
     }
 
-    async fn run(&mut self) {
-        // The stream prelude (version/mode/dest) goes out as the very
-        // first DATA chunk, before any app bytes.
-        if let Some(prelude) = self.prelude.take() {
-            for (seq, chunk) in self.sender.push_write(&prelude) {
-                self.sender.on_sent(seq, chunk.clone());
-                self.send_data_frame(seq, chunk).await;
-            }
+    async fn recv(&mut self) -> Recv {
+        match self.resp_rx.recv().await {
+            Some(raw) => match self.decode(&raw) {
+                Some(downlink) => Recv::Batch(downlink),
+                None => Recv::Ignored,
+            },
+            None => Recv::Closed, // dispatcher gone: client dropped
         }
+    }
 
-        let mut next_poll = Instant::now() + self.poll_delay;
-        let mut next_rto = Instant::now() + Duration::from_millis(200);
+    fn open_record(
+        &self, aad: &[u8; 8], counter: u64, ciphertext: &[u8],
+    ) -> Result<Vec<u8>, ()> {
+        self.s2c
+            .open_with_aad(counter, ciphertext, aad)
+            .map_err(|_| ())
+    }
 
-        loop {
-            if self.closed_writing
-                && self.sender.is_drained()
-                && self.receiver.at_eof()
-            {
-                break;
-            }
-            if self.last_activity.elapsed() > SESSION_IDLE_TIMEOUT {
-                self.set_error("session idle timeout".into());
-                break;
-            }
+    fn first_pull_after(&self) -> Duration {
+        self.poll_delay
+    }
 
-            tokio::select! {
-                biased;
+    fn on_pull_due(&mut self) -> Duration {
+        let delay = self.poll_delay;
+        self.poll_delay = Duration::from_secs_f64(
+            (self.poll_delay.as_secs_f64() * POLL_DELAY_MULTIPLIER)
+                .min(MAX_POLL_DELAY.as_secs_f64()),
+        );
+        delay
+    }
 
-                ctrl = self.ctrl_rx.recv(), if !self.closed_writing => {
-                    match ctrl {
-                        Some(Ctrl::Fin) | None => {
-                            self.closed_writing = true;
-                            self.sender.mark_fin();
-                            if let Some(fin) = self.sender.fin_seq() {
-                                self.sender.on_sent(fin, Vec::new());
-                                self.send_fin_frame(fin).await;
-                            }
-                        },
-                    }
-                },
+    /// extraPoll: additional pulls right after a write (Xray client.go:377-379).
+    fn extra_pulls(&self) -> usize {
+        self.extra_poll as usize
+    }
 
-                data = self.app_rx.recv(), if self.sender.window_open() && !self.closed_writing => {
-                    match data {
-                        Some(bytes) => {
-                            self.last_activity = Instant::now();
-                            for (seq, chunk) in self.sender.push_write(&bytes)
-                            {
-                                self.sender.on_sent(seq, chunk.clone());
-                                self.send_data_frame(seq, chunk).await;
-                            }
-                            // extraPoll: additional pulls right after a
-                            // write (Xray client.go:377-379).
-                            for _ in 0..self.extra_poll {
-                                self.send_poll().await;
-                            }
-                        },
-                        None => {
-                            // Front-end dropped without shutdown — treat
-                            // as Fin so the peer sees a clean EOF.
-                            self.closed_writing = true;
-                            self.sender.mark_fin();
-                            if let Some(fin) = self.sender.fin_seq() {
-                                self.sender.on_sent(fin, Vec::new());
-                                self.send_fin_frame(fin).await;
-                            }
-                        },
-                    }
-                },
+    fn after_downlink(&mut self) -> Option<Duration> {
+        self.poll_delay = INIT_POLL_DELAY;
+        Some(INIT_POLL_DELAY)
+    }
 
-                resp = self.resp_rx.recv() => {
-                    match resp {
-                        Some(raw) => {
-                            self.last_activity = Instant::now();
-                            if self.process_response(&raw).await > 0 {
-                                self.poll_delay = INIT_POLL_DELAY;
-                                next_poll = Instant::now() + self.poll_delay;
-                            }
-                        },
-                        None => break, // dispatcher gone: client dropped
-                    }
-                },
+    async fn started(&mut self) {
+        // Registered before the first query goes out, so no answer can
+        // arrive for a session the dispatcher does not know.
+        self.sessions
+            .lock()
+            .await
+            .insert(self.client_id, self.resp_tx.clone());
+    }
 
-                _ = tokio::time::sleep_until(next_poll.into()) => {
-                    self.send_poll().await;
-                    next_poll = Instant::now() + self.poll_delay;
-                    self.poll_delay = Duration::from_secs_f64(
-                        (self.poll_delay.as_secs_f64() * crate::protocol::xdns::POLL_DELAY_MULTIPLIER)
-                            .min(crate::protocol::xdns::MAX_POLL_DELAY.as_secs_f64()),
-                    );
-                },
-
-                _ = tokio::time::sleep_until(next_rto.into()) => {
-                    next_rto = Instant::now() + Duration::from_millis(200);
-                    for (seq, bytes) in self.sender.pop_retransmits() {
-                        self.send_data_frame(seq, bytes).await;
-                    }
-                },
-            }
-        }
-
-        // Unregister from the dispatcher; dropping data_tx signals EOF to
-        // the relay front-end.
+    async fn finished(&mut self) {
         self.sessions.lock().await.remove(&self.client_id);
     }
+}
 
-    async fn send_data_frame(&mut self, seq: u32, payload: Vec<u8>) {
-        let (ack, sack) = self.receiver.ack_state(0);
-        let frame = UplinkFrame {
-            client_id: self.client_id,
-            qtype_code: 0,
-            flags: FLAG_DATA,
-            seq,
-            ack_cum: ack,
-            sack,
-            payload,
-        };
-        self.send_frame(frame).await;
-    }
-
-    async fn send_fin_frame(&mut self, fin_seq: u32) {
-        let (ack, sack) = self.receiver.ack_state(0);
-        let frame = UplinkFrame {
-            client_id: self.client_id,
-            qtype_code: 0,
-            flags: FLAG_FIN,
-            seq: fin_seq,
-            ack_cum: ack,
-            sack,
-            payload: Vec::new(),
-        };
-        self.send_frame(frame).await;
-    }
-
-    async fn send_poll(&mut self) {
-        let (ack, sack) = self.receiver.ack_state(8);
-        let frame = UplinkFrame {
-            client_id: self.client_id,
-            qtype_code: 0,
-            flags: FLAG_POLL,
-            seq: 0,
-            ack_cum: ack,
-            sack,
-            payload: Vec::new(),
-        };
-        self.send_frame(frame).await;
-    }
-
-    /// Validate + decrypt a raw response. Returns the number of downlink
-    /// records carried (drives the poll-backoff reset).
-    async fn process_response(&mut self, raw: &[u8]) -> usize {
-        // Header validation (Xray client.go:220-286): QR=1, RCODE=0,
-        // TC clear.
+impl XdnsCarrier {
+    /// Validate a routed DNS answer and decode its payload (Xray
+    /// client.go:220-286): QR=1, RCODE=0, question under a tunnel domain,
+    /// type bits matching the wire ClientID.
+    fn decode(&self, raw: &[u8]) -> Option<Downlink> {
         if raw.len() < 12 || raw[2] & 0x80 == 0 || raw[3] & 0x0F != 0 {
-            return 0;
+            return None;
         }
-        let Some((name, qtype)) = response_question(raw) else {
-            return 0;
-        };
-        let Some(domain) = self.domains.iter().find(|d| d.is_domain(&name))
-        else {
-            return 0;
-        };
-        let Some(payload) = domain.decode(&name) else {
-            return 0;
-        };
+        let (name, qtype) = response_question(raw)?;
+        let domain = self.domains.iter().find(|d| d.is_domain(&name))?;
+        let payload = domain.decode(&name)?;
         if payload.len() < 8 {
-            return 0;
+            return None;
         }
         let mut wire_id = [0u8; 8];
         wire_id.copy_from_slice(&payload[..8]);
-        let qcode = wire_id[0] & 0x03;
-        if qtype_code(qtype) != Some(qcode) {
-            return 0;
+        if qtype_code(qtype) != Some(wire_id[0] & 0x03) {
+            return None;
         }
-        let Some(batch) = crate::protocol::xdns::resp::decode_answer(raw, qtype)
-        else {
-            return 0;
-        };
-        // Apply the server's ACK of our uplink.
-        self.sender.on_ack(batch.ack_cum, &batch.sack);
-        // Decrypt + feed downlink records.
-        let Some(records) = split_records(&batch.blob) else {
-            return 0;
-        };
-        let mut count = 0usize;
-        for (seq, record) in records {
-            if record.len() < 8 {
-                return count;
-            }
-            let counter = u64::from_be_bytes(record[..8].try_into().unwrap());
-            let Ok(plaintext) =
-                self.s2c.open_with_aad(counter, &record[8..], &wire_id)
-            else {
-                return count;
-            };
-            if plaintext.is_empty() {
-                continue;
-            }
-            let flags = plaintext[0];
-            let data = plaintext[1..].to_vec();
-            if flags & FLAG_FIN != 0 {
-                self.receiver.on_fin(seq);
-            }
-            if flags & FLAG_DATA != 0 {
-                for chunk in self.receiver.feed(seq, data) {
-                    if self.data_tx.send(chunk).await.is_err() {
-                        return count;
-                    }
-                }
-            }
-            count += 1;
-        }
-        count
+        let batch = crate::protocol::xdns::resp::decode_answer(raw, qtype)?;
+        Some(Downlink { batch, aad: wire_id })
     }
 }
 
@@ -574,57 +388,6 @@ fn rand_index(n: usize) -> usize {
     let mut b = [0u8; 4];
     getrandom::fill(&mut b).expect("getrandom: system CSPRNG failed");
     (u32::from_be_bytes(b) as usize) % n
-}
-
-// ---------------------------------------------------------------------------
-// StreamRelay front-end
-// ---------------------------------------------------------------------------
-
-pub struct ClientStreamRelay {
-    app_tx: mpsc::Sender<Vec<u8>>,
-    data_rx: mpsc::Receiver<Vec<u8>>,
-    ctrl_tx: mpsc::Sender<Ctrl>,
-    error: Arc<std::sync::Mutex<Option<String>>>,
-}
-
-impl ClientStreamRelay {
-    fn take_error(&self) -> Option<String> {
-        self.error.lock().unwrap().take()
-    }
-}
-
-#[async_trait]
-impl StreamRelay for ClientStreamRelay {
-    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(e) = self.take_error() {
-            return Err(std::io::Error::other(e));
-        }
-        match self.data_rx.recv().await {
-            Some(chunk) => {
-                // Session chunks are capped at min-domain-cap minus
-                // overhead (~112B), far below the 16 KiB relay buffers.
-                let n = chunk.len().min(buf.len());
-                buf[..n].copy_from_slice(&chunk[..n]);
-                Ok(n)
-            },
-            None => Ok(0), // session ended: EOF
-        }
-    }
-
-    async fn write(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        if let Some(e) = self.take_error() {
-            return Err(std::io::Error::other(e));
-        }
-        self.app_tx
-            .send(buf.to_vec())
-            .await
-            .map_err(|_| std::io::Error::other("xdns session ended"))
-    }
-
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        let _ = self.ctrl_tx.send(Ctrl::Fin).await;
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------

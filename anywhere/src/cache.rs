@@ -327,42 +327,40 @@ impl CacheStore {
         (entries, next4, next6)
     }
 
-    /// Write-through one fake-ip allocation: the domain entry plus both
-    /// allocation counters, in a single transaction.
+    /// Apply a batch of fake-ip changes in one transaction: the `upserts`
+    /// `(domain, value)` pairs, then the `deletes`, then both allocation
+    /// counters. One commit per batch instead of one per change — a commit
+    /// is an fsync (about 6 ms on an SSD), far too slow to run per query.
     ///
     /// `value` is the opaque per-domain record owned by the dns module.
-    pub fn save_fakeip(
-        &self, domain: &str, value: &str, next4: u32, next6: u64,
+    pub fn save_fakeip_batch(
+        &self, upserts: &[(String, String)], deletes: &[String],
+        next4: u32, next6: u64,
     ) {
-        if let Some(db) = &self.db {
-            let table_def: redb::TableDefinition<&str, &str> =
-                redb::TableDefinition::new("state");
-            if let Ok(txn) = db.begin_write() {
-                if let Ok(mut table) = txn.open_table(table_def) {
-                    let key = format!("{}{domain}", Self::FAKEIP_PREFIX);
-                    let next4_s = next4.to_string();
-                    let next6_s = next6.to_string();
-                    let _ = table.insert(key.as_str(), value);
-                    let _ =
-                        table.insert(Self::FAKEIP_NEXT4, next4_s.as_str());
-                    let _ =
-                        table.insert(Self::FAKEIP_NEXT6, next6_s.as_str());
-                }
-                let _ = txn.commit();
-            }
+        if upserts.is_empty() && deletes.is_empty() {
+            return;
         }
-    }
-
-    /// Remove a persisted fake-ip entry (LRU eviction propagation —
-    /// without this the fake-ip table would grow without bound).
-    pub fn delete_fakeip(&self, domain: &str) {
         if let Some(db) = &self.db {
             let table_def: redb::TableDefinition<&str, &str> =
                 redb::TableDefinition::new("state");
             if let Ok(txn) = db.begin_write() {
                 if let Ok(mut table) = txn.open_table(table_def) {
-                    let key = format!("{}{domain}", Self::FAKEIP_PREFIX);
-                    let _ = table.remove(key.as_str());
+                    for (domain, value) in upserts {
+                        let key = format!("{}{domain}", Self::FAKEIP_PREFIX);
+                        let _ = table.insert(key.as_str(), value.as_str());
+                    }
+                    for domain in deletes {
+                        let key = format!("{}{domain}", Self::FAKEIP_PREFIX);
+                        let _ = table.remove(key.as_str());
+                    }
+                    let _ = table.insert(
+                        Self::FAKEIP_NEXT4,
+                        next4.to_string().as_str(),
+                    );
+                    let _ = table.insert(
+                        Self::FAKEIP_NEXT6,
+                        next6.to_string().as_str(),
+                    );
                 }
                 let _ = txn.commit();
             }
@@ -450,8 +448,15 @@ mod tests {
     #[test]
     fn fakeip_save_load_delete_roundtrip() {
         let (store, dir) = test_store("fakeip");
-        store.save_fakeip("a.test", "1|198.18.0.1|fdfe:dcba:9876::2", 2, 1);
-        store.save_fakeip("b.test", "2|198.18.0.2|fdfe:dcba:9876::3", 3, 2);
+        store.save_fakeip_batch(
+            &[
+                ("a.test".into(), "1|198.18.0.1|fdfe:dcba:9876::2".into()),
+                ("b.test".into(), "2|198.18.0.2|fdfe:dcba:9876::3".into()),
+            ],
+            &[],
+            3,
+            2,
+        );
 
         let (entries, next4, next6) = store.load_fakeip();
         assert_eq!(entries.len(), 2);
@@ -460,12 +465,23 @@ mod tests {
         assert_eq!(next6, Some(2));
 
         // Delete only removes the domain entry, not the counters.
-        store.delete_fakeip("a.test");
+        store.save_fakeip_batch(&[], &["a.test".into()], 3, 2);
         let (entries, next4, next6) = store.load_fakeip();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "b.test");
         assert_eq!(next4, Some(3));
         assert_eq!(next6, Some(2));
+
+        // Within one batch a delete outranks an upsert of the same domain.
+        store.save_fakeip_batch(
+            &[("c.test".into(), "3|198.18.0.3|fdfe:dcba:9876::4".into())],
+            &["c.test".into(), "b.test".into()],
+            4,
+            3,
+        );
+        let (entries, next4, next6) = store.load_fakeip();
+        assert!(entries.is_empty());
+        assert_eq!((next4, next6), (Some(4), Some(3)));
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
@@ -485,7 +501,12 @@ mod tests {
     #[test]
     fn fakeip_ephemeral_store_is_a_noop() {
         let store = CacheStore::ephemeral();
-        store.save_fakeip("a.test", "1|198.18.0.1|fdfe:dcba:9876::2", 2, 1);
+        store.save_fakeip_batch(
+            &[("a.test".into(), "1|198.18.0.1|fdfe:dcba:9876::2".into())],
+            &[],
+            2,
+            1,
+        );
         let (entries, next4, next6) = store.load_fakeip();
         assert!(entries.is_empty());
         assert_eq!(next4, None);

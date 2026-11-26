@@ -9,6 +9,7 @@ use crate::relay::PacketRelay;
 use crate::relay::StreamRelay;
 
 pub mod anytls;
+pub(crate) mod carrier_server;
 pub mod mless;
 pub mod quic;
 pub mod shadowsocks;

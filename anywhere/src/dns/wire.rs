@@ -279,6 +279,112 @@ pub fn first_aaaa_record(resp: &[u8]) -> Option<std::net::IpAddr> {
         .map(|(ip, _)| std::net::IpAddr::V6(ip))
 }
 
+/// Skip a possibly-compressed domain name starting at `pos`; returns the
+/// offset just past it. `None` on truncation or an unsupported label type.
+fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *buf.get(pos)? as usize;
+        if len & 0xC0 == 0xC0 {
+            return pos.checked_add(2);
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        pos += 1;
+        if len == 0 {
+            return Some(pos);
+        }
+        pos += len;
+    }
+}
+
+/// Visit every record of one section: `visit(rtype, ttl_offset, rdata)`.
+/// Returns the offset just past the section.
+fn walk_records(
+    buf: &[u8],
+    mut pos: usize,
+    count: u16,
+    mut visit: impl FnMut(u16, usize, &[u8]),
+) -> Option<usize> {
+    for _ in 0..count {
+        pos = skip_name(buf, pos)?;
+        let fixed = buf.get(pos..pos + 10)?;
+        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
+        let rdata = buf.get(pos + 10..pos + 10 + rdlen)?;
+        visit(rtype, pos + 4, rdata);
+        pos += 10 + rdlen;
+    }
+    Some(pos)
+}
+
+/// Offset of the first answer record (just past the question section).
+fn answers_start(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 12 || buf[2] & 0x80 == 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]);
+    let mut pos = 12;
+    for _ in 0..qdcount {
+        pos = skip_name(buf, pos)?;
+        pos += 4;
+        if pos > buf.len() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+/// The lifetime a resolver may cache a response for (RFC 1035 §4.1.3, RFC
+/// 2308 §5): the smallest TTL over the answer records, or for a negative
+/// response the SOA MINIMUM field of the authority section. `None` when the
+/// response has neither, or cannot be walked.
+pub fn response_cache_ttl(response: &[u8]) -> Option<u32> {
+    let pos = answers_start(response)?;
+    let ancount = u16::from_be_bytes([response[6], response[7]]);
+    let nscount = u16::from_be_bytes([response[8], response[9]]);
+    let mut min: Option<u32> = None;
+    let pos = walk_records(response, pos, ancount, |_, ttl_off, _| {
+        let b = &response[ttl_off..ttl_off + 4];
+        let ttl = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        min = Some(min.map_or(ttl, |m| m.min(ttl)));
+    })?;
+    if let Some(min) = min {
+        return Some(min);
+    }
+    let mut soa = None;
+    walk_records(response, pos, nscount, |rtype, _, rdata| {
+        if rtype == 6 && let Some(minimum) = rdata.last_chunk::<4>() {
+            soa = Some(u32::from_be_bytes(*minimum));
+        }
+    });
+    soa
+}
+
+/// Subtract `secs` from the TTL of every answer record, saturating at zero.
+/// A cached response is served with its remaining lifetime, so a client that
+/// caches the answer again does not hold it roughly twice as long as the
+/// upstream allowed.
+pub fn age_answer_ttls(response: &mut [u8], secs: u32) {
+    let Some(pos) = answers_start(response) else {
+        return;
+    };
+    let ancount = u16::from_be_bytes([response[6], response[7]]);
+    let mut offsets = Vec::new();
+    if walk_records(response, pos, ancount, |_, ttl_off, _| {
+        offsets.push(ttl_off)
+    })
+    .is_none()
+    {
+        return;
+    }
+    for ttl_off in offsets {
+        let b = &mut response[ttl_off..ttl_off + 4];
+        let ttl = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        b.copy_from_slice(&ttl.saturating_sub(secs).to_be_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +405,93 @@ mod tests {
         v.extend_from_slice(&qtype.to_be_bytes());
         v.extend_from_slice(&[0u8, 1u8]); // QCLASS = IN
         v
+    }
+
+    /// A response for `name` with `ttl` on each A answer, optionally
+    /// followed by an authority SOA whose MINIMUM is `soa_minimum`.
+    fn response(name: &str, ttls: &[u32], soa_minimum: Option<u32>) -> Vec<u8> {
+        let q = make_query(name, 1);
+        let mut r = q.clone();
+        r[2] |= 0x80; // QR
+        r[6..12].fill(0);
+        r[6..8].copy_from_slice(&(ttls.len() as u16).to_be_bytes());
+        for (i, ttl) in ttls.iter().enumerate() {
+            r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+            r.extend_from_slice(&ttl.to_be_bytes());
+            r.extend_from_slice(&[0, 4, 192, 0, 2, i as u8]);
+        }
+        if let Some(minimum) = soa_minimum {
+            r[8..10].copy_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(&[0xC0, 0x0C, 0, 6, 0, 1]);
+            r.extend_from_slice(&60u32.to_be_bytes());
+            r.extend_from_slice(&[0, 24]);
+            // MNAME, RNAME (compressed), SERIAL, REFRESH, RETRY, EXPIRE.
+            r.extend_from_slice(&[0xC0, 0x0C, 0xC0, 0x0C]);
+            r.extend_from_slice(&[
+                1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+            ]);
+            r.extend_from_slice(&minimum.to_be_bytes());
+        }
+        r
+    }
+
+    #[test]
+    fn cache_ttl_is_the_smallest_answer_ttl() {
+        let r = response("cdn.example.com", &[300, 45, 120], None);
+        assert_eq!(response_cache_ttl(&r), Some(45));
+        assert_eq!(response_cache_ttl(&response("a.b", &[0], None)), Some(0));
+    }
+
+    #[test]
+    fn negative_response_uses_soa_minimum() {
+        let r = response("nx.example.com", &[], Some(1800));
+        assert_eq!(response_cache_ttl(&r), Some(1800));
+        // No answers and no SOA: nothing to derive a lifetime from.
+        assert_eq!(response_cache_ttl(&response("a.b", &[], None)), None);
+        // A query (QR=0) and a truncated message carry no cache lifetime.
+        assert_eq!(response_cache_ttl(&make_query("a.b", 1)), None);
+        assert_eq!(response_cache_ttl(&r[..20]), None);
+    }
+
+    #[test]
+    fn aging_subtracts_from_every_answer_ttl() {
+        let mut r = response("cdn.example.com", &[300, 45, 120], None);
+        age_answer_ttls(&mut r, 30);
+        assert_eq!(response_cache_ttl(&r), Some(15), "45 − 30");
+        let ttl_off = offsets(&r)[1].1;
+        assert_eq!(&r[ttl_off..ttl_off + 4], &15u32.to_be_bytes());
+
+        // Never negative, and a no-answer response is left untouched.
+        age_answer_ttls(&mut r, 999);
+        assert_eq!(response_cache_ttl(&r), Some(0));
+        let mut neg = response("nx.example.com", &[], Some(1800));
+        age_answer_ttls(&mut neg, 10);
+        assert_eq!(response_cache_ttl(&neg), Some(1800));
+    }
+
+    #[test]
+    #[test]
+    fn walk_reads_type_ttl_and_rdata() {
+        let r = response("cdn.example.com", &[300], Some(1800));
+        let pos = answers_start(&r).unwrap();
+        let an = u16::from_be_bytes([r[6], r[7]]);
+        let ns = u16::from_be_bytes([r[8], r[9]]);
+        let mut seen = vec![];
+        let after = walk_records(&r, pos, an, |t, _, d| seen.push((t, d.to_vec()))).unwrap();
+        walk_records(&r, after, ns, |t, _, d| seen.push((t, d.to_vec())));
+        assert_eq!(seen[0], (1, vec![192, 0, 2, 0]));
+        assert_eq!(seen[1].0, 6, "SOA");
+        assert_eq!(seen[1].1[20..], 1800u32.to_be_bytes());
+    }
+
+    fn offsets(r: &[u8]) -> Vec<(u16, usize, Vec<u8>)> {
+        let pos = answers_start(r).unwrap();
+        let an = u16::from_be_bytes([r[6], r[7]]);
+        let mut out = vec![];
+        walk_records(r, pos, an, |t, o, d| {
+            out.push((t, o, d.to_vec()))
+        });
+        out
     }
 
     #[test]

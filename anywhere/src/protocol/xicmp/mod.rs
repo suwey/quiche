@@ -33,8 +33,10 @@
 //! 2. **Activity-coupled ACK pump** (new): Xray's server can only push
 //!    downlink inside replies to client requests — for an idle client
 //!    that never happens. We let the client pull with ACK-only frames at
-//!    300ms → ×2 → 5s while downlink is flowing, and go fully silent
-//!    (zero idle traffic, Xray parity) after 10s of quiet.
+//!    300ms → ×2 → 5s while downlink is flowing, and keep pulling at the
+//!    5s cap for as long as the session is open: going silent would
+//!    strand server-initiated data (and the tail of a lossy transfer)
+//!    until the app happens to write again.
 //!
 //! Honest positioning: xicmp is the **least stealthy** fallback — large
 //! echo data with random-looking content differs from real pings (56
@@ -65,23 +67,14 @@ pub const CHUNK_SIZE: usize = 1152;
 pub const DOWNLINK_RTO: std::time::Duration =
     std::time::Duration::from_millis(1200);
 
-/// Server-side record expiry: a ClientID unseen for this long loses its
-/// id/seq record — downlink to it is dropped until the client pings again
-/// (Xray `server_oob.go:101-111`: GC every 30s, expiry 60s).
-pub const RECORD_EXPIRY: std::time::Duration = std::time::Duration::from_secs(60);
-/// Server record GC cadence.
-pub const RECORD_GC_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(30);
-
-/// ACK pump: while downlink is flowing the client pulls with ACK-only
-/// frames at this cadence (300ms initial, ×2 backoff, 5s cap), then goes
-/// silent after [`ACK_PUMP_IDLE_CUTOFF`] without downlink activity.
+/// ACK pump: once downlink has flowed the client pulls with ACK-only
+/// frames at this cadence (300ms initial, ×2 backoff, 5s cap) for as long
+/// as the session lives. The cap is the idle cost: 12 echoes/minute per
+/// open session, the price of a channel the server cannot push into.
 pub const ACK_PUMP_INIT: std::time::Duration =
     std::time::Duration::from_millis(300);
 pub const ACK_PUMP_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 pub const ACK_PUMP_MULTIPLIER: f64 = 2.0;
-pub const ACK_PUMP_IDLE_CUTOFF: std::time::Duration =
-    std::time::Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Config structures (serde aliases accept Xray's JSON spellings)

@@ -334,8 +334,18 @@ pub async fn run_tun_handler(
                     backoff = backoff.saturating_sub(BACKOFF_STEP);
                 }
             },
+            IpPacket::Icmp(meta) => {
+                if let Some(raw) = icmp_reply(
+                    &buf[..meta.total_len.min(n)],
+                    &meta,
+                    &addrs,
+                ) && let Err(e) = writer.write(&raw).await
+                {
+                    log::debug!("TUN write error (icmp): {e}");
+                }
+            },
             IpPacket::Other => {
-                // Silently drop non-TCP/UDP (ICMP, etc.)
+                // Silently drop anything that is not TCP/UDP/ICMP
             },
         }
 
@@ -599,6 +609,33 @@ async fn handle_tcp_packet(
 
     if let Err(e) = tun.send(&buf[..meta.total_len]).await {
         log::debug!("TUN write error (forward TCP): {e}");
+    }
+}
+
+/// What to write back to the TUN for a captured ICMP packet, if anything.
+///
+/// The tunnel has no ICMP carrier, so an echo request routed into it would
+/// time out; it is answered here instead. The request never leaves the device
+/// and the reply only goes back to the requester on the TUN, so there is no
+/// reflection. The two leak-guard captures are the exception: there a pong
+/// would claim reachability the tunnel lacks, so the family gets the same
+/// no-route reply the UDP path sends.
+fn icmp_reply(
+    orig: &[u8],
+    meta: &packet::IcmpMeta,
+    addrs: &TunAddrs,
+) -> Option<Vec<u8>> {
+    if is_non_routable(meta.dst_ip)
+        || !packet::is_echo_request(orig, meta.l4_offset)
+    {
+        return None;
+    }
+    if addrs.v6.is_none() && meta.src_ip.is_ipv6() {
+        packet::build_icmpv6_unreachable_ipv6(orig)
+    } else if addrs.v4.is_none() && meta.src_ip.is_ipv4() {
+        packet::build_icmpv4_unreachable_ipv4(orig)
+    } else {
+        packet::build_echo_reply(orig, meta.l4_offset)
     }
 }
 
@@ -951,6 +988,81 @@ impl PacketRelay for TunUdpSessionRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icmp_echo_gets_a_local_pong_only_for_carried_families() {
+        fn echo(
+            src: IpAddr,
+            dst: IpAddr,
+            icmp_type: u8,
+        ) -> (Vec<u8>, packet::IcmpMeta) {
+            let v6 = src.is_ipv6();
+            let hdr = if v6 { 40 } else { 20 };
+            let mut pkt = vec![0u8; hdr + 8 + 8];
+            pkt[0] = if v6 { 0x60 } else { 0x45 };
+            if v6 {
+                pkt[6] = 58;
+                let (IpAddr::V6(s6), IpAddr::V6(d6)) = (src, dst) else {
+                    panic!("family mismatch")
+                };
+                pkt[8..24].copy_from_slice(&s6.octets());
+                pkt[24..40].copy_from_slice(&d6.octets());
+            } else {
+                pkt[9] = 1;
+                let (IpAddr::V4(s4), IpAddr::V4(d4)) = (src, dst) else {
+                    panic!("family mismatch")
+                };
+                pkt[12..16].copy_from_slice(&s4.octets());
+                pkt[16..20].copy_from_slice(&d4.octets());
+            }
+            pkt[hdr] = icmp_type;
+            pkt[hdr + 6..hdr + 8].copy_from_slice(&42u16.to_be_bytes());
+            let meta = packet::IcmpMeta {
+                src_ip: src,
+                dst_ip: dst,
+                l4_offset: hdr,
+                total_len: pkt.len(),
+            };
+            (pkt, meta)
+        }
+
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let v4_dst = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        let v6: IpAddr = "fdfe:dcba:9876::2".parse().unwrap();
+        let v6_dst: IpAddr = "2606:4700::1111".parse().unwrap();
+
+        let dual = TunAddrs {
+            v4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            v6: Some("fdfe:dcba:9876::1".parse().unwrap()),
+        };
+        let (pkt, meta) = echo(v4, v4_dst, 8);
+        let pong = icmp_reply(&pkt, &meta, &dual).expect("v4 echo answered");
+        assert_eq!((pong[20], pong[12]), (0, 8), "v4 echo reply from 8.8.8.8");
+        let (pkt, meta) = echo(v6, v6_dst, 128);
+        let pong = icmp_reply(&pkt, &meta, &dual).expect("v6 echo answered");
+        assert_eq!((pong[40], pong[8]), (129, 0x26), "v6 echo reply");
+
+        // v4-only tunnel: the v6 leak-guard capture is refused, not faked.
+        let v4_only = TunAddrs { v6: None, ..dual };
+        let (pkt, meta) = echo(v6, v6_dst, 128);
+        let reply = icmp_reply(&pkt, &meta, &v4_only).expect("v6 refused");
+        assert_eq!(reply[40], 1, "v6 no-route, not a pong");
+
+        // v6-primary tunnel: the v4 guard capture likewise.
+        let v6_only = TunAddrs { v4: None, ..dual };
+        let (pkt, meta) = echo(v4, v4_dst, 8);
+        let reply = icmp_reply(&pkt, &meta, &v6_only).expect("v4 refused");
+        assert_eq!(reply[20], 3, "v4 net-unreachable, not a pong");
+
+        // Multicast and link-local destinations, and non-echo types, stay
+        // silent exactly as before.
+        let (pkt, meta) = echo(v4, IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 8);
+        assert!(icmp_reply(&pkt, &meta, &dual).is_none());
+        let (pkt, meta) = echo(v4_dst, v4, 0);
+        assert!(icmp_reply(&pkt, &meta, &dual).is_none(), "a reply is not answered");
+        let (pkt, meta) = echo(v4, v4_dst, 3);
+        assert!(icmp_reply(&pkt, &meta, &dual).is_none(), "unreachable is not answered");
+    }
 
     #[test]
     fn tun_addrs_recognize_local_addresses_per_family() {
