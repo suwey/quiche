@@ -91,6 +91,76 @@ impl ConnectionHook for FingerprintHook {
     }
 }
 
+pub fn quic_connection_hook(
+    fp: bool, ech_config: Option<String>, ech: bool, insecure: bool,
+    trust: Option<&crate::certpin::TrustConfig>, server_name: &str,
+) -> Option<Arc<dyn ConnectionHook + Send + Sync + 'static>> {
+    let inner = FingerprintHook::into_arc_option(fp, ech_config, ech);
+    let trust = if insecure { None } else { trust.cloned() };
+    let ip_literal = server_name.parse::<std::net::IpAddr>().is_ok();
+    if inner.is_none() && trust.is_none() && (insecure || !ip_literal) {
+        return None;
+    }
+    Some(Arc::new(QuicTlsHook {
+        inner,
+        insecure,
+        trust,
+        server_name: server_name.to_string(),
+    }))
+}
+
+struct QuicTlsHook {
+    inner: Option<Arc<dyn ConnectionHook + Send + Sync>>,
+    insecure: bool,
+    trust: Option<crate::certpin::TrustConfig>,
+    server_name: String,
+}
+
+impl ConnectionHook for QuicTlsHook {
+    fn create_custom_ssl_context_builder(
+        &self, settings: Option<TlsCertificatePaths<'_>>,
+    ) -> Option<SslContextBuilder> {
+        let mut builder = self
+            .inner
+            .as_ref()
+            .and_then(|hook| hook.create_custom_ssl_context_builder(settings))
+            .unwrap_or_else(|| {
+                SslContextBuilder::new(boring::ssl::SslMethod::tls())
+                    .expect("failed to create SslContextBuilder")
+            });
+        if self.insecure {
+            builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        } else {
+            builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+            if let Err(e) = builder.set_default_verify_paths() {
+                log::debug!("failed to load default QUIC trust roots: {e}");
+            }
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            crate::outbound::common::load_platform_system_roots(&mut builder);
+            if let Some(trust) = &self.trust {
+                crate::certpin::apply_to_builder(
+                    &mut builder,
+                    &self.server_name,
+                    trust,
+                )
+                .expect("failed to apply QUIC certificate trust");
+            }
+        }
+        Some(builder)
+    }
+
+    fn configure_ssl(&self, ssl: &mut SslRef) {
+        if let Some(inner) = &self.inner {
+            inner.configure_ssl(ssl);
+        }
+        if !self.insecure
+            && let Ok(ip) = self.server_name.parse::<std::net::IpAddr>()
+        {
+            let _ = ssl.param_mut().set_ip(ip);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Outbound HTTP User-Agent library
 // ---------------------------------------------------------------------------

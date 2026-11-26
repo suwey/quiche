@@ -35,6 +35,8 @@
 #     bundle (anywhere-v<version>-ui.tgz) is packed with every --pack run.
 #   --apk builds the gradle release APK and limits the run to android; without
 #     --pack the APK stays in the gradle output dir.
+#   Android always builds both the JNI `cdylib` and the native `anywhere`
+#     executable, so `--pack` can produce a fresh android-arm64.tgz as well.
 #   --all keeps every platform in scope and additionally builds the APK, so it
 #     needs JAVA_HOME + Android SDK (build_on_mac.sh --all without them stops).
 #   Platform arguments are positional and repeatable:
@@ -336,6 +338,8 @@ for target in "${TARGETS[@]}"; do
     if command -v cargo-ndk &>/dev/null; then
         cargo ndk -t "$target" rustc $PROFILE_FLAG -p anywhere --lib \
             --crate-type cdylib
+        cargo ndk -t "$target" rustc $PROFILE_FLAG -p anywhere \
+            --bin anywhere
     else
         # Fallback: manual cargo build with NDK linker
         export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang"
@@ -360,6 +364,13 @@ for target in "${TARGETS[@]}"; do
     mkdir -p "$SO_DST"
     cp "$SO_SRC" "$SO_DST"
     echo "Copied: $SO_SRC → $SO_DST"
+
+    BIN_SRC="$SCRIPT_DIR/../target/$target/$PROFILE_DIR/anywhere"
+    if [[ ! -f "$BIN_SRC" ]]; then
+        echo "ERROR: Android native executable not found: $BIN_SRC"
+        exit 1
+    fi
+    echo "Android native executable: $BIN_SRC"
 done
 
 # ============================================================

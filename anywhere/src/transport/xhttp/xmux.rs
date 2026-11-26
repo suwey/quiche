@@ -16,10 +16,14 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 
 use crate::connection::pool::{PoolLifecycle, PoolLimits};
 use crate::connection::{ConnError, ConnectionManager};
@@ -41,7 +45,12 @@ use super::h2::HttpSendRequest;
 pub(crate) struct PoolEntry {
     send_req: HttpSendRequest,
     /// Protocol-agnostic lifecycle state (counters + TTL).
-    lifecycle: PoolLifecycle,
+    lifecycle: Arc<PoolLifecycle>,
+}
+
+struct AcquiredSendRequest {
+    send_req: HttpSendRequest,
+    pool_slot: Option<Arc<PoolLifecycle>>,
 }
 
 impl PoolEntry {
@@ -77,9 +86,11 @@ pub struct XmuxConnectionManager {
     config: Arc<XhttpConfig>,
     addr: std::net::SocketAddr,
     /// Connection pool.
-    pub(crate) connections: Mutex<Vec<PoolEntry>>,
+    pub(crate) connections: Arc<Mutex<Vec<PoolEntry>>>,
     /// Set to `true` by `shutdown()` to mark the manager as permanently closed.
-    shutdown: Mutex<bool>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    keep_alive_started: AtomicBool,
     /// Max pooled H2 connections (0 = unlimited).
     max_connections: usize,
     /// Pool lifecycle limits (concurrency, reuse, requests, TTL).
@@ -131,8 +142,10 @@ impl XmuxConnectionManager {
         Self {
             config,
             addr,
-            connections: Mutex::new(Vec::new()),
-            shutdown: Mutex::new(false),
+            connections: Arc::new(Mutex::new(Vec::new())),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+            keep_alive_started: AtomicBool::new(false),
             max_connections,
             limits,
             keep_alive_period,
@@ -173,10 +186,11 @@ impl XmuxConnectionManager {
     /// 5. If at `max_connections` limit, create a temporary connection
     ///    (not stored in pool) — this avoids blocking.
     /// 6. On select, increment `running` and decrement `left_usage`.
-    async fn get_or_connect(&self) -> Result<HttpSendRequest, ConnError> {
-        if *self.shutdown.lock() {
+    async fn get_or_connect(&self) -> Result<AcquiredSendRequest, ConnError> {
+        if self.shutdown.load(Ordering::Relaxed) {
             return Err(ConnError::Closed);
         }
+        self.start_keep_alive();
 
         // Check fallback state to determine effective HTTP version
         let effective_version = self.fallback.lock().current();
@@ -212,18 +226,17 @@ impl XmuxConnectionManager {
             });
 
             // 2. Find a reusable entry with available concurrency
-            let mut found: Option<HttpSendRequest> = None;
+            let mut found: Option<AcquiredSendRequest> = None;
             for entry in pool.iter_mut() {
                 if entry.is_reusable(&self.limits) {
-                    // Found a reusable connection
                     entry.lifecycle.acquire_slot();
-
-                    // Clone the H2 SendRequest
                     if let HttpSendRequest::H2(h2_sr) = &entry.send_req {
-                        found = Some(HttpSendRequest::H2(h2_sr.clone()));
+                        found = Some(AcquiredSendRequest {
+                            send_req: HttpSendRequest::H2(h2_sr.clone()),
+                            pool_slot: Some(Arc::clone(&entry.lifecycle)),
+                        });
                         break;
                     }
-                    // H1 cannot be cloned — shouldn't be in pool
                 }
             }
             found
@@ -264,18 +277,21 @@ impl XmuxConnectionManager {
                     ..Default::default()
                 } // H1: single use
             };
-            let lifecycle = PoolLifecycle::new(&limits);
+            let lifecycle = Arc::new(PoolLifecycle::new(&limits));
             lifecycle.acquire_slot(); // The creator holds the first slot
 
             let entry = PoolEntry {
                 send_req: send_req.clone_for_pool(),
-                lifecycle,
+                lifecycle: Arc::clone(&lifecycle),
             };
 
             let mut pool = self.connections.lock();
             pool.push(entry);
 
-            return Ok(send_req);
+            return Ok(AcquiredSendRequest {
+                send_req,
+                pool_slot: Some(lifecycle),
+            });
         }
 
         // Phase 3: At max_connections limit — create a temporary connection
@@ -291,25 +307,7 @@ impl XmuxConnectionManager {
         .await
         .map_err(|e| ConnError::CreateFailed(e.to_string()))?;
 
-        Ok(send_req)
-    }
-
-    /// Release a connection back to the pool (decrement running counter).
-    ///
-    /// In the current design, the session itself is dropped (the SendRequest
-    /// clone is dropped). This method just decrements the running counter
-    /// on the corresponding pool entry.
-    async fn release_handle(&self) {
-        // In a more sophisticated implementation, we'd track which entry
-        // the session came from. For now, decrement the first entry with
-        // running > 0 (the pool is best-effort).
-        let pool = self.connections.lock();
-        for entry in pool.iter() {
-            if entry.lifecycle.running_count() > 0 {
-                entry.lifecycle.release_slot();
-                break;
-            }
-        }
+        Ok(AcquiredSendRequest { send_req, pool_slot: None })
     }
 
     /// Inject a pre-built H2 `SendRequest` into the pool.
@@ -319,28 +317,100 @@ impl XmuxConnectionManager {
     pub fn inject_connection(&self, send_req: super::h2::H2SendRequest) {
         let entry = PoolEntry {
             send_req: HttpSendRequest::H2(send_req),
-            lifecycle: PoolLifecycle::new(&PoolLimits::default()),
+            lifecycle: Arc::new(PoolLifecycle::new(&PoolLimits::default())),
         };
         self.connections.lock().push(entry);
     }
 
-    /// Start a background keep-alive task if configured.
-    ///
-    /// Sends periodic HEAD requests to each pooled connection to prevent
-    /// idle timeouts. The task runs until `shutdown()` is called.
-    #[allow(dead_code)]
-    fn spawn_keep_alive(&self) {
-        if self.keep_alive_period == 0 {
+    fn start_keep_alive(&self) {
+        if self.keep_alive_period == 0
+            || self.keep_alive_started.compare_exchange(
+                false,
+                true,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ).is_err()
+        {
             return;
         }
 
-        let pool_ref: Arc<Mutex<Vec<PoolEntry>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        // We can't directly share `self` across tasks. Instead, we'll
-        // use a weak reference pattern. For now, this is a stub —
-        // the keep-alive task needs the pool to be in an Arc.
-        // This will be properly wired in a future iteration.
-        let _ = pool_ref;
+        let config = Arc::clone(&self.config);
+        let connections = Arc::clone(&self.connections);
+        let shutdown = Arc::clone(&self.shutdown);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        let period = Duration::from_secs(self.keep_alive_period);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(
+                tokio::time::MissedTickBehavior::Delay,
+            );
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_notify.notified() => break,
+                }
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let requests: Vec<HttpSendRequest> = {
+                    let pool = connections.lock();
+                    pool.iter()
+                        .filter_map(|entry| match &entry.send_req {
+                            HttpSendRequest::H2(send_req) => {
+                                Some(HttpSendRequest::H2(send_req.clone()))
+                            },
+                            HttpSendRequest::H1(_) => None,
+                        })
+                        .collect()
+                };
+                let requests = requests.into_iter().map(|mut send_req| {
+                    let config = Arc::clone(&config);
+                    async move {
+                        Self::send_keep_alive(&config, &mut send_req).await;
+                    }
+                });
+                join_all(requests).await;
+            }
+        });
+    }
+
+    async fn send_keep_alive(
+        config: &XhttpConfig, send_req: &mut HttpSendRequest,
+    ) {
+        let (_body_tx, body) = super::h2::make_stream_body(1);
+        let request = match http::Request::builder()
+            .method("HEAD")
+            .uri(&config.path)
+            .header("Host", &config.host)
+            .body(body)
+        {
+            Ok(request) => request,
+            Err(e) => {
+                log::debug!("xhttp: keep-alive request build failed: {e}");
+                return;
+            },
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            send_req.send_request(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                log::debug!(
+                    "xhttp: keep-alive HEAD {} -> {}",
+                    config.path,
+                    response.status()
+                );
+            },
+            Ok(Err(e)) => {
+                log::debug!("xhttp: keep-alive HEAD failed: {e}");
+            },
+            Err(_) => {
+                log::debug!("xhttp: keep-alive HEAD timed out");
+            },
+        }
     }
 
     /// Record that H3 (QUIC) connection failed and switch to H2.
@@ -394,9 +464,18 @@ impl ConnectionManager for XmuxConnectionManager {
     async fn acquire_uplink(
         &self,
     ) -> Result<Box<dyn TransportSession>, ConnError> {
-        let send_req = self.get_or_connect().await?;
-        let session =
-            XhttpSession::from_send_request(self.config.clone(), send_req);
+        let acquired = self.get_or_connect().await?;
+        let session = match acquired.pool_slot {
+            Some(pool_slot) => XhttpSession::from_pooled_send_request(
+                self.config.clone(),
+                acquired.send_req,
+                pool_slot,
+            ),
+            None => XhttpSession::from_send_request(
+                self.config.clone(),
+                acquired.send_req,
+            ),
+        };
         Ok(Box::new(session))
     }
 
@@ -408,13 +487,12 @@ impl ConnectionManager for XmuxConnectionManager {
         self.acquire_uplink().await
     }
 
-    async fn release(&self, _session: Box<dyn TransportSession>) {
-        // Decrement the running counter on the corresponding pool entry.
-        self.release_handle().await;
+    async fn release(&self, session: Box<dyn TransportSession>) {
+        drop(session);
     }
 
     fn is_healthy(&self) -> bool {
-        if *self.shutdown.lock() {
+        if self.shutdown.load(Ordering::Relaxed) {
             return false;
         }
         let pool = self.connections.lock();
@@ -429,9 +507,9 @@ impl ConnectionManager for XmuxConnectionManager {
     }
 
     async fn shutdown(&self) {
-        *self.shutdown.lock() = true;
-        let mut pool = self.connections.lock();
-        pool.clear(); // Drop all entries -> GoAway
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown_notify.notify_waiters();
+        self.connections.lock().clear();
     }
 }
 
@@ -445,13 +523,14 @@ mod tests {
     use crate::obfuscation::range::Range;
     use crate::transport::xhttp::config::{XhttpConfig, XmuxConfig};
     use crate::transport::xhttp::h2::H2SendRequest;
+    use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper::body::Incoming;
     use hyper::server::conn::http2;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn start_echo_server() -> std::net::SocketAddr {
         let listener =
@@ -790,7 +869,9 @@ mod tests {
         // Manually set the unreusable_at to the past
         {
             let mut pool = mgr.connections.lock();
-            pool[0].lifecycle.unreusable_at = Some(std::time::Instant::now()); // Expired
+            Arc::get_mut(&mut pool[0].lifecycle)
+                .unwrap()
+                .unreusable_at = Some(std::time::Instant::now()); // Expired
         }
 
         // Next acquire should find the entry expired and clean it up.
@@ -847,23 +928,125 @@ mod tests {
         let mgr = XmuxConnectionManager::new(config, &Default::default(), addr);
         inject_connection(&mgr, send_req);
 
-        let _session = mgr.acquire_uplink().await.unwrap();
+        let session = mgr.acquire_uplink().await.unwrap();
 
         let pool = mgr.connections.lock();
         assert_eq!(pool[0].lifecycle.running_count(), 1);
         drop(pool);
 
-        // Release: drop the session, then call release_handle to decrement running.
-        // The release() method on ConnectionManager takes Box<dyn TransportSession>,
-        // but we can test the internal release_handle directly.
-        mgr.release_handle().await;
+        drop(session);
 
         let pool = mgr.connections.lock();
         assert_eq!(
             pool[0].lifecycle.running_count(),
             0,
-            "running should be 0 after release"
+            "running should be 0 after session drop"
         );
+    }
+
+    #[tokio::test]
+    async fn xmux_close_releases_running_once() {
+        let addr = start_echo_server().await;
+        let config = Arc::new(XhttpConfig {
+            host: "localhost".to_string(),
+            ..Default::default()
+        });
+        let mgr = XmuxConnectionManager::new(config, &Default::default(), addr);
+        inject_connection(&mgr, connect_plain_h2(addr).await);
+
+        let mut session = mgr.acquire_uplink().await.unwrap();
+        session.close().await.unwrap();
+        drop(session);
+
+        let pool = mgr.connections.lock();
+        assert_eq!(pool[0].lifecycle.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn xmux_drop_releases_own_entry() {
+        let addr = start_echo_server().await;
+        let config = Arc::new(XhttpConfig {
+            host: "localhost".to_string(),
+            ..Default::default()
+        });
+        let xmux_cfg = XmuxConfig {
+            max_concurrency: Some(Range::new(1, 1)),
+            ..Default::default()
+        };
+        let mgr = XmuxConnectionManager::new(config, &xmux_cfg, addr);
+        inject_connection(&mgr, connect_plain_h2(addr).await);
+        inject_connection(&mgr, connect_plain_h2(addr).await);
+
+        let session1 = mgr.acquire_uplink().await.unwrap();
+        let session2 = mgr.acquire_uplink().await.unwrap();
+        drop(session2);
+
+        let pool = mgr.connections.lock();
+        assert_eq!(pool[0].lifecycle.running_count(), 1);
+        assert_eq!(pool[1].lifecycle.running_count(), 0);
+        drop(pool);
+
+        drop(session1);
+        let pool = mgr.connections.lock();
+        assert_eq!(pool[0].lifecycle.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn xmux_keep_alive_sends_head() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let heads = Arc::new(AtomicUsize::new(0));
+        let heads_for_server = Arc::clone(&heads);
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                let heads = Arc::clone(&heads_for_server);
+                let io = TokioIo::new(tcp);
+                let exec = TokioExecutor::new();
+                let _ = http2::Builder::new(exec)
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let heads = Arc::clone(&heads);
+                            async move {
+                                if req.method() == "HEAD" {
+                                    heads.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let config = Arc::new(XhttpConfig {
+            host: "localhost".to_string(),
+            path: "/xhttp".to_string(),
+            ..Default::default()
+        });
+        let xmux_cfg = XmuxConfig {
+            keep_alive_period: 1,
+            ..Default::default()
+        };
+        let mgr = XmuxConnectionManager::new(config, &xmux_cfg, addr);
+        inject_connection(&mgr, connect_plain_h2(addr).await);
+        let session = mgr.acquire_uplink().await.unwrap();
+        drop(session);
+
+        for _ in 0..40 {
+            if heads.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(heads.load(Ordering::Relaxed) > 0, "keep-alive HEAD was not sent");
+        mgr.shutdown().await;
     }
     #[tokio::test]
     async fn stream_one_h2_post_has_no_transfer_encoding() {

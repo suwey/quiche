@@ -12,10 +12,9 @@
 //!   form). With pins set, a handshake requires chain validation to pass
 //!   AND the leaf to match one of the pins.
 //!
-//! Covered paths: boring (vless/mless ws, anytls) and rustls (xhttp h2).
+//! Covered paths: boring (vless/mless ws, anytls, quic) and rustls (xhttp h2).
 //! REALITY does its own authentication — the config validator rejects the
-//! combination. QUIC/H3 (tokio-quiche) has no per-config verify hook yet;
-//! callers warn when pins are configured on an h3 transport.
+//! combination. QUIC/H3 uses the boring trust path through a connection hook.
 //!
 //! Session resumption caveat: a resumed session skips certificate
 //! verification entirely (no cert flight), so the tlsresume cache key
@@ -249,7 +248,11 @@ fn verify_chain_and_pins(
     for cert in anchors {
         builder.add_cert(cert.clone()).map_err(|_| fail())?;
     }
-    builder.verify_param_mut().set_host(sni).map_err(|_| fail())?;
+    if let Ok(ip) = sni.parse::<std::net::IpAddr>() {
+        builder.verify_param_mut().set_ip(ip).map_err(|_| fail())?;
+    } else {
+        builder.verify_param_mut().set_host(sni).map_err(|_| fail())?;
+    }
     let store = builder.build();
 
     let mut intermediates = Stack::new().map_err(|_| fail())?;

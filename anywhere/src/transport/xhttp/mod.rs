@@ -29,6 +29,7 @@ use http_body::Frame;
 use http_body_util::BodyExt;
 use tokio::sync::mpsc;
 
+use crate::connection::pool::PoolLifecycle;
 use crate::connection::reconnect::ReconnectPolicy;
 use crate::obfuscation::{ObfContext, ObfuscationChain};
 use crate::transport::{DownlinkReader, TransportSession, UplinkWriter};
@@ -111,6 +112,8 @@ pub struct XhttpSession {
 
     /// Session metadata placement config.
     placement: PlacementConfig,
+    /// Pool lease released when this session closes or drops.
+    pool_slot: Option<Arc<PoolLifecycle>>,
 }
 
 impl XhttpSession {
@@ -139,7 +142,17 @@ impl XhttpSession {
             padding,
             placement,
             h1,
+            pool_slot: None,
         }
+    }
+
+    pub(crate) fn from_pooled_send_request(
+        config: Arc<XhttpConfig>, send_req: HttpSendRequest,
+        pool_slot: Arc<PoolLifecycle>,
+    ) -> Self {
+        let mut session = Self::from_send_request(config, send_req);
+        session.pool_slot = Some(pool_slot);
+        session
     }
 
     /// Connect to the server and create a session (production path).
@@ -184,6 +197,7 @@ impl XhttpSession {
                             padding,
                             placement,
                             h1: false,
+                            pool_slot: None,
                         })
                     },
                     Err(e) => {
@@ -263,7 +277,17 @@ impl XhttpSession {
         session.downlink_send_req = downlink_send_req;
         Ok(session)
     }
+}
 
+impl Drop for XhttpSession {
+    fn drop(&mut self) {
+        if let Some(slot) = self.pool_slot.take() {
+            slot.release_slot();
+        }
+    }
+}
+
+impl XhttpSession {
     /// Build an HTTP request with the given method, optional seq, and body.
     fn build_request(
         &self, method: &str, seq: Option<u64>, body: ReqBody,
@@ -523,6 +547,9 @@ impl TransportSession for XhttpSession {
         self.send_req.take();
         self.downlink_send_req.take();
         self.response_rx = None;
+        if let Some(slot) = self.pool_slot.take() {
+            slot.release_slot();
+        }
         Ok(())
     }
 

@@ -14,17 +14,54 @@ use bytes::Bytes;
 use std::future::poll_fn;
 
 use tokio_quiche::http3::driver::{
-    ClientH3Event, ClientRequestSender, H3Event, InboundFrame,
+    ClientH3Controller, ClientH3Event, ClientRequestSender, H3Event, InboundFrame,
     InboundFrameStream, NewClientRequest, OutboundFrame, OutboundFrameSender,
 };
+use tokio_quiche::http3::settings::Http3Settings;
 use tokio_quiche::quic::QuicConnection;
+use tokio_quiche::quic::connect_with_config;
+use tokio_quiche::ClientH3Driver;
+use tokio_quiche::ConnectionParams;
+use tokio_quiche::settings::Hooks;
+use tokio_quiche::settings::QuicSettings;
+use tokio_quiche::socket::Socket;
 
 use crate::connection::pool::{PoolLifecycle, PoolLimits};
+use crate::fingerprint::quic_connection_hook;
 use crate::transport::{DownlinkReader, TransportSession, UplinkWriter};
 
 use super::config::XhttpConfig;
 use super::padding::XPaddingMiddleware;
 use super::placement::PlacementConfig;
+
+async fn connect_quic(
+    udp_socket: tokio::net::UdpSocket, config: &XhttpConfig,
+) -> io::Result<(QuicConnection, ClientH3Controller)> {
+    let mut settings = QuicSettings::default();
+    settings.max_idle_timeout = Some(Duration::from_secs(30));
+    settings.verify_peer = !config.insecure;
+    let hooks = Hooks {
+        connection_hook: quic_connection_hook(
+            false,
+            None,
+            false,
+            config.insecure,
+            config.trust.as_deref(),
+            &config.host,
+        ),
+    };
+    let params = ConnectionParams::new_client(settings, None, hooks);
+    let host = (!config.host.parse::<std::net::IpAddr>().is_ok())
+        .then_some(config.host.as_str());
+    let (driver, controller) = ClientH3Driver::new(Http3Settings::default());
+    let socket: Socket<_, _> = udp_socket.try_into()?;
+    let conn = connect_with_config(socket, host, &params, driver)
+        .await
+        .map_err(|e| {
+            io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string())
+        })?;
+    Ok((conn, controller))
+}
 
 // ---------------------------------------------------------------------------
 // H3Session
@@ -71,14 +108,7 @@ impl H3Session {
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
 
         let (quic_conn, mut h3_controller) =
-            tokio_quiche::quic::connect(udp_socket, Some(&config.host))
-                .await
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        e.to_string(),
-                    )
-                })?;
+            connect_quic(udp_socket, &config).await?;
 
         let event_receiver = h3_controller.take_event_receiver();
 
@@ -543,14 +573,7 @@ impl H3ConnectionManager {
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
 
         let (quic_conn, mut h3_controller) =
-            tokio_quiche::quic::connect(udp_socket, Some(&self.config.host))
-                .await
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        e.to_string(),
-                    )
-                })?;
+            connect_quic(udp_socket, &self.config).await?;
 
         let request_sender = h3_controller.request_sender();
         let mut event_receiver = h3_controller.take_event_receiver();
@@ -675,5 +698,169 @@ impl ConnectionManager for H3ConnectionManager {
     async fn shutdown(&self) {
         *self.shutdown.lock() = true;
         self.connections.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use tokio::net::UdpSocket;
+    use tokio_quiche::ServerH3Driver;
+    use tokio_quiche::listen;
+    use tokio_quiche::metrics::DefaultMetrics;
+    use tokio_quiche::settings::{CertificateKind, TlsCertificatePaths};
+
+    async fn start_test_server() -> (
+        std::net::SocketAddr,
+        String,
+        tokio::task::JoinHandle<()>,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "anywhere-h3-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let out = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-keyout", key.to_str().unwrap(),
+                "-out", cert.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let settings = QuicSettings::default();
+        let mut listeners = listen(
+            [socket],
+            ConnectionParams::new_server(
+                settings,
+                TlsCertificatePaths {
+                    cert: cert.to_str().unwrap(),
+                    private_key: key.to_str().unwrap(),
+                    kind: CertificateKind::X509,
+                },
+                Hooks::default(),
+            ),
+            DefaultMetrics,
+        )
+        .unwrap();
+        let mut incoming = listeners.remove(0);
+        let task = tokio::spawn(async move {
+            while let Some(Ok(conn)) = incoming.next().await {
+                let (driver, mut controller) =
+                    ServerH3Driver::new(Http3Settings::default());
+                conn.start(driver);
+                let mut events = controller.take_event_receiver();
+                tokio::spawn(async move {
+                    while events.recv().await.is_some() {}
+                });
+            }
+        });
+        (addr, std::fs::read_to_string(cert).unwrap(), task, dir)
+    }
+
+    async fn attempt(
+        addr: std::net::SocketAddr, config: XhttpConfig,
+    ) -> bool {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), connect_quic(socket, &config))
+            .await
+            .is_ok_and(|result| result.is_ok())
+    }
+
+    #[tokio::test]
+    async fn h3_peer_authentication_modes() {
+        let (addr, pem, server, dir) = start_test_server().await;
+        let cert = boring::x509::X509::stack_from_pem(pem.as_bytes())
+            .unwrap()
+            .remove(0);
+        let der = cert.to_der().unwrap();
+        let digest: [u8; 32] = Sha256::digest(&der).into();
+        let pin = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let wrong_pin = "00".repeat(32);
+
+        let base = XhttpConfig {
+            host: "localhost".to_string(),
+            port: addr.port(),
+            ..Default::default()
+        };
+        assert!(!attempt(addr, base.clone()).await, "self-signed must fail by default");
+
+        let insecure = XhttpConfig { insecure: true, ..base.clone() };
+        assert!(attempt(addr, insecure).await, "insecure must accept self-signed");
+
+        let anchor = crate::certpin::TrustConfig::from_config(Some(&pem), None)
+            .unwrap()
+            .unwrap();
+        let trusted = XhttpConfig {
+            trust: Some(Arc::new(anchor)),
+            ..base.clone()
+        };
+        assert!(attempt(addr, trusted).await, "extra CA must trust self-signed");
+
+        let pinned = crate::certpin::TrustConfig::from_config(
+            Some(&pem),
+            Some(&[pin.clone()]),
+        )
+        .unwrap()
+        .unwrap();
+        let pinned = XhttpConfig {
+            trust: Some(Arc::new(pinned)),
+            ..base.clone()
+        };
+        assert!(attempt(addr, pinned).await, "matching pin must succeed");
+
+        let wrong = crate::certpin::TrustConfig::from_config(
+            Some(&pem),
+            Some(&[wrong_pin]),
+        )
+        .unwrap()
+        .unwrap();
+        let wrong = XhttpConfig {
+            trust: Some(Arc::new(wrong)),
+            ..base.clone()
+        };
+        assert!(!attempt(addr, wrong).await, "wrong pin must fail");
+
+        let ip_anchor = crate::certpin::TrustConfig::from_config(Some(&pem), None)
+            .unwrap()
+            .unwrap();
+        let ip = XhttpConfig {
+            host: "127.0.0.1".to_string(),
+            trust: Some(Arc::new(ip_anchor)),
+            ..base.clone()
+        };
+        assert!(attempt(addr, ip).await, "IP SAN verification must succeed");
+
+        let ip_pinned = crate::certpin::TrustConfig::from_config(
+            Some(&pem),
+            Some(&[pin]),
+        )
+        .unwrap()
+        .unwrap();
+        let ip_pinned = XhttpConfig {
+            host: "127.0.0.1".to_string(),
+            trust: Some(Arc::new(ip_pinned)),
+            ..base
+        };
+        assert!(attempt(addr, ip_pinned).await, "IP SAN with pin must succeed");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

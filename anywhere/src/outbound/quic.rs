@@ -20,7 +20,8 @@ use tokio_quiche::quic::connect_with_config;
 use tokio_quiche::settings::Hooks;
 use tokio_quiche::settings::QuicSettings;
 
-use crate::fingerprint::FingerprintHook;
+use crate::certpin::TrustConfig;
+use crate::fingerprint::quic_connection_hook;
 use tokio_quiche::ClientH3Driver;
 use tokio_quiche::ConnectionParams;
 use tokio_quiche::socket::Socket;
@@ -76,6 +77,10 @@ pub struct QuicOutboundClient {
     ech_config: Option<String>,
     /// Offer a GREASE ECH extension when no real config is published.
     ech: bool,
+    /// Extra CA anchors and leaf pins for reconnects.
+    trust: Option<Arc<TrustConfig>>,
+    /// Skip peer certificate verification when explicitly configured.
+    insecure: bool,
 }
 
 impl QuicOutboundClient {
@@ -90,6 +95,17 @@ impl QuicOutboundClient {
             .as_ref()
             .ok_or("quic outbound missing server")?;
         let password = config.password.clone().unwrap_or_default();
+        let trust = TrustConfig::from_config(
+            config.certificate.as_deref(),
+            config.certificate_pin.as_deref(),
+        )
+        .map_err(|e| format!("quic: {e}"))?
+        .map(Arc::new);
+        if trust.is_some() && config.insecure {
+            log::warn!(
+                "quic: certificate/certificate_pin ignored (insecure = true)"
+            );
+        }
 
         // Parse server address (supports hostname:port and ip:port).
         let server_addr: std::net::SocketAddr =
@@ -99,7 +115,15 @@ impl QuicOutboundClient {
                     .next()
                     .expect("no address found")
             });
-        let server_host = server.split(':').next().unwrap_or(server);
+        let server_host = if let Some(rest) = server.strip_prefix('[') {
+            rest.split_once(']').map(|(host, _)| host).unwrap_or(rest)
+        } else if server.matches(':').count() == 1 {
+            server.rsplit_once(':').map(|(host, _)| host).unwrap_or(server)
+        } else {
+            server
+        };
+        let quic_host = (!server_host.parse::<std::net::IpAddr>().is_ok())
+            .then_some(server_host);
 
         // Bind a local UDP socket and connect to the remote server.
         let bind_addr = match server_addr {
@@ -112,7 +136,7 @@ impl QuicOutboundClient {
         // Configure QUIC settings.
         let mut quic_settings = QuicSettings::default();
         quic_settings.max_idle_timeout = Some(Duration::from_secs(30));
-        quic_settings.verify_peer = false;
+        quic_settings.verify_peer = !config.insecure;
 
         // Create the H3 driver pair (driver + controller).
         let (h3_driver, mut controller) =
@@ -123,16 +147,19 @@ impl QuicOutboundClient {
 
         // Connect and start the QUIC + H3 I/O loop in the background.
         let hooks = Hooks {
-            connection_hook: FingerprintHook::into_arc_option(
+            connection_hook: quic_connection_hook(
                 config.fp,
                 config.ech_config.clone(),
                 config.ech,
+                config.insecure,
+                trust.as_deref(),
+                server_host,
             ),
         };
         let params = ConnectionParams::new_client(quic_settings, None, hooks);
         let _quic_conn = connect_with_config(
             quic_socket,
-            Some(server_host),
+            quic_host,
             &params,
             h3_driver,
         )
@@ -164,6 +191,8 @@ impl QuicOutboundClient {
             fp: config.fp,
             ech_config: config.ech_config.clone(),
             ech: config.ech,
+            trust,
+            insecure: config.insecure,
         })
     }
 
@@ -253,20 +282,25 @@ impl QuicOutboundClient {
 
         let mut quic_settings = QuicSettings::default();
         quic_settings.max_idle_timeout = Some(Duration::from_secs(30));
-        quic_settings.verify_peer = false;
+        quic_settings.verify_peer = !self.insecure;
 
         let hooks = Hooks {
-            connection_hook: FingerprintHook::into_arc_option(
+            connection_hook: quic_connection_hook(
                 self.fp,
                 self.ech_config.clone(),
                 self.ech,
+                self.insecure,
+                self.trust.as_deref(),
+                &self.server_host,
             ),
         };
         let params = ConnectionParams::new_client(quic_settings, None, hooks);
         let quic_socket: Socket<_, _> = socket.try_into()?;
+        let quic_host = (!self.server_host.parse::<std::net::IpAddr>().is_ok())
+            .then_some(self.server_host.as_str());
         let _quic_conn = connect_with_config(
             quic_socket,
-            Some(&self.server_host),
+            quic_host,
             &params,
             h3_driver,
         )

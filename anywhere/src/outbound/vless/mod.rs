@@ -653,15 +653,6 @@ impl VlessOutboundClient {
                         xhttp_config.host
                     );
                 }
-                if trust.as_ref().is_some_and(|t| t.has_pins())
-                    && xhttp_config.http_version
-                        == crate::transport::xhttp::config::HttpVersionPref::Http3
-                {
-                    log::warn!(
-                        "vless: certificate_pin has no effect on the xhttp \
-                         h3 transport yet (h2 only)"
-                    );
-                }
                 let xhttp_config = Arc::new(xhttp_config);
                 use crate::connection::ConnectionManager;
                 use crate::transport::xhttp::config::XmuxConfig;

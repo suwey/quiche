@@ -248,14 +248,6 @@ impl MlessOutboundClient {
                     }
                     xhttp_config.insecure = cfg.insecure;
                     xhttp_config.trust = trust.clone();
-                    if trust.as_ref().is_some_and(|t| t.has_pins())
-                        && xhttp_config.http_version == HttpVersionPref::Http3
-                    {
-                        log::warn!(
-                            "mless: certificate_pin has no effect on the \
-                             xhttp h3 transport yet (h2 only)"
-                        );
-                    }
                     // mless requires a bidirectional streaming transport (uplink POST
                     // body + downlink response body). Force stream-one regardless of
                     // the user's mode setting, since packet-up/stream-up would break
