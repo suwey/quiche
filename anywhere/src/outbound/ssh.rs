@@ -1059,6 +1059,15 @@ mod tests {
             xdns_extra_poll: 0,
             xicmp_dgram: false,
             xicmp_ips: Vec::new(),
+            punch_token: None,
+            device: None,
+            peer_device: None,
+            signal_url: None,
+            stun_servers: None,
+            candidates: None,
+            punch_timeout_secs: None,
+            fallback: None,
+            exclude_ifaces: None,
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1103,6 +1112,15 @@ mod tests {
             xdns_extra_poll: 0,
             xicmp_dgram: false,
             xicmp_ips: Vec::new(),
+            punch_token: None,
+            device: None,
+            peer_device: None,
+            signal_url: None,
+            stun_servers: None,
+            candidates: None,
+            punch_timeout_secs: None,
+            fallback: None,
+            exclude_ifaces: None,
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1147,6 +1165,15 @@ mod tests {
             xdns_extra_poll: 0,
             xicmp_dgram: false,
             xicmp_ips: Vec::new(),
+            punch_token: None,
+            device: None,
+            peer_device: None,
+            signal_url: None,
+            stun_servers: None,
+            candidates: None,
+            punch_timeout_secs: None,
+            fallback: None,
+            exclude_ifaces: None,
         };
         // from_config does NOT fail on spawn failure or port timeout — it
         // logs a warning and returns the client.

@@ -6,6 +6,12 @@ keep_vars = true
 # 源码图的 sourcesContent 带 scrub 前的源码与注释，明文齐全；只上传 index.js。
 upload_source_maps = false
 
+# p2p 打洞信令（anywhere/src/p2p/signal.rs）的引导 punch token：
+# PUNCH_TOKENS，逗号分隔的 secret 清单，走 dashboard / `wrangler secret put`
+# 配置（本地 dev 放 .dev.vars，已 gitignore）。admin 可通过
+# POST admin/punch/tokens 追加 token，持久化在 DO KV 的 punch:tokens 键里；
+# env 引导 token 只作兜底，不在接口里回显完整值。
+
 [[durable_objects.bindings]]
 name = "HERMES_AGENT_DISPATCHER"
 class_name = "HermesAgentDispatcher"

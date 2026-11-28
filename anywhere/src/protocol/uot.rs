@@ -232,6 +232,66 @@ pub fn encode_request(
     Ok(buf)
 }
 
+/// Read the request frame ([`encode_request`]) from a freshly opened UoT
+/// stream and return the initial destination.
+///
+/// Shared by every inbound that receives UoT streams via the
+/// [`UOT_MAGIC_ADDRESS`] convention: the anytls server half (TCP streams
+/// dialled to the magic address) and the QUIC server half (H3 CONNECT to
+/// the magic authority). Generic over the stream so all of them reuse one
+/// parser instead of drifting apart byte-by-byte.
+///
+/// Reads one byte at a time so no byte past the frame is consumed — the
+/// stream continues with associate-mode datagrams afterwards.
+pub async fn read_uot_request<S: StreamRelay>(
+    stream: &mut S,
+) -> io::Result<Destination> {
+    // Request: [isConnect:u8][ATYP:u8][addr...][port:u16]
+    let mut is_connect_buf = [0u8; 1];
+    stream.read(&mut is_connect_buf).await?;
+    let _is_connect = is_connect_buf[0] != 0;
+
+    let mut atyp_buf = [0u8; 1];
+    stream.read(&mut atyp_buf).await?;
+    let atyp = atyp_buf[0];
+
+    let address = match atyp {
+        SOCKS_ATYP_IPV4 => {
+            let mut octets = [0u8; 4];
+            stream.read(&mut octets).await?;
+            Address::Ipv4(octets)
+        },
+        SOCKS_ATYP_IPV6 => {
+            let mut octets = [0u8; 16];
+            stream.read(&mut octets).await?;
+            Address::Ipv6(octets)
+        },
+        SOCKS_ATYP_DOMAIN => {
+            let mut len_buf = [0u8; 1];
+            stream.read(&mut len_buf).await?;
+            let dlen = len_buf[0] as usize;
+            let mut domain = vec![0u8; dlen];
+            stream.read(&mut domain).await?;
+            let s = std::str::from_utf8(&domain).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "uot bad domain utf8")
+            })?;
+            Address::Domain(s.to_string())
+        },
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("uot request bad ATYP {other:#04x}"),
+            ));
+        },
+    };
+
+    let mut port_buf = [0u8; 2];
+    stream.read(&mut port_buf).await?;
+    let port = u16::from_be_bytes(port_buf);
+
+    Ok(Destination::new(address, port))
+}
+
 // ========== UotPacketRelay ==========
 
 /// `PacketRelay` over a byte stream (`StreamRelay`) running UoT v2 in

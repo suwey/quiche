@@ -1,0 +1,71 @@
+# anywhere P2P hub（家中 koolshare / 桌面机）示例配置。
+# 手机叶子端配套配置见 p2p-leaf.toml；信令 worker 部署见 deploy/hermes/
+# 与 docs/p2p.md。
+#
+# hub = 被打洞的一方：一个 quic inbound 同时承担三件事——
+#   1. 普通 QUIC/H3 CONNECT 服务（中转路径的落点，回退时仍可用）；
+#   2. [inbounds.p2p_hub] 打洞引擎 hub 侧（phase A：发布候选 + 探测叶子，
+#      在叶子 QUIC Initial 到达前把 NAT/防火墙路径打开）；
+#   3. 打洞成功后，同一 socket 上跑被打穿的 QUIC 数据面。
+# phase A 失败（信令挂了/窗口到期）只是警告，socket 照常交给 listener——
+# 普通 QUIC 客户端不受影响。
+
+# anywhere-auth 密码表（quic inbound 的 CONNECT 鉴权；叶子端 outbound 的
+# password 填这里某一条）。
+[[users]]
+name = "phone"
+password = "change-me-hub-password"
+
+[[inbounds]]
+type = "quic"
+tag = "p2p-hub"
+listen = "[::]:4433"
+# [::] 是单个 UDP socket：Linux/macOS 默认双栈，v4 以 v4-mapped 形式从
+# 同一端口进出；Windows 默认 V6ONLY，v4 侧需把 listen 改成 "0.0.0.0:4433"
+# （quic inbound 只取配置里第一个 quic 段，不能叠两段）。
+cert = "cert.pem"
+key = "key.pem"
+# 自签证书一行生成（leaf 端配 certificate 信任它，或临时 insecure = true）：
+#   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+#     -keyout key.pem -out cert.pem -days 3650 -nodes -subj "/CN=anywhere-hub"
+# 防火墙：v4 需放行入站 UDP 4433（有公网映射/端口转发的家用路由就是这一步）；
+# v6 无需针孔，有状态防火墙由下面的 p2p_hub 探测打开。
+# bypass = true 让监听 socket 走 bind_udp_bypass 绑定（逃出自家 TUN 的
+# 防 DDoS 机制）。当前 runner 在配置 TUN inbound 时会跳过一切 quic
+# inbound（互斥），hub 侧平时用不到它——保持 false；macOS 上无物理
+# 网卡时 bypass bind 会致命失败，listener 不启动。
+bypass = false
+
+[inbounds.p2p_hub]
+# 打洞信令 worker（hermes）地址；有本段 = 启用 hub 打洞引擎。
+signal_url = "https://hermes.example.com"
+# 共享 punch token（hermes 的 Bearer 鉴权；wrangler.toml 的 PUNCH_TOKENS
+# 引导 / admin/punch/tokens 管理，见 docs/p2p.md 部署节）。
+punch_token = "change-me-punch-token"
+# 我方设备 id（信令里的注册键；叶子端 peer_device 要对上）。
+device = "home"
+# 叶子设备 id（hub 侧仅信息展示用——hub 接受 token 下任何 peer）。
+peer_device = "phone"
+# STUN 服务器（v4 反射地址发现；v6 直连不需要）。缺省 = 仅本地候选。
+stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"]
+# 排除的接口名：本机若同时跑 TUN，必须把 TUN 接口名（默认 tun0）加进来，
+# 否则会把指向自家 TUN 的地址当成候选（bypass 机制要防的自 DDoS 形态）。
+# exclude_ifaces = ["tun0"]
+
+# 本机自用 socks（可选）；手机流量走的是上面的 quic inbound。
+[[inbounds]]
+type = "socks5"
+listen = "127.0.0.1:1080"
+
+# hub 的出口：手机流量经打洞路径进来后从这里出去（家庭 LAN 直连）。
+[[outbounds]]
+type = "direct"
+tag = "direct"
+
+[[rules]]
+# LAN/私有网段直连（geoip 私有库；没有 geo 需求时可删掉，默认规则兜底）。
+geo_url = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs"
+outbound = "direct"
+
+[[rules]]
+outbound = "direct"

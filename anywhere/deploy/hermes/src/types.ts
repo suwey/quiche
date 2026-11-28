@@ -15,6 +15,8 @@ export interface Env {
 	uuid?: string;
 	HOST?: string;
 	PATH?: string;
+	/** p2p 打洞信令的引导 punch token（逗号分隔；admin 可在 DO 里追加持久 token）。 */
+	PUNCH_TOKENS?: string;
 	URL?: string;
 	PROXYIP?: string;
 	GO2SOCKS5?: string;
@@ -29,6 +31,10 @@ export interface Env {
 export interface KVAdapter {
 	get(key: string): Promise<string | null>;
 	put(key: string, value: string): Promise<void>;
+	/** 前缀列举（p2p punch 信令按 `punch:reg:<token>:` 扫注册表用）。 */
+	list(prefix: string): Promise<Array<{ key: string; value: string }>>;
+	/** 删除单个键（p2p punch 信令的惰性过期清理用）。 */
+	delete(key: string): Promise<void>;
 }
 
 /** Pages 的 env 对象，透传所有原始环境变量并把 SQL-backed KV 注入为 `KV` 字段。 */

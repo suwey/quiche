@@ -138,66 +138,11 @@ impl StreamRelay for ServerStream {
 
 // ========== UoT (UDP-over-TCP) server-side relay ==========
 
-/// Read the UoT v2 request frame from the stream and return the initial
-/// destination.  Uses SOCKS5 ATYP (0x01/0x03/0x04) per sing's
-/// `protocol.go::WriteRequest`.
-async fn read_uot_request(
-    stream: &mut ServerStream,
-) -> std::io::Result<Destination> {
-    // Request: [isConnect:u8][ATYP:u8][addr...][port:u16]
-    let mut is_connect_buf = [0u8; 1];
-    stream.read(&mut is_connect_buf).await?;
-    let _is_connect = is_connect_buf[0] != 0;
-
-    let mut atyp_buf = [0u8; 1];
-    stream.read(&mut atyp_buf).await?;
-    let atyp = atyp_buf[0];
-
-    let address = match atyp {
-        proto::SOCKS_ATYP_IPV4 => {
-            let mut octets = [0u8; 4];
-            stream.read(&mut octets).await?;
-            Address::Ipv4(octets)
-        },
-        proto::SOCKS_ATYP_IPV6 => {
-            let mut octets = [0u8; 16];
-            stream.read(&mut octets).await?;
-            Address::Ipv6(octets)
-        },
-        proto::SOCKS_ATYP_DOMAIN => {
-            let mut len_buf = [0u8; 1];
-            stream.read(&mut len_buf).await?;
-            let dlen = len_buf[0] as usize;
-            let mut domain = vec![0u8; dlen];
-            stream.read(&mut domain).await?;
-            let s = std::str::from_utf8(&domain).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "uot bad domain utf8",
-                )
-            })?;
-            Address::Domain(s.to_string())
-        },
-        other => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("uot request bad ATYP {other:#04x}"),
-            ));
-        },
-    };
-
-    let mut port_buf = [0u8; 2];
-    stream.read(&mut port_buf).await?;
-    let port = u16::from_be_bytes(port_buf);
-
-    Ok(Destination::new(address, port))
-}
-
 /// Server-side UoT `PacketRelay` wrapping a `ServerStream`.
 ///
 /// Reads associate-mode datagrams from the client stream and writes
 /// associate-mode datagrams back.  The initial UoT request is consumed
-/// during construction via [`read_uot_request`].
+/// during construction via [`proto::read_uot_request`].
 struct UotServerPacketRelay {
     stream: ServerStream,
     read_buf: Vec<u8>,
@@ -773,7 +718,8 @@ async fn handle_server_stream(
         log::debug!("anytls inbound: stream {stream_id} UoT mode from {peer}");
 
         // Read the UoT request to get the initial destination.
-        let initial_dest = read_uot_request(&mut server_stream).await?;
+        let initial_dest =
+            proto::read_uot_request(&mut server_stream).await?;
 
         let relay = UotServerPacketRelay {
             stream: server_stream,

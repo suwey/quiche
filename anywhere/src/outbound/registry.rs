@@ -10,6 +10,7 @@ use crate::outbound::OutboundClient;
 use crate::outbound::anytls::AnyTlsOutboundClient;
 use crate::outbound::direct::DirectOutboundClient;
 use crate::outbound::mless::MlessOutboundClient;
+use crate::outbound::p2p::SharedOutboundLookup;
 use crate::outbound::quic::QuicOutboundClient;
 use crate::outbound::shadowsocks::ShadowsocksOutboundClient;
 use crate::outbound::ssh::SshOutboundClient;
@@ -33,6 +34,17 @@ use crate::relay::StreamRelay;
 ///   that is not defined anywhere
 /// - `urltest_group_cycle` — group children (which may reference other
 ///   urltest/select groups) form a cycle
+/// - `p2p_password_required` — a `p2p` outbound has no `password`
+/// - `p2p_signal_required` — a `p2p` outbound has neither `signal_url`
+///   nor `candidates`
+/// - `p2p_signal_fields_required` — a `p2p` `signal_url` is missing
+///   `punch_token` / `device` / `peer_device`
+/// - `p2p_peer_device_required` — a `p2p` `candidates` list has no
+///   `peer_device`
+/// - `p2p_fallback_not_found` — a `p2p` `fallback` tag is not defined
+/// - `p2p_fallback_not_allowed` — a `p2p` `fallback` tag points at a p2p
+///   outbound (itself or another) — fallback chains are rejected so the
+///   reference graph stays a star
 ///
 /// The UI layer adds transport-level keys around these (`config_parse_error`,
 /// `config_read_error`, `config_write_error`, `no_config_path`,
@@ -168,6 +180,143 @@ impl OutboundRegistry {
         Self::validate_tags(&config.outbounds)?;
         Self::check_urltest_children(&config.outbounds)?;
         Self::check_group_cycles(&config.outbounds)?;
+        Self::check_p2p_refs(&config.outbounds)?;
+        Ok(())
+    }
+
+    /// P2P outbound integrity (the flat p2p fields): the anywhere-auth
+    /// password, a signaling shape (hermes `signal_url` or static
+    /// `candidates` — exactly one is required), its dependent fields, and
+    /// the fallback star-graph rule. Shared verbatim by startup, the web-UI
+    /// save path, and `anywhere -t` like the rest of validate_config_refs.
+    fn check_p2p_refs(
+        outbounds: &[OutboundConfig],
+    ) -> Result<(), ConfigError> {
+        for cfg in outbounds.iter().filter(|o| o.type_ == "p2p") {
+            let tag = Self::tag(cfg).map_err(|e| ConfigError {
+                key: "outbound_missing_tag",
+                detail: format!("outbound without a tag: {e}"),
+            })?;
+            if cfg
+                .password
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return Err(ConfigError {
+                    key: "p2p_password_required",
+                    detail: format!(
+                        "p2p '{tag}': password (anywhere-auth) is required"
+                    ),
+                });
+            }
+
+            let has_signal = cfg
+                .signal_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some();
+            let has_candidates = cfg
+                .candidates
+                .as_ref()
+                .is_some_and(|c| !c.is_empty());
+            if !has_signal && !has_candidates {
+                return Err(ConfigError {
+                    key: "p2p_signal_required",
+                    detail: format!(
+                        "p2p '{tag}': requires signal_url or candidates"
+                    ),
+                });
+            }
+
+            if has_signal {
+                let missing: Vec<&str> = [
+                    (
+                        "punch_token",
+                        cfg.punch_token
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false),
+                    ),
+                    (
+                        "device",
+                        cfg.device
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false),
+                    ),
+                    (
+                        "peer_device",
+                        cfg.peer_device
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false),
+                    ),
+                ]
+                .iter()
+                .filter(|(_, present)| !present)
+                .map(|(name, _)| *name)
+                .collect();
+                if !missing.is_empty() {
+                    return Err(ConfigError {
+                        key: "p2p_signal_fields_required",
+                        detail: format!(
+                            "p2p '{tag}': signal_url requires {}",
+                            missing.join(", ")
+                        ),
+                    });
+                }
+            }
+
+            if has_candidates
+                && cfg
+                    .peer_device
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                return Err(ConfigError {
+                    key: "p2p_peer_device_required",
+                    detail: format!(
+                        "p2p '{tag}': candidates require peer_device"
+                    ),
+                });
+            }
+
+            if let Some(fb) = cfg
+                .fallback
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(target) = outbounds
+                    .iter()
+                    .find(|o| Self::tag(o).ok() == Some(fb))
+                else {
+                    return Err(ConfigError {
+                        key: "p2p_fallback_not_found",
+                        detail: format!(
+                            "p2p '{tag}': fallback '{fb}' not found among \
+                             configured outbound tags"
+                        ),
+                    });
+                };
+                // Self-fallback is covered by the same rule: the target is
+                // a p2p outbound either way.
+                if target.type_ == "p2p" {
+                    return Err(ConfigError {
+                        key: "p2p_fallback_not_allowed",
+                        detail: format!(
+                            "p2p '{tag}': fallback '{fb}' is a p2p outbound — \
+                             fallback chains are not allowed (the graph must \
+                             stay a star)"
+                        ),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -298,10 +447,15 @@ impl OutboundRegistry {
     /// and the deferred retry path ([`DeferredOutboundClient::ensure`]) —
     /// mless pool keepalives register their handles here so both paths get
     /// the same lifecycle.
+    ///
+    /// `fallback_map` is the registry's shared late-bound tag→client slot
+    /// the p2p outbound's `fallback` resolver reads at dial time (set once
+    /// all outbounds exist — see `from_config`).
     async fn construct_outbound(
         cfg: &OutboundConfig, dns_direct: &[String],
         tls_fragment: Option<crate::tlsfragment::FragmentConfig>,
         loop_handles: &std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+        fallback_map: &SharedOutboundLookup,
     ) -> Result<Arc<dyn OutboundClient>, Box<dyn std::error::Error>> {
         let client = match cfg.type_.as_str() {
             "quic" => {
@@ -309,6 +463,18 @@ impl OutboundRegistry {
                 Arc::new(QuicOutboundClient::from_config(vec![&cfg]).await?)
                     as Arc<dyn OutboundClient>
             },
+            // The p2p outbound is deliberately NOT routed through
+            // resolve_outbound_ech: its handshake usually has no hostname
+            // (SNI defaults to the peer's IP), so DNS HTTPS-record ECH
+            // acquisition would be meaningless. Explicit `ech_config` is
+            // still honored by the client itself.
+            "p2p" => Arc::new(
+                crate::outbound::p2p::P2pOutboundClient::from_config(
+                    cfg,
+                    Arc::clone(fallback_map),
+                )
+                .await?,
+            ) as Arc<dyn OutboundClient>,
             "anytls" => {
                 let cfg = Self::resolve_outbound_ech(cfg, dns_direct).await;
                 Arc::new(AnyTlsOutboundClient::from_config(vec![&cfg]).await?)
@@ -418,6 +584,15 @@ impl OutboundRegistry {
             std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
         > = Arc::new(std::sync::Mutex::new(Vec::new()));
 
+        // Late-bound tag→client slot for the p2p `fallback` resolvers. The
+        // map does not exist until every outbound is constructed (and
+        // construction order is user-defined), so p2p clients capture THIS
+        // slot at build time and read it at dial time; it is published
+        // right before the registry is returned, after the urltest group
+        // pass has filled in group clients.
+        let fallback_map: SharedOutboundLookup =
+            Arc::new(std::sync::OnceLock::new());
+
         // Mode-scoped direct upstreams for ECH/HTTPS bootstrap: a v6-primary
         // tunnel must bootstrap via public v6 resolvers (the v4 ones are
         // unreachable from the bypass sockets).
@@ -434,6 +609,7 @@ impl OutboundRegistry {
                 &dns_direct_effective,
                 tls_fragment.clone(),
                 &test_loop_handles,
+                &fallback_map,
             )
             .await
             {
@@ -470,6 +646,7 @@ impl OutboundRegistry {
                     dns_direct_effective.clone(),
                     tls_fragment.clone(),
                     Arc::clone(&test_loop_handles),
+                    Arc::clone(&fallback_map),
                 )) as Arc<dyn OutboundClient>
             });
         }
@@ -628,8 +805,14 @@ impl OutboundRegistry {
             }
         } // end if !clients.contains_key("GLOBAL")
 
+        // Publish the finished tag→client map for the p2p fallback
+        // resolvers. This slot is fresh per from_config call, so set cannot
+        // collide; a stale value would only mean a bug in that guarantee.
+        let clients = Arc::new(clients);
+        let _ = fallback_map.set(Arc::clone(&clients));
+
         Ok(Self {
-            clients: Arc::new(clients),
+            clients,
             urltest_states,
             test_loop_handles: Arc::clone(&test_loop_handles),
         })
@@ -676,6 +859,8 @@ struct DeferredOutboundClient {
     dns_direct: Vec<String>,
     tls_fragment: Option<crate::tlsfragment::FragmentConfig>,
     loop_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    /// Shared late-bound tag→client slot for p2p `fallback` resolvers.
+    fallback_map: SharedOutboundLookup,
     /// Serializes construction retries (DNS/TLS take seconds — a tokio
     /// mutex, so probes don't block the executor while waiting).
     constructing: tokio::sync::Mutex<()>,
@@ -688,13 +873,14 @@ impl DeferredOutboundClient {
         tls_fragment: Option<crate::tlsfragment::FragmentConfig>,
         loop_handles: Arc<
             std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
-        >,
+        >, fallback_map: SharedOutboundLookup,
     ) -> Self {
         Self {
             cfg,
             dns_direct,
             tls_fragment,
             loop_handles,
+            fallback_map,
             constructing: tokio::sync::Mutex::new(()),
             inner: std::sync::RwLock::new(None),
         }
@@ -716,6 +902,7 @@ impl DeferredOutboundClient {
             &self.dns_direct,
             self.tls_fragment.clone(),
             &self.loop_handles,
+            &self.fallback_map,
         )
         .await
         .map_err(|e| {
@@ -806,6 +993,15 @@ mod tests {
             xdns_extra_poll: 0,
             xicmp_dgram: false,
             xicmp_ips: Vec::new(),
+            punch_token: None,
+            device: None,
+            peer_device: None,
+            signal_url: None,
+            stun_servers: None,
+            candidates: None,
+            punch_timeout_secs: None,
+            fallback: None,
+            exclude_ifaces: None,
         }
     }
 
@@ -1077,5 +1273,158 @@ mod tests {
         let err =
             OutboundRegistry::validate_config_refs(&config).unwrap_err();
         assert_eq!(err.key, "urltest_group_cycle");
+    }
+
+    // --- p2p validation keys ---
+
+    fn p2p_config(extra: &str) -> Config {
+        Config::from_string(&format!(
+            "[[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p\"\n\
+             password = \"pw\"\n\
+             candidates = [\"127.0.0.1:9000\"]\n\
+             peer_device = \"hub\"\n\
+             {extra}\n\
+             [[outbounds]]\n\
+             type = \"direct\"\n\
+             tag = \"direct\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn valid_p2p_config_passes() {
+        assert!(OutboundRegistry::validate_config_refs(&p2p_config("")).is_ok());
+    }
+
+    #[test]
+    fn p2p_without_password_is_rejected() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p\"\n\
+             candidates = [\"127.0.0.1:9000\"]\n\
+             peer_device = \"hub\"\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "p2p_password_required", "{err}");
+        assert!(err.to_string().contains("p2p"), "{err}");
+    }
+
+    #[test]
+    fn p2p_without_signal_or_candidates_is_rejected() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p\"\n\
+             password = \"pw\"\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "p2p_signal_required", "{err}");
+    }
+
+    #[test]
+    fn p2p_signal_url_requires_token_device_and_peer_device() {
+        // Each partial drops one of the three required fields (no static
+        // candidates in the config — the hermes shape must be complete).
+        let partials = [
+            "signal_url = \"https://hermes.example.com\"\n",
+            "signal_url = \"https://hermes.example.com\"\n\
+             punch_token = \"tok\"\n",
+            "signal_url = \"https://hermes.example.com\"\n\
+             punch_token = \"tok\"\n\
+             device = \"phone\"\n",
+        ];
+        for partial in partials {
+            let config = Config::from_string(&format!(
+                "[[outbounds]]\n\
+                 type = \"p2p\"\n\
+                 tag = \"p2p\"\n\
+                 password = \"pw\"\n\
+                 {partial}\n"
+            ))
+            .unwrap();
+            let err = OutboundRegistry::validate_config_refs(&config)
+                .unwrap_err();
+            assert_eq!(err.key, "p2p_signal_fields_required", "{err}");
+        }
+        // Complete set passes.
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p\"\n\
+             password = \"pw\"\n\
+             signal_url = \"https://hermes.example.com\"\n\
+             punch_token = \"tok\"\n\
+             device = \"phone\"\n\
+             peer_device = \"hub\"\n",
+        )
+        .unwrap();
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    #[test]
+    fn p2p_candidates_require_peer_device() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p\"\n\
+             password = \"pw\"\n\
+             candidates = [\"127.0.0.1:9000\"]\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "p2p_peer_device_required", "{err}");
+    }
+
+    #[test]
+    fn p2p_fallback_to_unknown_tag_is_rejected() {
+        let config = p2p_config("fallback = \"missing\"\n");
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "p2p_fallback_not_found", "{err}");
+        assert!(err.to_string().contains("'missing'"), "{err}");
+    }
+
+    #[test]
+    fn p2p_fallback_to_itself_or_p2p_is_rejected() {
+        // Self-fallback is the same rule: the target is a p2p outbound.
+        let self_fb = p2p_config("fallback = \"p2p\"\n");
+        let err =
+            OutboundRegistry::validate_config_refs(&self_fb).unwrap_err();
+        assert_eq!(err.key, "p2p_fallback_not_allowed", "{err}");
+
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p-a\"\n\
+             password = \"pw\"\n\
+             candidates = [\"127.0.0.1:9000\"]\n\
+             peer_device = \"hub\"\n\
+             fallback = \"p2p-b\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"p2p\"\n\
+             tag = \"p2p-b\"\n\
+             password = \"pw\"\n\
+             candidates = [\"127.0.0.1:9001\"]\n\
+             peer_device = \"hub\"\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "p2p_fallback_not_allowed", "{err}");
+    }
+
+    #[test]
+    fn p2p_fallback_to_non_p2p_target_is_allowed() {
+        let config = p2p_config("fallback = \"direct\"\n");
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
     }
 }

@@ -14,6 +14,7 @@ pub mod ssh;
 pub mod urltest;
 
 pub mod mless;
+pub mod p2p;
 pub mod shadowsocks;
 pub mod vless;
 pub mod xdns;

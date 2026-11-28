@@ -9,6 +9,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
 import { 处理请求 } from './router';
+import { 处理punch请求 } from './punch';
 import type { WSHandoff } from './transport-ws';
 import type { Env, KVAdapter, RuntimeEnv } from './types';
 
@@ -25,16 +26,34 @@ function 创建SQL_KV(state: DurableObjectState): KVAdapter {
 		async put(key: string, value: string): Promise<void> {
 			sql.exec('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', key, value);
 		},
+		async list(prefix: string): Promise<Array<{ key: string; value: string }>> {
+			// LIKE 通配符转义：键里的 %/_ 按字面匹配（punch:reg:<token>: 前缀扫描）。
+			const escaped = prefix.replace(/[\\%_]/g, (c) => '\\' + c);
+			const cursor = sql.exec<{ k: string; v: string }>(
+				"SELECT k, v FROM kv WHERE k LIKE ? ESCAPE '\\' ORDER BY k",
+				escaped + '%',
+			);
+			return cursor.toArray().map((row) => ({ key: row.k, value: row.v }));
+		},
+		async delete(key: string): Promise<void> {
+			sql.exec('DELETE FROM kv WHERE k = ?', key);
+		},
 	};
 }
 
 /** Worker 侧占位 KV：非 KV 路径意外触到 KV 时显式报错，不静默。 */
 const 不可用KV适配器: KVAdapter = {
 	async get(): Promise<string | null> {
-		throw new Error('KV 仅在 DO 上下文可用（sub/admin 路径）');
+		throw new Error('KV 仅在 DO 上下文可用（sub/admin/punch 路径）');
 	},
 	async put(): Promise<void> {
-		throw new Error('KV 仅在 DO 上下文可用（sub/admin 路径）');
+		throw new Error('KV 仅在 DO 上下文可用（sub/admin/punch 路径）');
+	},
+	async list(): Promise<Array<{ key: string; value: string }>> {
+		throw new Error('KV 仅在 DO 上下文可用（sub/admin/punch 路径）');
+	},
+	async delete(): Promise<void> {
+		throw new Error('KV 仅在 DO 上下文可用（sub/admin/punch 路径）');
 	},
 };
 
@@ -67,6 +86,13 @@ export class HermesAgentDispatcher extends DurableObject<Env> {
 			props: {} as ExecutionContext['props'],
 		} as ExecutionContext;
 		try {
+			// p2p 打洞信令（punch/ 与 admin/punch/）：必须在 `处理请求` 之前拦截。
+			// 否则 POST punch/register 会掉进 router.ts 的 WS upgrade / POST
+			// 叉HTTP·gRPC 隧道分支，被当成隧道流量吞掉。
+			const punch路径 = new URL(request.url).pathname.slice(1).toLowerCase();
+			if (punch路径.startsWith('punch/') || punch路径.startsWith('admin/punch/')) {
+				return await 处理punch请求(request, runtimeEnv);
+			}
 			const result = await 处理请求(request, runtimeEnv, exec);
 			if (isWSHandoff(result)) {
 				// WS 数据面已由 Worker 直接处理，不应路由到 DO；防御性兜底。
@@ -108,10 +134,12 @@ export default {
 			}
 			const url = new URL(请求URL文本);
 
-			// KV 只在 sub / admin 路径用到；这些请求转发给 DO，
-			// 其余（隧道数据面等）留在 Worker 直接处理，节省 DO 计费。
+			// KV 只在 sub / admin 路径用到；p2p 打洞信令（punch/）也要进 DO 的
+			// KV，且必须在这里先分流 —— 这一步先于下方 `处理请求` 里的 WS
+			// upgrade 与 POST 隧道分支，punch 的 POST 才不会被隧道吞掉。
+			// admin/punch/* 已被 admin/ 前缀覆盖。
 			const 访问路径 = url.pathname.slice(1).toLowerCase();
-			const 需要KV = 访问路径 === 'sub' || 访问路径 === 'admin' || 访问路径.startsWith('admin/');
+			const 需要KV = 访问路径 === 'sub' || 访问路径 === 'admin' || 访问路径.startsWith('admin/') || 访问路径.startsWith('punch/');
 			if (需要KV) {
 				const stub = env.HERMES_AGENT_DISPATCHER.getByName('hermes');
 				return await stub.fetch(request);

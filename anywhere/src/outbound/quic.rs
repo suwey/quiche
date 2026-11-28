@@ -30,7 +30,11 @@ use crate::config::OutboundConfig;
 use crate::inbound::Destination;
 use crate::outbound::OutboundClient;
 use crate::outbound::common::bind_udp_bypass;
+use crate::protocol::uot::UotPacketRelay;
+use crate::protocol::uot::encode_request;
+use crate::protocol::uot::uot_magic_address_with_port;
 use crate::relay::H3Relay;
+use crate::relay::PacketRelay;
 use crate::relay::StreamRelay;
 
 type PendingMap = Arc<
@@ -43,6 +47,28 @@ type PendingMap = Arc<
         >,
     >,
 >;
+
+/// Everything the QUIC + H3 client handshake needs beyond the UDP socket
+/// itself. Shared by the config-driven path ([`QuicOutboundClient::from_config`])
+/// and the p2p punched path (`outbound::p2p::P2pOutboundClient` via
+/// [`QuicOutboundClient::from_connected`]).
+pub struct QuicClientParams {
+    /// anywhere-auth password sent in CONNECT headers.
+    pub password: String,
+    /// Server hostname: the SNI / certificate-verification input to the
+    /// handshake hooks. An IP literal sends no SNI (mirrors `from_config`).
+    pub server_host: String,
+    /// Chrome TLS fingerprint on the ClientHello.
+    pub fp: bool,
+    /// Explicit ECH config (base64) for the handshake.
+    pub ech_config: Option<String>,
+    /// Offer a GREASE ECH extension when no real config is published.
+    pub ech: bool,
+    /// Skip peer certificate verification.
+    pub insecure: bool,
+    /// Extra CA anchors and leaf pins for the handshake.
+    pub trust: Option<Arc<TrustConfig>>,
+}
 
 /// Maintains a QUIC connection to a remote proxy server, sends H3 CONNECT
 /// requests, and returns [`H3Relay`] streams.
@@ -122,8 +148,6 @@ impl QuicOutboundClient {
         } else {
             server
         };
-        let quic_host = (!server_host.parse::<std::net::IpAddr>().is_ok())
-            .then_some(server_host);
 
         // Bind a local UDP socket and connect to the remote server.
         let bind_addr = match server_addr {
@@ -133,10 +157,43 @@ impl QuicOutboundClient {
         let socket = bind_udp_bypass(bind_addr.parse().unwrap()).await?;
         socket.connect(server_addr).await?;
 
+        Self::from_connected(
+            socket,
+            server_addr,
+            QuicClientParams {
+                password,
+                server_host: server_host.to_string(),
+                fp: config.fp,
+                ech_config: config.ech_config.clone(),
+                ech: config.ech,
+                insecure: config.insecure,
+                trust,
+            },
+        )
+        .await
+    }
+
+    /// Establish the QUIC + H3 client session over an ALREADY-CONNECTED UDP
+    /// socket: `Socket::try_from` → `connect_with_config` → background event
+    /// loop — everything from the socket down, exactly what `from_config`
+    /// does after its own bind/connect.
+    ///
+    /// The p2p outbound (`outbound::p2p`) uses this to run the handshake on
+    /// a punched UDP path: that socket's NAT mapping was created by the
+    /// punch probes, so it must never be re-bound — the connected socket is
+    /// taken by value and consumed by tokio-quiche.
+    pub async fn from_connected(
+        socket: tokio::net::UdpSocket,
+        server_addr: std::net::SocketAddr, params: QuicClientParams,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let server_host = params.server_host.as_str();
+        let quic_host = (!server_host.parse::<std::net::IpAddr>().is_ok())
+            .then_some(server_host);
+
         // Configure QUIC settings.
         let mut quic_settings = QuicSettings::default();
         quic_settings.max_idle_timeout = Some(Duration::from_secs(30));
-        quic_settings.verify_peer = !config.insecure;
+        quic_settings.verify_peer = !params.insecure;
 
         // Create the H3 driver pair (driver + controller).
         let (h3_driver, mut controller) =
@@ -148,19 +205,20 @@ impl QuicOutboundClient {
         // Connect and start the QUIC + H3 I/O loop in the background.
         let hooks = Hooks {
             connection_hook: quic_connection_hook(
-                config.fp,
-                config.ech_config.clone(),
-                config.ech,
-                config.insecure,
-                trust.as_deref(),
+                params.fp,
+                params.ech_config.clone(),
+                params.ech,
+                params.insecure,
+                params.trust.as_deref(),
                 server_host,
             ),
         };
-        let params = ConnectionParams::new_client(quic_settings, None, hooks);
+        let params_conn =
+            ConnectionParams::new_client(quic_settings, None, hooks);
         let _quic_conn = connect_with_config(
             quic_socket,
             quic_host,
-            &params,
+            &params_conn,
             h3_driver,
         )
         .await
@@ -185,14 +243,14 @@ impl QuicOutboundClient {
                 pending,
             }),
             next_req_id: AtomicU64::new(0),
-            password,
+            password: params.password,
             server_addr,
-            server_host: server_host.to_string(),
-            fp: config.fp,
-            ech_config: config.ech_config.clone(),
-            ech: config.ech,
-            trust,
-            insecure: config.insecure,
+            server_host: params.server_host,
+            fp: params.fp,
+            ech_config: params.ech_config,
+            ech: params.ech,
+            trust: params.trust,
+            insecure: params.insecure,
         })
     }
 
@@ -317,22 +375,22 @@ impl QuicOutboundClient {
 
         Ok(())
     }
-}
 
-/// Resolves all pending oneshots with the given error message.
-async fn fail_all_pending(pending: &PendingMap, msg: String) {
-    let mut map = pending.lock().await;
-    for (_id, sender) in map.drain() {
-        let _ = sender.send(Err(msg.clone()));
-    }
-}
-
-#[async_trait]
-impl OutboundClient for QuicOutboundClient {
-    async fn dial(
-        &self, dest: &Destination,
-    ) -> Result<Box<dyn StreamRelay>, Box<dyn std::error::Error>> {
-        let target = dest.to_string();
+    /// Opens a new H3 CONNECT stream to `authority` and returns the frame
+    /// halves once the server answers 200.
+    ///
+    /// Shared by [`OutboundClient::dial`] (plain TCP byte streams) and
+    /// [`OutboundClient::dial_udp`] (UoT v2 UDP sessions): identical
+    /// CONNECT/anywhere-auth header contract, identical reconnect-once
+    /// loop, identical response timeout. The caller decides what the
+    /// stream carries after the 200 — raw bytes or the UoT request frame.
+    async fn connect_stream(
+        &self, authority: &str,
+    ) -> Result<
+        (OutboundFrameSender, InboundFrameStream),
+        Box<dyn std::error::Error>,
+    > {
+        let target = authority.to_string();
         // Loop to retry once after reconnection on channel failure.
         loop {
             let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
@@ -391,8 +449,53 @@ impl OutboundClient for QuicOutboundClient {
 
             log::info!("QUIC outbound CONNECT {target} established");
 
-            return Ok(Box::new(H3Relay::new(sender, receiver)));
+            return Ok((sender, receiver));
         }
+    }
+}
+
+/// Resolves all pending oneshots with the given error message.
+async fn fail_all_pending(pending: &PendingMap, msg: String) {
+    let mut map = pending.lock().await;
+    for (_id, sender) in map.drain() {
+        let _ = sender.send(Err(msg.clone()));
+    }
+}
+
+#[async_trait]
+impl OutboundClient for QuicOutboundClient {
+    async fn dial(
+        &self, dest: &Destination,
+    ) -> Result<Box<dyn StreamRelay>, Box<dyn std::error::Error>> {
+        let (sender, receiver) = self.connect_stream(&dest.to_string()).await?;
+        Ok(Box::new(H3Relay::new(sender, receiver)))
+    }
+
+    /// Opens a UDP session tunnelled over an H3 stream with UoT v2,
+    /// byte-identical to the anytls pair's convention
+    /// (`outbound/anytls/mod.rs::dial_udp` + `inbound/anytls.rs` server
+    /// half):
+    ///
+    /// 1. CONNECT to the magic UoT address (`sp.v2.udp-over-tcp.arpa`) —
+    ///    the server-side `udp` flag + magic-authority check, not the
+    ///    destination, decides that this stream is a UDP session.
+    /// 2. First stream bytes: the UoT request frame
+    ///    ([`encode_request`] with `is_connect = false`) carrying the
+    ///    initial destination.
+    /// 3. Every datagram afterwards: an associate-mode UoT frame
+    ///    ([`UotPacketRelay`]).
+    async fn dial_udp(
+        &self, initial_dest: &Destination,
+    ) -> Result<Box<dyn PacketRelay>, Box<dyn std::error::Error>> {
+        let magic = uot_magic_address_with_port();
+        let (sender, receiver) = self.connect_stream(&magic).await?;
+
+        // Wrap in the existing StreamRelay adapter so the shared
+        // UotPacketRelay can drive this H3 stream like any other.
+        let mut relay = H3Relay::new(sender, receiver);
+        let req = encode_request(false, initial_dest)?;
+        relay.write(&req).await?;
+        Ok(Box::new(UotPacketRelay::new(relay)))
     }
 
     async fn test_latency(&self, _url: &str) -> Option<u64> {

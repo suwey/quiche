@@ -1,0 +1,101 @@
+# anywhere P2P leaf（手机 / 随身设备）示例配置。
+# 家中 hub 配套配置见 p2p-hub.toml；信令 worker 部署见 deploy/hermes/
+# 与 docs/p2p.md。
+#
+# leaf = 主动打洞的一方：type = "p2p" 出站在首次被拨号时打洞
+# （候选交换 + 探测竞速），QUIC 握手直接跑在被击穿的 socket 上
+# （重绑会造出打洞覆盖不到的新 NAT 映射），之后 TCP 变 H3 CONNECT、
+# UDP 变 UoT v2 会话——hub 侧看不出它与普通 quic 客户端的区别。
+# 会话是惰性的：不打洞就不产生流量，urltest 探测也不会触发打洞。
+
+[dns]
+# fakeip = "198.18.0.0/15"
+# 透明代理（TUN）才需要 fake-ip；socks 场景注释掉即可。
+
+# 透明代理入口（手机/桌面 TUN）。TUN 与 p2p 出站共存：TUN 保持开启，
+# 打洞 socket 一律走 bind_udp_bypass 出物理网卡，从不进自家 TUN——
+# TUN 在机时把 TUN 接口名配进 p2p 出站的 exclude_ifaces（见下）。
+# 桌面 TUN 需要 root/管理员；纯 socks 用法删掉本段即可。
+# [[inbounds]]
+# type = "tun"
+# tag = "tun-in"
+# addr = "10.0.0.1/24"
+# # addr6 = "fdfe:dcba:9876::1/64"   # 双栈隧道可选
+
+[[inbounds]]
+type = "socks5"
+listen = "127.0.0.1:1080"
+
+# 回退出站：打洞失败时的中转路径（占位值，使用前替换成你自己的节点）。
+[[outbounds]]
+type = "vless"
+tag = "CF"
+server = "203.0.113.1:2096"   # 占位：CF worker / 中转节点地址
+password = "change-me-vless-password"
+sni = "example.com"           # 占位：伪装 SNI
+
+[outbounds.transport]
+type = "ws"
+
+[outbounds.transport.ws]
+path = "/"
+headers = { Host = "example.com" }
+
+# P2P 出站：指向家里 hub（device = "home"）。
+[[outbounds]]
+type = "p2p"
+tag = "home"
+# hub 端 anywhere-auth 密码（p2p-hub.toml 顶层 [[users]] 里的一条）。
+password = "change-me-hub-password"
+
+# —— 信令二选一（validate_config_refs 强制：都不配 = p2p_signal_required）——
+# a) hermes worker 动态交换候选（需要 punch_token + device + peer_device，
+#    缺任一 = p2p_signal_fields_required）：
+signal_url = "https://hermes.example.com"
+punch_token = "change-me-punch-token"
+device = "phone"
+peer_device = "home"
+# b) 静态候选（无信令；对端地址写死，适合预置好的设备。需要 peer_device）。
+#    同时配置时 signal_url 优先，candidates 被忽略：
+# candidates = ["192.168.50.1:4433", "[240e:xx::xx]:4433"]
+
+# STUN 服务器（v4 反射地址发现；v6 直连打洞不需要 STUN）。缺省 = 仅本地
+# 候选（纯 v6 环境可整段删掉）。
+stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"]
+# 竞速预算（秒，默认 8）：探测竞速打不出确认路径就放弃本次打洞。
+punch_timeout_secs = 8
+# 打洞失败（对端没上线 / 预算耗尽 / 两次拨号都失败）自动落到这个出站
+# tag。不能指向另一个 p2p 出站（星型图约束 = p2p_fallback_not_allowed）。
+fallback = "CF"
+
+# TUN 在机时必配：候选收集排除 TUN 接口名（指向自家 TUN 的候选 = 自 DDoS
+# 失败形态）。引擎不会自动补 TUN 名（inbound 构造后才知道）；Android 默认
+# tun0，桌面按实际接口名填。
+# exclude_ifaces = ["tun0"]
+
+# —— QUIC 握手 TLS 旋钮（与 vless 出站同构）——
+# 打洞路径的 QUIC 握手对端是 hub 的 IP 字面量，RFC 6066 禁止给 IP 发 SNI；
+# sni 仅在想伪装 ClientHello 时设置（不发更常见）。
+# sni = "anywhere-hub.lan"
+# 自签 hub 证书：推荐配 certificate 信任锚（内联 PEM 或路径），或固定叶子
+# 证书指纹；临时将就可 insecure = true（证书校验整体关闭）。
+# certificate = "/path/to/hub-cert.pem"
+# certificate_pin = "<sha256-hex>"   # openssl x509 -fingerprint -sha256
+# insecure = true
+
+[[rules]]
+# WebRTC 防泄漏：拦 TUN 内应用的 STUN（UDP 3478 等）。打洞引擎自己的
+# STUN/探测走 bypass socket，不经过 TUN，不受本规则影响——本规则只拦
+# 应用层的 WebRTC。保留！
+protocol = "stun"
+outbound = "reject"
+
+[[rules]]
+# LAN/私有网段直连（在家里连 NAS 等）。
+geo_url = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs"
+outbound = "direct"
+
+# 默认走家里 hub；打洞失败时 "home" 出站内部自动落到 CF（中转），
+# 规则本身不需要关心。
+[[rules]]
+outbound = "home"

@@ -22,6 +22,7 @@ pub mod inbound;
 pub mod obfuscation;
 pub mod openrung;
 pub mod outbound;
+pub mod p2p;
 pub mod protocol;
 pub mod relay;
 pub mod rules;

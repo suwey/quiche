@@ -137,6 +137,15 @@ pub struct InboundConfig {
     #[serde(default, alias = "ips")]
     pub xicmp_ips: Vec<String>,
 
+    /// QUIC inbound: accept UoT v2 (UDP-over-H3) sessions. A client
+    /// signals a UDP session by CONNECTing to the UoT magic address
+    /// (`sp.v2.udp-over-tcp.arpa`) — the same convention the anytls pair
+    /// uses — after which the stream carries UoT request + associate-mode
+    /// datagrams instead of TCP bytes. Default: false, which keeps the
+    /// plain TCP CONNECT behavior byte-identical.
+    #[serde(default)]
+    pub udp: bool,
+
     /// Shadowsocks 2022 加密方法 (e.g. "2022-blake3-aes-256-gcm").
     /// 用户取自顶层 `[[users]]`：每条 password 与 outbound 的 password
     /// 同构（colon 分隔多段 base64 PSK，客户端填同样的串）。
@@ -160,6 +169,56 @@ pub struct InboundConfig {
     /// `cert`/`key` and with `[transport]` (ws).
     #[serde(default)]
     pub reality: Option<RealityInboundConfig>,
+
+    /// QUIC inbound: bind the UDP listener through `bind_udp_bypass` (macOS
+    /// source-bind + `IP_BOUND_IF`, Linux SO_MARK, Android protect, Windows
+    /// `IP_UNICAST_IF`) instead of a plain bind. Needed when the QUIC
+    /// listener runs on a box that also runs a TUN inbound: a naive bind
+    /// follows the system routing table into our own TUN and the listener
+    /// starves (the 2026-11-16 self-DDoS failure mode). Default: false —
+    /// plain bind, byte-identical to the pre-p2p behavior.
+    #[serde(default)]
+    pub bypass: bool,
+
+    /// QUIC inbound P2P hub mode (`[inbounds.p2p_hub]`): run the punch
+    /// engine's hub phase A on the listener socket BEFORE handing it to
+    /// `tokio_quiche::listen`, so leaf probes open the NAT/firewall path
+    /// before the leaf's QUIC Initials arrive. The hub keeps serving plain
+    /// (non-punched) QUIC clients regardless — phase-A failure is a warning,
+    /// never fatal, and a config without `signal_url` skips the engine
+    /// entirely.
+    #[serde(default)]
+    pub p2p_hub: Option<P2pHubConfig>,
+}
+
+/// `[inbounds.p2p_hub]` — signaling settings for the QUIC inbound's hub
+/// phase A. Flat Option fields (serde default), mirroring the leaf-side
+/// flat p2p fields of [`OutboundConfig`]: a section with no `signal_url`
+/// disables the punch engine (the listener serves plain QUIC only).
+#[derive(Debug, Default, Deserialize, Clone)]
+pub struct P2pHubConfig {
+    /// Base URL of the signaling worker (e.g. "https://hermes.example.com").
+    /// Its presence enables the punch engine for this inbound.
+    pub signal_url: Option<String>,
+    /// Shared punch token (Bearer auth on every signaling call).
+    #[serde(default)]
+    pub punch_token: Option<String>,
+    /// Our device id (the registration key on the signaling worker).
+    #[serde(default)]
+    pub device: Option<String>,
+    /// The leaf's device id — informational (the hub accepts whichever
+    /// peer registers under the token); documented for symmetric configs.
+    #[serde(default)]
+    pub peer_device: Option<String>,
+    /// STUN servers ("stun://host:port", "host:port") for reflexive
+    /// candidate discovery.
+    #[serde(default)]
+    pub stun_servers: Option<Vec<String>>,
+    /// Interface names excluded from local candidate gathering (the TUN's
+    /// names — a candidate pointing into our own TUN is the self-DDoS
+    /// failure mode the bypass machinery exists to prevent).
+    #[serde(default)]
+    pub exclude_ifaces: Option<Vec<String>>,
 }
 
 /// REALITY inbound section — field names mirror xray's REALITYConfig
@@ -465,6 +524,54 @@ pub struct OutboundConfig {
     /// For xhttp: uses `max_concurrency`, `max_connections`, etc.
     #[serde(default)]
     pub xmux: Option<crate::transport::xhttp::config::XmuxConfig>,
+
+    // --- p2p hole-punching flat fields (outbound = leaf side; the inbound
+    //     mirrors the signaling ones in `[inbounds.p2p_hub]`) ---
+    /// Shared punch token (Bearer auth on every signaling call). Required
+    /// with `signal_url`; unused with static `candidates`.
+    #[serde(default)]
+    pub punch_token: Option<String>,
+    /// Our device id (the registration key on the signaling worker).
+    /// Required with `signal_url`.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// The peer's device id to punch against. Required with `signal_url`
+    /// or `candidates`.
+    #[serde(default)]
+    pub peer_device: Option<String>,
+    /// Base URL of the hermes signaling worker
+    /// (e.g. "https://hermes.example.com"). When set, candidates are
+    /// exchanged through the worker (`POST /punch/register`,
+    /// `GET /punch/peer/<device>`); when absent, static `candidates` are
+    /// used instead. Exactly one of the two is required.
+    #[serde(default)]
+    pub signal_url: Option<String>,
+    /// STUN servers ("stun://host:port", "host:port" — port defaults to
+    /// 3478) for reflexive candidate discovery. Empty/absent = local
+    /// candidates only (v6-direct punching needs no STUN).
+    #[serde(default)]
+    pub stun_servers: Option<Vec<String>>,
+    /// Static peer candidates ("ip:port") — the no-signaling mode for
+    /// pre-provisioned peers and loopback tests.
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
+    /// Leaf race budget in seconds (default 8): how long the punch engine
+    /// keeps probing before giving up on confirmation.
+    #[serde(default)]
+    pub punch_timeout_secs: Option<u64>,
+    /// Outbound tag to dial when the punch fails (peer never appeared,
+    /// race budget spent, or both dial attempts after a punch failed).
+    /// The tag must reference a defined, non-p2p outbound — validation
+    /// rejects fallback chains so the reference graph stays a star.
+    #[serde(default)]
+    pub fallback: Option<String>,
+    /// Interface names excluded from local candidate gathering (the TUN's
+    /// names — a candidate pointing into our own TUN is the self-DDoS
+    /// failure mode the bypass machinery exists to prevent). Auto-appended:
+    /// none; the TUN name is only known at inbound construction, so on
+    /// TUN-hosting devices configure it here explicitly.
+    #[serde(default)]
+    pub exclude_ifaces: Option<Vec<String>>,
 }
 
 fn default_rule_type() -> String {

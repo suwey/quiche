@@ -440,3 +440,4 @@ pub use crate::protocol::uot::{
     UOT_ATYP_IPV4, UOT_ATYP_IPV6, UOT_MAGIC_ADDRESS, uot_encode_associate_packet,
     uot_magic_address_with_port, uot_try_parse_associate_packet,
 };
+pub use crate::protocol::uot::read_uot_request;

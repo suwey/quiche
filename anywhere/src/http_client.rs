@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Either, Empty, Full};
 use hyper::Request;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -36,12 +36,36 @@ pub async fn http_get(url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
     Ok(http_get_with_headers(url, user_agent).await?.body)
 }
 
+/// Like [`http_get_with_headers`] but sends `extra_headers` with the request
+/// (Bearer auth for the p2p signaling peer poll).
+pub async fn http_get_with_extra_headers(
+    url: &str, user_agent: &str, extra_headers: &[(&str, &str)],
+) -> Result<HttpResponse, String> {
+    http_fetch_inner(url, user_agent, "GET", extra_headers, None, None).await
+}
+
+/// HTTP/1.1 POST with a JSON body (p2p signaling register). Same bypass
+/// dialing discipline as [`http_get_with_headers`] — signaling egress must
+/// escape TUN capture exactly like subscription fetches. Plain http and
+/// https (rustls; no ECH — the bearer token rides in a header and SNI alone
+/// is not sensitive here). Returns the raw response body on HTTP 2xx, or an
+/// error string otherwise.
+pub async fn http_post_json(
+    url: &str, user_agent: &str, extra_headers: &[(&str, &str)], json_body: &str,
+) -> Result<HttpResponse, String> {
+    let mut headers: Vec<(&str, &str)> = extra_headers.to_vec();
+    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-type")) {
+        headers.push(("Content-Type", "application/json"));
+    }
+    http_fetch_inner(url, user_agent, "POST", &headers, Some(json_body), None).await
+}
+
 /// Like [`http_get`] but also returns selected response headers
 /// (`content-type`, `subscription-userinfo`).
 pub async fn http_get_with_headers(
     url: &str, user_agent: &str,
 ) -> Result<HttpResponse, String> {
-    http_get_with_headers_inner(url, user_agent, None).await
+    http_fetch_inner(url, user_agent, "GET", &[], None, None).await
 }
 
 /// Like [`http_get_with_headers`] but offers ECH on the TLS handshake using
@@ -52,11 +76,49 @@ pub async fn http_get_with_headers(
 pub async fn http_get_with_headers_ech(
     url: &str, user_agent: &str, ech_config: &[u8],
 ) -> Result<HttpResponse, String> {
-    http_get_with_headers_inner(url, user_agent, Some(ech_config)).await
+    http_fetch_inner(url, user_agent, "GET", &[], None, Some(ech_config)).await
 }
 
-async fn http_get_with_headers_inner(
-    url: &str, user_agent: &str, ech_config: Option<&[u8]>,
+/// Bypass-dial TCP with a bounded connect: a blackholed SYN (poisoned DNS,
+/// filtered route) must fail fast instead of hanging for the OS-level
+/// connect timeout. Subscription/openrung/signaling fetches must bypass TUN
+/// capture like every other egress socket: plain connects relied on being
+/// captured and re-proxied, which breaks under a v6-primary tunnel's IPv4
+/// leak guard.
+async fn bypass_connect(
+    addr: std::net::SocketAddr, host: &str,
+) -> Result<tokio::net::TcpStream, String> {
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::outbound::common::connect_tcp_bypass(addr),
+    )
+    .await
+    .map_err(|_| format!("TCP connect timeout ({host})"))?
+    .map_err(|e| format!("TCP connect {addr}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+/// Shared rustls connector (webpki roots + ALPN "http/1.1") for the GET
+/// subscription fetches and the POST signaling calls.
+fn rustls_webpki_connector() -> Result<TlsConnector, String> {
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut tls_config =
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS config: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(tls_config)))
+}
+
+async fn http_fetch_inner(
+    url: &str, user_agent: &str, method: &str,
+    extra_headers: &[(&str, &str)], json_body: Option<&str>,
+    ech_config: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
     let host = parsed
@@ -82,14 +144,25 @@ async fn http_get_with_headers_inner(
 
     // Build the HTTP/1.1 request (shared for both HTTP and HTTPS).
     // TCP connect happens per-branch: the ECH path redials on retry.
+    // The body is an `Either` so one closure serves both the GET (Empty —
+    // no content-length on the wire) and POST (Full — content-length set)
+    // paths without changing what GET requests look like today.
     let build_req = || {
-        Request::builder()
-            .method("GET")
+        let mut builder = Request::builder()
+            .method(method)
             .uri(&path_query)
             .header("Host", host)
             .header("User-Agent", user_agent)
-            .header("Connection", "close")
-            .body(Empty::<Bytes>::new())
+            .header("Connection", "close");
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
+        let body = match json_body {
+            Some(body) => Either::Left(Full::new(Bytes::from(body.to_string()))),
+            None => Either::Right(Empty::<Bytes>::new()),
+        };
+        builder
+            .body(body)
             .map_err(|e| format!("build request: {e}"))
     };
 
@@ -103,35 +176,10 @@ async fn http_get_with_headers_inner(
             if let Some(ech) = ech_config {
                 return fetch_https_with_ech(&addr, host, &build_req, ech).await;
             }
-            // Bound the connect like the TLS handshake below: a blackholed
-            // SYN (poisoned DNS, filtered route) must fail fast instead of
-            // hanging for the OS-level connect timeout.
-            // Subscription/openrung fetches must bypass TUN capture like every
-            // other egress socket: plain connects relied on being captured and
-            // re-proxied, which breaks under a v6-primary tunnel's IPv4 leak
-            // guard.
-            let tcp = tokio::time::timeout(
-                Duration::from_secs(5),
-                crate::outbound::common::connect_tcp_bypass(addr),
-            )
-            .await
-            .map_err(|_| format!("TCP connect timeout ({host})"))?
-            .map_err(|e| format!("TCP connect {addr}: {e}"))?;
-            let _ = tcp.set_nodelay(true);
+            let tcp = bypass_connect(addr, host).await?;
 
             // TLS handshake with ALPN "http/1.1".
-            let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-            let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let mut tls_config =
-                ClientConfig::builder_with_provider(Arc::new(provider))
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| format!("TLS config: {e}"))?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-            tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            let connector = TlsConnector::from(Arc::new(tls_config));
-
+            let connector = rustls_webpki_connector()?;
             let server_name = ServerName::try_from(host.to_string())
                 .map_err(|e| format!("invalid server name '{host}': {e}"))?;
             let tls = tokio::time::timeout(
@@ -143,21 +191,11 @@ async fn http_get_with_headers_inner(
             .map_err(|e| format!("TLS handshake {host}: {e}"))?;
 
             let io = tls;
-            do_hyper_get(io, build_req).await
+            do_hyper_request(io, build_req).await
         },
         "http" => {
-            // Bound the connect like the TLS handshake below: a blackholed
-            // SYN (poisoned DNS, filtered route) must fail fast instead of
-            // hanging for the OS-level connect timeout.
-            let tcp = tokio::time::timeout(
-                Duration::from_secs(5),
-                crate::outbound::common::connect_tcp_bypass(addr),
-            )
-            .await
-            .map_err(|_| format!("TCP connect timeout ({host})"))?
-            .map_err(|e| format!("TCP connect {addr}: {e}"))?;
-            let _ = tcp.set_nodelay(true);
-            do_hyper_get(tcp, build_req).await
+            let tcp = bypass_connect(addr, host).await?;
+            do_hyper_request(tcp, build_req).await
         },
         other => Err(format!("unsupported scheme: {other}")),
     }
@@ -180,14 +218,9 @@ async fn ech_tls_dial(
 ) -> Result<tokio_boring::SslStream<tokio::net::TcpStream>, EchDialError> {
     // Same 5s connect bound as the rustls path: a blackholed SYN must fail
     // fast so the caller's front failover can move on.
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(5),
-        crate::outbound::common::connect_tcp_bypass(*addr),
-    )
-    .await
-    .map_err(|_| plain_dial_error(format!("TCP connect timeout ({host})")))?
-    .map_err(|e| plain_dial_error(format!("TCP connect {addr}: {e}")))?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = bypass_connect(*addr, host)
+        .await
+        .map_err(plain_dial_error)?;
     let mut builder = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())
         .map_err(|e| plain_dial_error(format!("TLS config: {e:?}")))?;
     builder
@@ -242,11 +275,21 @@ async fn ech_tls_dial(
 /// HTTPS GET with ECH: offer the config; on ECH rejection retry once with
 /// the server's fresh retry configs. A successful retried handshake
 /// promotes the fresh config for subsequent fetches.
-async fn fetch_https_with_ech(
+async fn fetch_https_with_ech<B>(
     addr: &std::net::SocketAddr, host: &str,
-    build_req: &impl Fn() -> Result<Request<Empty<Bytes>>, String>,
+    build_req: &impl Fn() -> Result<Request<B>, String>,
     config_list: &[u8],
-) -> Result<HttpResponse, String> {
+) -> Result<HttpResponse, String>
+where
+    B: hyper::body::Body + Unpin + Send + 'static,
+    B::Data: Send,
+    // Same bounds as [`do_hyper_request`] (this GET-only path feeds it).
+    B::Error: std::fmt::Display
+        + Into<Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync
+        + 'static,
+{
     let mut current = config_list.to_vec();
     for attempt in 0..2 {
         match ech_tls_dial(addr, host, &current).await {
@@ -260,7 +303,7 @@ async fn fetch_https_with_ech(
                 if attempt > 0 {
                     crate::ech::promote_cloudflare_config(&current);
                 }
-                return do_hyper_get(tls, build_req).await;
+                return do_hyper_request(tls, build_req).await;
             },
             Err(EchDialError { message: _, retry_configs: Some(retry) })
             if attempt == 0 => {
@@ -278,11 +321,21 @@ async fn fetch_https_with_ech(
     Err(format!("ECH retry exhausted ({host})"))
 }
 
-async fn do_hyper_get<S>(
-    io: S, build_req: impl FnOnce() -> Result<Request<Empty<Bytes>>, String>,
+async fn do_hyper_request<S, B>(
+    io: S, build_req: impl FnOnce() -> Result<Request<B>, String>,
 ) -> Result<HttpResponse, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    // `Into<BoxError>` is what the hyper 1.x handshake needs; the extra
+    // `Display` bound renders body-read failures. Both hold for `Infallible`
+    // (Empty/Full) and for `Either`'s `Box<dyn Error + Send + Sync>`.
+    B: hyper::body::Body + Unpin + Send + 'static,
+    B::Data: Send,
+    B::Error: std::fmt::Display
+        + Into<Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync
+        + 'static,
 {
     let io = TokioIo::new(io);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
