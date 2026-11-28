@@ -58,6 +58,12 @@ stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"
 # 排除的接口名：本机若同时跑 TUN，必须把 TUN 接口名（默认 tun0）加进来，
 # 否则会把指向自家 TUN 的地址当成候选（bypass 机制要防的自 DDoS 形态）。
 # exclude_ifaces = ["tun0"]
+# UPnP/NAT-PMP 自动映射（可选，见 docs/p2p.md 3.5）：hub 向家用路由器
+# 请求 UDP 端口映射并把分配的外部地址发布为 v4_external 候选——免手动
+# DNAT；随机外部端口 + 短租约 + 关闭时删除。必须信令模式（upnp = true
+# 而无 signal_url 会被 p2p_hub_upnp_require_signal_url 拒绝）。
+# upnp = true
+# upnp_lease_secs = 300
 
 # 本机自用 socks（可选）；手机流量走的是上面的 quic inbound。
 [[inbounds]]

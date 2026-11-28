@@ -57,8 +57,10 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tokio::time::interval;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +71,8 @@ use crate::p2p::candidate::CandidateKind;
 use crate::p2p::candidate::gather_local_candidates;
 use crate::p2p::candidate::reflexive_candidates;
 use crate::p2p::candidate::resolve_candidate_strings;
+use crate::p2p::natmap;
+use crate::p2p::natmap::Mapping;
 use crate::p2p::signal::AnySignal;
 use crate::p2p::sock::PunchSocket;
 
@@ -94,6 +98,32 @@ const IFACE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Monitor reflexive-refresh cadence (leaf only, diagnostics only).
 const STUN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Hard budget for the whole UPnP mapping request (`natmap` stages sum to
+/// 12s worst-case; the hub must never serialize startup behind a slow
+/// router, so the engine caps the whole conversation at 10s).
+const UPNP_MAPPING_BUDGET: Duration = Duration::from_secs(10);
+
+/// Default-gateway lookup budget (a `route`/`/proc` read; generous cap).
+const UPNP_GATEWAY_BUDGET: Duration = Duration::from_secs(2);
+
+/// Monitor cadence for renewal-due checks ([`Mapping::renew_at`] carries
+/// the actual lease/2 timing; the tick just notices it passed).
+const UPNP_RENEW_TICK: Duration = Duration::from_secs(2);
+
+/// Renewal attempts: 1 + 2 retries (spec: "renew (2 retries, 1 s apart)").
+const UPNP_RENEW_ATTEMPTS: u32 = 3;
+
+/// Gap between renewal retry attempts.
+const UPNP_RENEW_RETRY_GAP: Duration = Duration::from_secs(1);
+
+/// Per-attempt renewal budget (covers one compressed UDP exchange or one
+/// SOAP round trip; the monitor tolerates the inline stall).
+const UPNP_RENEW_ATTEMPT_BUDGET: Duration = Duration::from_secs(4);
+
+/// Best-effort mapping delete budget on shutdown (never blocks teardown
+/// longer than this; the lease expiry is the backstop).
+const UPNP_DELETE_BUDGET: Duration = Duration::from_secs(3);
 
 /// Which side of the punch this engine drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +177,22 @@ pub struct EngineConfig {
     /// static candidates live in the signal backend (`StaticSignal`), not
     /// here.
     pub static_candidates: Vec<String>,
+    /// Hub-side automatic UPnP/NAT-PMP/PCP port mapping (opt-in, H2): the
+    /// hub asks its default gateway for a UDP mapping of the punch
+    /// socket's port and republishes the offer with the assigned external
+    /// address as a `V4External` candidate. Pure-incremental: every
+    /// failure logs one warning and leaves the candidate set unchanged.
+    /// Only meaningful for [`EngineRole::Hub`]; ignored on leaves.
+    pub upnp: bool,
+    /// Requested mapping lease. `natmap` clamps to [30s, 86400s] and the
+    /// gateway may grant less — renewal runs at lease/2 of the GRANTED
+    /// lifetime and the mapping is deleted best-effort on shutdown.
+    pub upnp_lease_secs: Duration,
+    /// Test seam: override the default-gateway lookup with a loopback fake
+    /// responder's address (the mapping request then targets `gw:5351`).
+    /// Never set in production configs.
+    #[doc(hidden)]
+    pub upnp_test_gateway: Option<IpAddr>,
 }
 
 impl EngineConfig {
@@ -164,6 +210,11 @@ impl EngineConfig {
             epoch: 0,
             exclude_ifaces: Vec::new(),
             static_candidates: Vec::new(),
+            upnp: false,
+            upnp_lease_secs: Duration::from_secs(
+                natmap::DEFAULT_UPNP_LEASE_SECS,
+            ),
+            upnp_test_gateway: None,
         }
     }
 }
@@ -260,6 +311,19 @@ struct LeafState {
     ever_had_peer: bool,
 }
 
+/// A landed gateway mapping plus the context its renewal and deletion
+/// need: the gateway the request went to (the test seam may override the
+/// OS default) and the internal client address the original request
+/// carried (IGD `NewInternalClient` must stay the hub's actual LAN
+/// address across renewals). `Clone` because the monitor clones entries
+/// out of the engine's tokio Mutex across awaits.
+#[derive(Debug, Clone)]
+struct MappingEntry {
+    gateway: IpAddr,
+    local_ip: IpAddr,
+    mapping: Mapping,
+}
+
 /// The punch engine. One instance drives one punch session for its role;
 /// the role flows and the monitor share its state.
 #[derive(Debug)]
@@ -296,6 +360,22 @@ pub struct PunchEngine {
     static_addrs: Mutex<HashSet<SocketAddr>>,
     /// Current punch epoch (config seed, bumped by the monitor).
     epoch: AtomicU64,
+    /// Hub-side UPnP mapping state (H2): the active lease plus the
+    /// gateway/local context. `tokio::sync::Mutex` because renewal awaits
+    /// network I/O while holding it. Written (and cleared) only by the
+    /// monitor; read by every publish path so all offers converge on the
+    /// same candidate set.
+    mapping: tokio::sync::Mutex<Option<MappingEntry>>,
+    /// Landing notification from the phase-A mapping task → the monitor.
+    /// watch (not mpsc): one value at a time, latest wins, and the monitor
+    /// is the sole consumer (subscribes in `monitor_loop`).
+    mapping_tx: watch::Sender<Option<MappingEntry>>,
+    /// Latest published offer, fanned out to the phase-A signal task so its
+    /// keepalive re-registers the CURRENT set (with the mapping candidate
+    /// once it lands) instead of the snapshot taken at phase-A start — a
+    /// stale re-register would flap the leaf-visible candidate set for up
+    /// to one keepalive cycle.
+    published_tx: watch::Sender<Vec<Candidate>>,
 }
 
 impl PunchEngine {
@@ -312,12 +392,17 @@ impl PunchEngine {
         config: EngineConfig, signal: AnySignal, sockets: Vec<PunchSocket>,
     ) -> Self {
         let epoch = AtomicU64::new(config.epoch);
+        let (mapping_tx, _) = watch::channel(None);
+        let (published_tx, _) = watch::channel(Vec::new());
         Self {
             shutdown: CancellationToken::new(),
             prebound: Mutex::new(sockets),
             leaf: Mutex::new(LeafState::default()),
             published: Mutex::new(Vec::new()),
             static_addrs: Mutex::new(HashSet::new()),
+            mapping: tokio::sync::Mutex::new(None),
+            mapping_tx,
+            published_tx,
             epoch,
             config,
             signal,
@@ -358,9 +443,20 @@ impl PunchEngine {
         ka_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut stun_tick = interval(STUN_REFRESH_INTERVAL);
         stun_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut mapping_rx = self.mapping_tx.subscribe();
+        // A late subscribe treats the CURRENT watch value as already seen —
+        // a mapping that landed before this point would never fire
+        // `changed()`. Consume the initial value explicitly.
+        let initial = mapping_rx.borrow_and_update().clone();
+        if let Some(entry) = initial {
+            self.on_mapping_landed(entry, None).await;
+        }
+        let mut upnp_renew_tick = interval(UPNP_RENEW_TICK);
+        upnp_renew_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => {
+                    self.delete_mapping_on_shutdown().await;
                     log::info!("p2p: monitor stopping (shutdown)");
                     break;
                 },
@@ -374,6 +470,16 @@ impl PunchEngine {
                 {
                     self.on_stun_tick().await;
                 },
+                _ = mapping_rx.changed() => {
+                    // Clone out and drop the watch guard BEFORE awaiting —
+                    // the guard is not Send and must not cross the publish
+                    // await below.
+                    let landed = mapping_rx.borrow_and_update().clone();
+                    if let Some(entry) = landed {
+                        self.on_mapping_landed(entry, None).await;
+                    }
+                },
+                _ = upnp_renew_tick.tick() => self.on_upnp_renew_tick().await,
             }
         }
     }
@@ -487,7 +593,7 @@ impl PunchEngine {
         let epoch = self.current_epoch();
         match self.signal.register(&offer, epoch).await {
             Ok(()) => {
-                *self.published.lock().unwrap() = offer;
+                self.record_published(&offer);
                 *self.static_addrs.lock().unwrap() = fresh;
                 log::info!(
                     "p2p: static candidate set re-resolved — republished \
@@ -520,9 +626,10 @@ impl PunchEngine {
     /// configured static candidates resolved and merged in (static entries
     /// win the addr dedupe — the user's DNAT/DDNS view is the authoritative
     /// external view; a reflexive mapping identical to a static one is
-    /// redundant). On a successful publish the resolved static addr set
-    /// becomes the keepalive DDNS baseline; on failure nothing is recorded
-    /// so the next tick retries the change.
+    /// redundant), then the UPnP mapping candidate overlaid (it wins — it
+    /// was just created against the live gateway). On a successful publish
+    /// the resolved static addr set becomes the keepalive DDNS baseline; on
+    /// failure nothing is recorded so the next tick retries the change.
     async fn build_and_publish(
         &self, locals: Vec<Candidate>, sockets: &[(AddressFamily, SocketAddr)],
         reflexives: Vec<Candidate>,
@@ -533,6 +640,7 @@ impl PunchEngine {
         let static_addrs: HashSet<SocketAddr> =
             statics.iter().map(|c| c.addr).collect();
         let offer = merge_static_candidates(offer, statics);
+        let offer = merge_mapping_candidate(offer, &self.mapping).await;
         if self.publish(&offer).await {
             *self.static_addrs.lock().unwrap() = static_addrs;
             true
@@ -572,6 +680,14 @@ impl PunchEngine {
         }
     }
 
+    /// Record a successfully registered offer as the keepalive baseline and
+    /// fan it out to the phase-A signal task (its keepalive re-registers
+    /// the latest set, never the stale spawn-time snapshot).
+    fn record_published(&self, offer: &[Candidate]) {
+        *self.published.lock().unwrap() = offer.to_vec();
+        let _ = self.published_tx.send(offer.to_vec());
+    }
+
     /// Publish `offer` under the current epoch and cache it as the
     /// keepalive baseline. Failure is a warning, not an error: the leaf
     /// retries on its poll cadence and the monitor re-registers anyway.
@@ -579,7 +695,7 @@ impl PunchEngine {
         let epoch = self.current_epoch();
         match self.signal.register(offer, epoch).await {
             Ok(()) => {
-                *self.published.lock().unwrap() = offer.to_vec();
+                self.record_published(offer);
                 log::info!(
                     "p2p: published {} candidate(s) (device {}, epoch {epoch})",
                     offer.len(),
@@ -591,6 +707,188 @@ impl PunchEngine {
                 log::warn!("p2p: publish failed (will retry): {e}");
                 false
             },
+        }
+    }
+
+    /// A UPnP mapping landed (watch notification from the phase-A side
+    /// task): store it and republish the offer with the `V4External`
+    /// candidate. `replace` purges a previous external address (a renewal
+    /// that moved the mapping). The mapping candidate wins the addr dedupe
+    /// over anything published at the same address (it was just created
+    /// against the live gateway).
+    async fn on_mapping_landed(
+        &self, entry: MappingEntry, replace: Option<SocketAddr>,
+    ) {
+        *self.mapping.lock().await = Some(entry.clone());
+        let external = entry.mapping.external;
+        let cached = self.published.lock().unwrap().clone();
+        if cached.is_empty() {
+            // Phase A has not published yet; its build_and_publish merges
+            // the stored mapping (ordering-safe in both directions).
+            return;
+        }
+        let mut offer: Vec<Candidate> = cached
+            .into_iter()
+            .filter(|c| c.addr != external && Some(c.addr) != replace)
+            .collect();
+        offer.push(Candidate {
+            addr: external,
+            kind: CandidateKind::V4External,
+        });
+        offer.sort_by_key(|c| (c.rank(), c.addr));
+        offer.dedup();
+        let epoch = self.current_epoch();
+        match self.signal.register(&offer, epoch).await {
+            Ok(()) => {
+                self.record_published(&offer);
+                log::info!(
+                    "p2p: upnp mapping published as v4_external {} (device \
+                     {}, epoch {epoch})",
+                    external,
+                    self.signal.device()
+                );
+            },
+            Err(e) => log::warn!(
+                "p2p: upnp mapping publish failed (monitor keepalive will \
+                 retry): {e}"
+            ),
+        }
+    }
+
+    /// Monitor-side renewal: when [`Mapping::renew_at`] (lease/2 of the
+    /// granted lifetime) has passed, renew with 2 retries 1s apart.
+    /// Success arms the next renew_at (and republishes when the gateway
+    /// reassigned a different external address); exhaustion drops the
+    /// mapping and republishes WITHOUT the upnp candidate — the DNAT may
+    /// have expired and a stale candidate would waste leaf probes. The
+    /// renewal runs inline in the monitor loop (worst case ~14s): the
+    /// monitor's other duties are low-frequency ticks, and spawning it
+    /// would race the shutdown-delete path.
+    async fn on_upnp_renew_tick(&self) {
+        let Some(entry) = self.mapping.lock().await.clone() else {
+            return;
+        };
+        if entry.mapping.renew_at > Instant::now() {
+            return;
+        }
+        let via = entry.mapping.via;
+        log::info!(
+            "p2p: upnp mapping renewal due (via {via}, external {})",
+            entry.mapping.external
+        );
+        for attempt in 1..=UPNP_RENEW_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(UPNP_RENEW_RETRY_GAP).await;
+            }
+            let renewed = tokio::time::timeout(
+                UPNP_RENEW_ATTEMPT_BUDGET,
+                natmap::renew(&entry.mapping, entry.gateway, entry.local_ip),
+            )
+            .await;
+            match renewed {
+                Ok(Ok(mapping)) => {
+                    let next = MappingEntry {
+                        gateway: entry.gateway,
+                        local_ip: entry.local_ip,
+                        mapping,
+                    };
+                    if next.mapping.external != entry.mapping.external {
+                        log::info!(
+                            "p2p: upnp mapping renewed with a NEW external \
+                             address {} → {} — republishing",
+                            entry.mapping.external,
+                            next.mapping.external
+                        );
+                        self.on_mapping_landed(
+                            next,
+                            Some(entry.mapping.external),
+                        )
+                        .await;
+                    } else {
+                        log::info!(
+                            "p2p: upnp mapping renewed via {via} (lease \
+                             {}s, next attempt at lease/2)",
+                            next.mapping.lease.as_secs()
+                        );
+                        *self.mapping.lock().await = Some(next);
+                    }
+                    return;
+                },
+                Ok(Err(e)) => log::warn!(
+                    "p2p: upnp mapping renewal attempt \
+                     {attempt}/{UPNP_RENEW_ATTEMPTS} failed: {e}"
+                ),
+                Err(_) => log::warn!(
+                    "p2p: upnp mapping renewal attempt \
+                     {attempt}/{UPNP_RENEW_ATTEMPTS} exceeded \
+                     {UPNP_RENEW_ATTEMPT_BUDGET:?}"
+                ),
+            }
+        }
+        log::warn!(
+            "p2p: upnp mapping renewal failed after \
+             {UPNP_RENEW_ATTEMPTS} attempts — dropping the mapping and \
+             republishing without the upnp candidate (the DNAT may have \
+             expired)"
+        );
+        let external = entry.mapping.external;
+        *self.mapping.lock().await = None;
+        let cached = self.published.lock().unwrap().clone();
+        if cached.is_empty() {
+            return;
+        }
+        // Same rebuild contract as the keepalive DDNS path: drop the
+        // mapping's address, then re-merge the statics so a user static
+        // candidate that shared the address survives the mapping loss.
+        let offer: Vec<Candidate> =
+            cached.into_iter().filter(|c| c.addr != external).collect();
+        let statics =
+            resolve_candidate_strings(&self.config.static_candidates).await;
+        let static_addrs: HashSet<SocketAddr> =
+            statics.iter().map(|c| c.addr).collect();
+        let offer = merge_static_candidates(offer, statics);
+        let epoch = self.current_epoch();
+        match self.signal.register(&offer, epoch).await {
+            Ok(()) => {
+                self.record_published(&offer);
+                *self.static_addrs.lock().unwrap() = static_addrs;
+            },
+            Err(e) => log::warn!(
+                "p2p: upnp mapping drop republish failed (keepalive \
+                 retries): {e}"
+            ),
+        }
+    }
+
+    /// Shutdown path: delete the gateway mapping best-effort (bounded —
+    /// never blocks teardown past [`UPNP_DELETE_BUDGET`]; an expired lease
+    /// is the router's own backstop). Mirrors H1's shutdown observation:
+    /// the monitor `select!`s on the cancellation token, so a future
+    /// graceful-shutdown path gets the delete; task-abort teardown (the
+    /// registry's `background_abort_handles`) skips it, exactly as H1
+    /// documents.
+    async fn delete_mapping_on_shutdown(&self) {
+        let Some(entry) = self.mapping.lock().await.clone() else {
+            return;
+        };
+        log::info!(
+            "p2p: deleting the upnp mapping on shutdown (via {}, external \
+             {})",
+            entry.mapping.via,
+            entry.mapping.external
+        );
+        if tokio::time::timeout(
+            UPNP_DELETE_BUDGET,
+            natmap::delete(&entry.mapping, entry.gateway),
+        )
+        .await
+        .is_err()
+        {
+            log::warn!(
+                "p2p: upnp mapping delete exceeded the \
+                 {UPNP_DELETE_BUDGET:?} shutdown budget — the router will \
+                 expire it with the lease"
+            );
         }
     }
 
@@ -665,6 +963,131 @@ fn merge_static_candidates(
     offer.sort_by_key(|c| (c.rank(), c.addr));
     offer.dedup();
     offer
+}
+
+/// Overlay the hub's UPnP mapping candidate (`V4External`) onto an offer.
+/// The mapping was just created against the live gateway, so it is
+/// authoritative — it wins the addr dedupe over a static candidate at the
+/// same address (contrast [`merge_static_candidates`], where statics win).
+/// No-op when no mapping has landed yet; this is what keeps every publish
+/// path (phase A, re-punch, mapping landing) converging on the same set.
+async fn merge_mapping_candidate(
+    mut offer: Vec<Candidate>,
+    mapping: &tokio::sync::Mutex<Option<MappingEntry>>,
+) -> Vec<Candidate> {
+    let Some(entry) = mapping.lock().await.clone() else {
+        return offer;
+    };
+    let addr = entry.mapping.external;
+    offer.retain(|c| c.addr != addr);
+    offer.push(Candidate {
+        addr,
+        kind: CandidateKind::V4External,
+    });
+    offer.sort_by_key(|c| (c.rank(), c.addr));
+    offer.dedup();
+    offer
+}
+
+/// The internal address a mapping request carries: the punch socket IS the
+/// wildcard-bound listener, so its own ip is unspecified — derive the hub's
+/// actual LAN v4 from the gathered candidates. IGD `NewInternalClient` and
+/// the PCP client-IP field must name a real host address: no wildcard DNAT.
+fn mapping_local_ip(local: SocketAddr, exclude_ifaces: &[String]) -> IpAddr {
+    if let IpAddr::V4(v4) = local.ip()
+        && !v4.is_unspecified()
+    {
+        return local.ip();
+    }
+    gather_local_candidates(exclude_ifaces)
+        .into_iter()
+        .find(|c| c.kind == CandidateKind::V4Lan)
+        .map(|c| c.addr.ip())
+        .unwrap_or(local.ip())
+}
+
+/// Resolve the gateway and request the hub's port mapping (H2, hub side
+/// only). The gateway comes from the test override or the OS default;
+/// everything is budgeted and every failure path logs exactly one line and
+/// returns None — pure-incremental, the candidate set is untouched.
+async fn request_mapping_entry(
+    config: &EngineConfig, local: SocketAddr,
+) -> Option<MappingEntry> {
+    let gateway = match config.upnp_test_gateway {
+        Some(gateway) => gateway,
+        None => {
+            match tokio::time::timeout(
+                UPNP_GATEWAY_BUDGET,
+                natmap::default_gateway(),
+            )
+            .await
+            {
+                Ok(Ok(gateway)) => gateway,
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "p2p: upnp mapping skipped — no default gateway: {e}"
+                    );
+                    return None;
+                },
+                Err(_) => {
+                    log::warn!(
+                        "p2p: upnp mapping skipped — default-gateway \
+                         lookup exceeded {UPNP_GATEWAY_BUDGET:?}"
+                    );
+                    return None;
+                },
+            }
+        },
+    };
+    let local_ip = mapping_local_ip(local, &config.exclude_ifaces);
+    log::info!(
+        "p2p: upnp mapping starting (gateway {gateway}, internal \
+         {local_ip}:{}, lease {}s)",
+        local.port(),
+        config.upnp_lease_secs.as_secs()
+    );
+    match tokio::time::timeout(
+        UPNP_MAPPING_BUDGET,
+        natmap::request_mapping(
+            gateway,
+            local.port(),
+            config.upnp_lease_secs,
+            local_ip,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(mapping)) => {
+            log::info!(
+                "p2p: upnp mapping acquired via {} — external {} → \
+                 {local_ip}:{} (lease {}s, renewed at lease/2)",
+                mapping.via,
+                mapping.external,
+                mapping.internal_port,
+                mapping.lease.as_secs()
+            );
+            Some(MappingEntry {
+                gateway,
+                local_ip,
+                mapping,
+            })
+        },
+        Ok(Err(e)) => {
+            log::warn!(
+                "p2p: upnp mapping unavailable — tried NAT-PMP, PCP, UPnP \
+                 IGD: {e}"
+            );
+            None
+        },
+        Err(_) => {
+            log::warn!(
+                "p2p: upnp mapping unavailable — exceeded the \
+                 {UPNP_MAPPING_BUDGET:?} budget (NAT-PMP, PCP, UPnP IGD \
+                 tried)"
+            );
+            None
+        },
+    }
 }
 
 /// Filter peer candidates to the families we hold sockets for, dedupe by
@@ -751,7 +1174,89 @@ mod tests {
         assert!(cfg.stun_servers.is_empty());
         assert!(cfg.exclude_ifaces.is_empty());
         assert!(cfg.static_candidates.is_empty());
+        assert!(!cfg.upnp, "upnp is opt-in");
+        assert_eq!(
+            cfg.upnp_lease_secs,
+            Duration::from_secs(crate::p2p::natmap::DEFAULT_UPNP_LEASE_SECS)
+        );
+        assert!(cfg.upnp_test_gateway.is_none());
         assert_eq!(EngineConfig::default().role, EngineRole::Leaf);
+    }
+
+    #[test]
+    fn mapping_local_ip_prefers_a_concrete_listener_address() {
+        // A concrete v4 listener address passes through (tests bind loopback;
+        // production binds a literal LAN address when listen names one).
+        let local: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        assert_eq!(mapping_local_ip(local, &[]), IpAddr::V4(
+            "127.0.0.1".parse().unwrap()
+        ));
+        // A wildcard listener (the usual `listen = "[::]:4433"` hub) falls
+        // back to the first gathered LAN v4 candidate — real machines have
+        // one, and it must be a v4 LAN address, never a wildcard.
+        let wildcard: SocketAddr = "[::]:4433".parse().unwrap();
+        let derived = mapping_local_ip(wildcard, &[]);
+        assert!(
+            derived.is_ipv4(),
+            "wildcard listener derives a LAN v4: {derived}"
+        );
+        assert!(!derived.is_unspecified());
+    }
+
+    #[tokio::test]
+    async fn merge_mapping_candidate_wins_the_addr_dedupe() {
+        // The mapping was just created against the live gateway: it wins
+        // the addr dedupe over a static candidate at the same address —
+        // the reverse of merge_static_candidates' precedence.
+        let mapping_addr: SocketAddr = "203.0.113.9:4433".parse().unwrap();
+        let entry = MappingEntry {
+            gateway: "192.168.1.1".parse().unwrap(),
+            local_ip: "192.168.1.7".parse().unwrap(),
+            mapping: Mapping {
+                external: mapping_addr,
+                internal_port: 4433,
+                lease: Duration::from_secs(300),
+                via: crate::p2p::natmap::MappingVia::NatPmp,
+                renew_at: Instant::now() + Duration::from_secs(150),
+                state: crate::p2p::natmap::MappingState::None,
+            },
+        };
+        let offer = vec![
+            Candidate {
+                addr: "[2001:db8::9]:4433".parse().unwrap(),
+                kind: CandidateKind::V6Direct,
+            },
+            Candidate {
+                addr: mapping_addr,
+                kind: CandidateKind::V4Reflexive,
+            },
+        ];
+        let merged =
+            merge_mapping_candidate(offer, &tokio::sync::Mutex::new(
+                Some(entry),
+            ))
+            .await;
+        let kinds: Vec<CandidateKind> =
+            merged.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![CandidateKind::V6Direct, CandidateKind::V4External],
+            "the reflexive entry at the mapping's address is replaced: \
+             {merged:?}"
+        );
+        // No mapping → the offer passes through untouched.
+        let plain = vec![Candidate {
+            addr: "192.168.1.7:0".parse().unwrap(),
+            kind: CandidateKind::V4Lan,
+        }];
+        let untouched =
+            merge_mapping_candidate(plain, &tokio::sync::Mutex::new(None))
+                .await;
+        assert_eq!(
+            untouched[0].kind,
+            CandidateKind::V4Lan,
+            "no mapping: offer unchanged"
+        );
     }
 
     #[test]
@@ -1091,5 +1596,206 @@ mod tests {
                 body.candidates
             );
         }
+    }
+
+    // --- hub_prepare + upnp mapping (H2, fake gateway on loopback) ---
+
+    /// Fake NAT-PMP gateway bound to 127.0.0.1:5351 (the port the mapping
+    /// client targets). Answers opcode 0 with `public_ip` and opcode 1
+    /// with `external_port`/`lifetime_secs`; `refuse` flips opcode 1 to
+    /// "out of resources" (result 4) so the renewal-drop scenario can be
+    /// driven over the wire. Both scenarios run inside ONE test function
+    /// because they share the fixed 5351 port.
+    async fn spawn_fake_gateway_5351(
+        public_ip: std::net::Ipv4Addr, external_port: u16, lifetime_secs: u32,
+    ) -> (Arc<std::sync::atomic::AtomicBool>, tokio::task::JoinHandle<()>)
+    {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        let refuse = Arc::new(AtomicBool::new(false));
+        let socket = {
+            // The previous scenario's abort may still be releasing the
+            // port; retry briefly before giving up.
+            let mut bound = None;
+            for _ in 0..20 {
+                if let Ok(s) = UdpSocket::bind("127.0.0.1:5351").await {
+                    bound = Some(s);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            bound.expect("bind fake gateway 5351 (20 retries)")
+        };
+        let refuse2 = Arc::clone(&refuse);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                let pkt = &buf[..n];
+                if pkt.len() < 2 || pkt[0] != 0 {
+                    continue;
+                }
+                let response: Vec<u8> = match pkt[1] {
+                    0 => {
+                        let mut r = vec![0u8, 0x80, 0, 0];
+                        r.extend_from_slice(&1u32.to_be_bytes());
+                        r.extend_from_slice(&public_ip.octets());
+                        r
+                    },
+                    1 => {
+                        let mut r = vec![0u8, 0x81, 0, 0];
+                        r.extend_from_slice(&2u32.to_be_bytes());
+                        if refuse2.load(Ordering::SeqCst) {
+                            r[2..4].copy_from_slice(&4u16.to_be_bytes());
+                            r.resize(16, 0);
+                        } else {
+                            r.extend_from_slice(&pkt[4..6]);
+                            r.extend_from_slice(&external_port.to_be_bytes());
+                            r.extend_from_slice(&lifetime_secs.to_be_bytes());
+                        }
+                        r
+                    },
+                    _ => continue,
+                };
+                let _ = socket.send_to(&response, from).await;
+            }
+        });
+        (refuse, task)
+    }
+
+    const UPNP_CANDIDATE_TEXT: &str = "\"203.0.113.1:54321\"";
+
+    /// Hub engine with `upnp` on and the gateway overridden to loopback —
+    /// the `#[doc(hidden)] EngineConfig::upnp_test_gateway` seam lets the
+    /// real `natmap::request_mapping` path (real wire bytes, real merge)
+    /// run against the fake responder.
+    async fn spawn_upnp_engine(
+        captured_addr: SocketAddr, lease_secs: u64,
+    ) -> Arc<PunchEngine> {
+        Arc::new(PunchEngine::new(
+            EngineConfig {
+                role: EngineRole::Hub,
+                hub_probe_window: Duration::from_millis(400),
+                hub_probe_interval: Duration::from_millis(100),
+                keepalive_secs: 1,
+                upnp: true,
+                upnp_test_gateway: Some("127.0.0.1".parse().unwrap()),
+                upnp_lease_secs: Duration::from_secs(lease_secs),
+                ..EngineConfig::new(EngineRole::Hub)
+            },
+            AnySignal::hermes(crate::p2p::signal::SignalConfig {
+                signal_url: format!("http://{captured_addr}"),
+                punch_token: "tok".to_string(),
+                device: "hub".to_string(),
+                stun_servers: Vec::new(),
+            }),
+        ))
+    }
+
+    #[tokio::test]
+    async fn hub_prepare_upnp_mapping_lands_then_renewal_drop_republishes() {
+        let _ = env_logger::try_init();
+        use std::sync::atomic::Ordering;
+
+        // --- scenario 1: the mapping lands → the offer gains the
+        // v4_external candidate via the monitor's watch path.
+        let (_refuse, fake) =
+            spawn_fake_gateway_5351("203.0.113.1".parse().unwrap(), 54321, 3600)
+                .await;
+        let (addr, captured) = spawn_signal_mock().await;
+        let engine = spawn_upnp_engine(addr, 3600).await;
+        PunchEngine::spawn_monitor(&engine);
+        let socket = PunchSocket::bind_at("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.hub_prepare(socket),
+        )
+        .await
+        .expect("hub_prepare budget")
+        .expect("phase A ends on window expiry");
+        drop(prepared);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let published = captured.lock().unwrap().iter().any(|r| {
+                r.path == "/punch/register"
+                    && r.body.contains(UPNP_CANDIDATE_TEXT)
+                    && r.body.contains("v4_external")
+            });
+            if published {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the upnp mapping candidate never reached signaling"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        fake.abort();
+        let _ = fake.await;
+
+        // --- scenario 2: a short lease (renew_at = lease/2 = 1s) plus a
+        // gateway that starts refusing → renewal fails after 3 attempts →
+        // the mapping is dropped and the offer republished WITHOUT it.
+        let (refuse, fake) =
+            spawn_fake_gateway_5351("203.0.113.1".parse().unwrap(), 54321, 2)
+                .await;
+        let (addr, captured) = spawn_signal_mock().await;
+        let engine = spawn_upnp_engine(addr, 2).await;
+        PunchEngine::spawn_monitor(&engine);
+        let socket = PunchSocket::bind_at("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.hub_prepare(socket),
+        )
+        .await
+        .expect("hub_prepare budget")
+        .expect("phase A ends on window expiry");
+        drop(prepared);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut landed_index: Option<usize> = None;
+        loop {
+            let registers: Vec<CapturedRequest> = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/punch/register")
+                .cloned()
+                .collect();
+            if let Some(index) = landed_index {
+                // Any register after the landing that lacks the candidate
+                // proves the drop republish (keepalives re-register the
+                // cached set, so this repeats every second after the drop).
+                if registers[index + 1..]
+                    .iter()
+                    .any(|r| !r.body.contains(UPNP_CANDIDATE_TEXT))
+                {
+                    break;
+                }
+            } else if let Some(index) = registers
+                .iter()
+                .position(|r| r.body.contains(UPNP_CANDIDATE_TEXT))
+            {
+                landed_index = Some(index);
+                // The mapping landed — now make the gateway refuse renewals.
+                refuse.store(true, Ordering::SeqCst);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the renewal drop was never observed (landed: \
+                 {landed_index:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        fake.abort();
+        let _ = fake.await;
     }
 }

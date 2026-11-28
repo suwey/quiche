@@ -13,6 +13,10 @@
 //!   v6 (`V6Direct`), LAN v4 (`V4Lan`) and STUN-reflexive (`V4Reflexive`),
 //!   plus the user-asserted external v4 (`V4External` — manual DNAT/DDNS,
 //!   resolved from config strings per punch epoch / keepalive cycle).
+//! - [`natmap`] — automatic NAT-PMP/PCP/UPnP-IGD port mapping (hub side,
+//!   opt-in): asks the default gateway for a UDP mapping of the punch
+//!   socket's port and hands the assigned external address back as a
+//!   `V4External` candidate — the automated form of the manual DNAT.
 //! - [`sock`] — the punch socket: one bypass-bound UDP socket that walks
 //!   the phases `gather → probe/punch → connect` and is then released to
 //!   the QUIC data plane via `Socket::try_from`.
@@ -41,6 +45,7 @@
 
 pub mod candidate;
 pub mod engine;
+pub mod natmap;
 pub mod signal;
 pub mod sock;
 pub mod stun;

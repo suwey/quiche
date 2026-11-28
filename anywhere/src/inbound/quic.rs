@@ -315,6 +315,15 @@ impl QuicInbound {
         // every keepalive cycle for DDNS freshness.
         engine_config.static_candidates =
             hub.candidates.clone().unwrap_or_default();
+        // Opt-in automatic UPnP/NAT-PMP/PCP port mapping: the engine asks
+        // the default gateway concurrently with phase A and republishes
+        // the offer with the assigned external address. natmap clamps the
+        // requested lease to [30s, 86400s].
+        engine_config.upnp = hub.upnp;
+        engine_config.upnp_lease_secs = Duration::from_secs(
+            hub.upnp_lease_secs
+                .unwrap_or(crate::p2p::natmap::DEFAULT_UPNP_LEASE_SECS),
+        );
         let signal = AnySignal::hermes(SignalConfig {
             signal_url,
             punch_token,

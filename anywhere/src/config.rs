@@ -230,6 +230,22 @@ pub struct P2pHubConfig {
     /// (`p2p_hub_candidates_require_signal_url`).
     #[serde(default)]
     pub candidates: Option<Vec<String>>,
+    /// Opt-in automatic UPnP/NAT-PMP/PCP port mapping: the hub asks its
+    /// default gateway (NAT-PMP 2s → PCP 2s → UPnP IGD 8s) for a UDP
+    /// mapping of the punch socket's port and publishes the assigned
+    /// external address as a `v4_external` candidate. Requires
+    /// `signal_url` — the router assigns a RANDOM external port at
+    /// runtime and only signaling can deliver it
+    /// (`p2p_hub_upnp_require_signal_url`). Failure is a silent degrade:
+    /// punching continues without the candidate.
+    #[serde(default)]
+    pub upnp: bool,
+    /// Requested mapping lease in seconds (default 300). `natmap` clamps
+    /// to [30, 86400] and the gateway may grant less; renewal runs at
+    /// lease/2 of the granted lifetime and the mapping is deleted
+    /// best-effort on shutdown.
+    #[serde(default)]
+    pub upnp_lease_secs: Option<u64>,
 }
 
 /// REALITY inbound section — field names mirror xray's REALITYConfig

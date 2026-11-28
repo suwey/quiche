@@ -77,6 +77,25 @@ impl PunchEngine {
             self.current_epoch()
         );
 
+        // H2: with `upnp` on, ask the default gateway for a UDP port
+        // mapping CONCURRENTLY with STUN/registration — a slow router (8s
+        // IGD stage) must never serialize phase-A startup. The result
+        // flows back through the engine's watch channel; the monitor
+        // stores it and republishes the offer with the `V4External`
+        // candidate (mapping wins the addr dedupe). Failure logs one
+        // warning inside the task and the candidate set stays as it was.
+        if self.config.upnp {
+            let mapping_tx = self.mapping_tx.clone();
+            let config = self.config.clone();
+            tokio::spawn(async move {
+                if let Some(entry) =
+                    super::request_mapping_entry(&config, local).await
+                {
+                    let _ = mapping_tx.send(Some(entry));
+                }
+            });
+        }
+
         let reflexives = self.discover_reflexives(&socket).await;
         let locals = gather_local_candidates(&self.config.exclude_ifaces);
         // One published set: local + reflexive candidates, plus the
@@ -92,8 +111,12 @@ impl PunchEngine {
         // Signal task: poll the leaf's candidates (1s cadence) and
         // re-register our set every keepalive. Updates flow through a watch
         // channel; identical sets are filtered so the probe loop only wakes
-        // when the leaf actually changed.
-        let published = self.published.lock().unwrap().clone();
+        // when the leaf actually changed. The keepalive re-registers the
+        // LATEST engine-published set (the `published` watch), not a
+        // spawn-time snapshot — otherwise a UPnP mapping landing mid-phase-A
+        // (or a monitor re-punch) would be flapped back out by this task for
+        // up to one keepalive cycle.
+        let published_rx = self.published_tx.subscribe();
         let (leaf_tx, mut leaf_rx) = watch::channel(Vec::new());
         let signal = self.signal.clone();
         let keepalive = Duration::from_secs(self.config.keepalive_secs);
@@ -127,6 +150,14 @@ impl PunchEngine {
                         },
                     },
                     _ = ka_tick.tick() => {
+                        // Clone out and drop the watch guard BEFORE the
+                        // register await (the guard is not Send). Empty =
+                        // nothing published yet; registering an empty set
+                        // would clear the worker's device entry.
+                        let published = published_rx.borrow().clone();
+                        if published.is_empty() {
+                            continue;
+                        }
                         if let Err(e) = signal.register(&published, epoch).await {
                             log::warn!(
                                 "p2p: hub keepalive re-register failed: {e}"

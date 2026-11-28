@@ -1,10 +1,10 @@
 # anywhere P2P 打洞（UDP hole punching）
 
 > leaf（手机/随身设备）↔ hub（家里）直连 UDP 路径，打不穿自动落中转。
-> 依据源码：`anywhere/src/p2p/`（engine/signal/stun/candidate/sock）、
-> `src/outbound/p2p.rs`、`src/inbound/quic.rs`（`bypass` + `p2p_hub`）、
-> `deploy/hermes/src/punch.ts`。示例配置：`config/p2p-hub.toml`、
-> `config/p2p-leaf.toml`。
+> 依据源码：`anywhere/src/p2p/`（engine/signal/stun/candidate/sock/
+> natmap）、`src/outbound/p2p.rs`、`src/inbound/quic.rs`
+> （`bypass` + `p2p_hub`）、`deploy/hermes/src/punch.ts`。
+> 示例配置：`config/p2p-hub.toml`、`config/p2p-leaf.toml`。
 
 ## 1. 拓扑
 
@@ -33,10 +33,11 @@
 1. **v6 优先**。候选分类 `CandidateKind::rank`：`V6Direct(0) <
    V4External(1) < V4Lan(2) < V4Reflexive(3)`（`p2p/candidate.rs`）。全球
    单播 v6 端点中间没有 NAT，不需要针孔；`V4External` 是用户/网关断言的
-   外部可达 v4（手动 DNAT 端口转发 + DDNS，UPnP 之后复用同一 kind）——
-   它的保证来自转发规则而非探测，地址无关（对 endpoint-dependent 的
-   hub NAT 同样成立），所以排在反射地址之前；LAN 仍高于反射（同 LAN
-   leaf 场景）。探测竞速与静态候选的排序都按此 rank。
+   外部可达 v4（手动 DNAT 端口转发 + DDNS；UPnP/NAT-PMP 自动映射复用
+   同一 kind，见 3.5）——它的保证来自转发规则而非探测，地址无关（对
+   endpoint-dependent 的 hub NAT 同样成立），所以排在反射地址之前；
+   LAN 仍高于反射（同 LAN leaf 场景）。探测竞速与静态候选的排序都按
+   此 rank。
 2. **hub 先探后听（probe-before-Initials）**。v6 有状态防火墙：入站
    包若无出站流对应项则丢弃，而叶子的 QUIC Initial 恰是它在打洞
    socket 上的第一批出站包。`tokio_quiche::listen` 会吃掉 socket，
@@ -192,7 +193,57 @@ IP 字面量，DDNS 无处可填）。这是有公网 v4（或 DNAT 过的 v4）
 - 校验：`p2p_hub.candidates` 配了但没配 `signal_url` 会被
   `p2p_hub_candidates_require_signal_url` 拒绝（没有信令就没有消费者）。
 
-### 3.5 Android
+### 3.5 UPnP/NAT-PMP 自动映射（可选）
+
+v4 hub 侧针孔的第三种来路（前两种是 3.4 的手动 DNAT 和 reflexive）：
+hub 主动向家用路由器请求 UDP 端口映射，把网关分配的外部地址作为
+`v4_external` 候选发布——零手工配置，地址无关（对 endpoint-dependent
+的 hub NAT 同样成立）。`p2p/natmap.rs` 实现，hub 侧 only，opt-in，
+纯增量（失败 = 一条 warn，打洞行为与不开时完全一致）。
+
+```toml
+[inbounds.p2p_hub]
+signal_url = "https://hermes.example.com"   # 必须信令模式（见下）
+upnp = true
+upnp_lease_secs = 300                        # 可选，默认 300
+```
+
+机制与默认值：
+
+- **协议尝试顺序**：NAT-PMP（RFC 6886，2s）→ PCP MAP（RFC 6887，
+  opcode 1，2s）→ UPnP IGD（SSDP M-SEARCH `WANIPConnection:2` → `:1` →
+  `WANPPPConnection:1` + SOAP，8s）。UDP 重传为压缩的 250/500/1000ms
+  三发（与 STUN 客户端同一 interactive 预算哲学）；IGD 的 SOAP 请求遇
+  718（端口冲突）换随机端口重试一次，遇 725（仅永久租约）改租约 0 重试。
+- **与 phase A 并发**：映射请求是独立任务（整体预算 10s），不阻塞
+  STUN/注册；映射落地经 watch 通道回 monitor → 立即重发布（epoch 不变，
+  候选集多一条 `v4_external` 网关WAN:端口）。同地址去重时映射条目优先
+  （它是对活网关刚创建的，最权威）。
+- **租约语义**：请求租约钳位 [30s, 86400s]；网关实批多少就认多少，
+  **lease/2** 时 monitor 续租（2 次重试、间隔 1s）；续租成功 → 顺延；
+  网关换了外部地址 → 用新地址重发布；3 次全败 → 丢弃映射并重发布
+  **不带** upnp 候选（DNAT 可能已过期，残留候选只会浪费叶子探测）。
+- **关闭清理**：monitor 观察到 shutdown 取消时尽力删除映射
+  （NAT-PMP lifetime-0 / PCP MAP lifetime 0 / IGD DeletePortMapping，
+  3s 预算封顶）；进程被 abort 砍掉时无清理，靠租约自然过期兜底
+  （与 H1 monitor 的 shutdown 观察语义一致）。
+- **安全默认**：外部端口随机（NAT-PMP/PCP 请求端口 0 由网关选；
+  IGD 在 40000–60000 随机，避开固定端口扫描特征）；仅 UDP、无通配
+  DNAT（`NewInternalClient` = hub 实际 LAN 地址）；短租约 + 关闭删除。
+- **网关流量全走 bypass**（macOS 源绑定 + `IP_BOUND_IF` / Linux
+  `SO_MARK` / Windows `IP_UNICAST_IF`）——映射流量进自家 TUN 就成了
+  自 DDoS 形态，与 punch socket 同一纪律。
+- **默认网关发现**：macOS `route -n get default`、Linux
+  `/proc/net/route`、Windows `GetIpForwardTable` 0.0.0.0/0 行；
+  Android 未实现（跳过映射并 warn）。
+- **必须信令模式**：网关在运行时分配**随机**外部端口，静态 candidates
+  模式无法预知；`upnp = true` 而无 `signal_url` 会被
+  `p2p_hub_upnp_require_signal_url` 拒绝。
+- **限界**：路由器重启/换 WAN 后映射丢失只会在续租失败时降级为普通
+  打洞，hub 进程重启（或下次 listener 启动）才会重新请求映射；双侧
+  CGNAT（网关报私网 WAN 地址）会 warn 但仍发布——叶子探测自己分辨。
+
+### 3.6 Android
 
 零应用改动，纯 TOML 透传：`ProxyVpnService` 把 `filesDir/anywhere.toml`
 读成字符串经 `EngineBridge.startEngine(config, tunFd, …)` 交给 Rust
@@ -247,6 +298,28 @@ punch socket 已由 `bind_udp_bypass` 的 Android 分支自动 `protect()`。
 - **hub 降级**：`QuicInbound: p2p hub phase A failed: …` 只出现在
   socket 级错误（信令失败不产生 Err）；此前会先看到
   `QuicInbound: p2p_hub set without signal_url — serving plain QUIC`。
+- **UPnP 自动映射（3.5）的日志序列**（真机回环 fake 网关实测）：
+  - 成功：`p2p: upnp mapping starting (gateway 192.168.1.1, internal
+    192.168.1.7:4433, lease 300s)` →
+    `p2p: upnp mapping acquired via NAT-PMP — external 203.0.113.1:54321
+    → 192.168.1.7:4433 (lease 3600s, renewed at lease/2)` →
+    `p2p: upnp mapping published as v4_external 203.0.113.1:54321
+    (device hub, epoch 0)`。
+  - 全部协议失败（一条 warn，继续普通打洞）：
+    `p2p: upnp mapping unavailable — tried NAT-PMP, PCP, UPnP IGD: …`；
+    网关发现失败先看到
+    `p2p: upnp mapping skipped — no default gateway: …`。
+  - 续租：`p2p: upnp mapping renewal due (via NAT-PMP, external …)` →
+    `p2p: upnp mapping renewed via NAT-PMP (lease 3600s, next attempt at
+    lease/2)`；失败三次后
+    `p2p: upnp mapping renewal failed after 3 attempts — dropping the
+    mapping and republishing without the upnp candidate (the DNAT may
+    have expired)`。
+  - 关闭：`p2p: deleting the upnp mapping on shutdown (via NAT-PMP,
+    external …)` → `p2p: upnp mapping delete sent (via NAT-PMP, …)`；
+    3s 预算超时则
+    `p2p: upnp mapping delete exceeded the 3s shutdown budget — the
+    router will expire it with the lease`。
 
 ## 5. 真机验证清单
 
@@ -272,10 +345,11 @@ punch socket 已由 `bind_udp_bypass` 的 Android 分支自动 `protect()`。
 - **hub phase B 缺席**：`listen` 吃掉 socket 后 hub 不再主动探测；
   路径级 NAT 重绑定靠 quiche 被动迁移兜，恢复手段 = 重打 epoch。
   leaf→hub 方向的重打靠 monitor 重注册 + 下次拨号。
-- **UPnP / NAT-PMP 未实现**：v4 hub 侧针孔的自动租约要手动；手动 DNAT
-  场景可用 `[inbounds.p2p_hub] candidates` 把保证可达的外部地址发布给
-  leaf（见 3.4），UPnP 租约的自动发布留给后续版本（复用同一
-  `v4_external` kind 与发布路径）。
+- **UPnP/NAT-PMP 自动映射已实现（3.5）**：opt-in（`upnp = true`）、
+  仅信令模式；映射丢失（路由器重启/租约到期且续租失败）即降级为普通
+  打洞，重新请求要等 hub 进程重启/下次 listener 启动——运行期不自动
+  重请求是刻意的（避免失败循环）；手动 DNAT 场景仍可用 3.4 的
+  `candidates`。
 - **QUIC datagram（RFC 9221）未启用**：UDP 现走 UoT v2 over H3 流
   （可靠流 + 会话语义），datagram 帧路径留给后续版本。
 - **p2p fallback 链不存在**：星型图由校验强制

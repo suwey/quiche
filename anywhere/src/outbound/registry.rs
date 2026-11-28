@@ -53,6 +53,10 @@ use crate::relay::StreamRelay;
 ///   `candidates` are set without `signal_url` (static external
 ///   candidates are published through signaling; with no signaling they
 ///   would never reach a leaf)
+/// - `p2p_hub_upnp_require_signal_url` — `[inbounds.p2p_hub]` `upnp = true`
+///   without `signal_url` (the gateway assigns a random external port at
+///   runtime; only signaling can publish it to a leaf — static-candidate
+///   mode cannot know the address in advance)
 ///
 /// The UI layer adds transport-level keys around these (`config_parse_error`,
 /// `config_read_error`, `config_write_error`, `no_config_path`,
@@ -383,13 +387,15 @@ impl OutboundRegistry {
     }
 
     /// P2P hub inbound integrity: `[inbounds.p2p_hub]` `candidates` (the
-    /// user-asserted DNAT/DDNS external addresses) are published through
-    /// signaling, so they only make sense when `signal_url` is set — a
-    /// hub without it runs no punch engine at all and the candidates
-    /// would never reach a leaf. Deliberately NOT checked here: the
-    /// candidate strings themselves (hostnames are legal; resolution is
-    /// per-epoch and skip+warn). Shared verbatim by startup, the web-UI
-    /// save path, and `anywhere -t` like the rest of validate_config_refs.
+    /// user-asserted DNAT/DDNS external addresses) and `upnp` (the
+    /// automatic NAT-PMP/PCP/IGD mapping) are published through signaling,
+    /// so they only make sense when `signal_url` is set — a hub without it
+    /// runs no punch engine at all, and a dynamic mapping's randomly
+    /// assigned external port has no other way to reach a leaf. Deliberately
+    /// NOT checked here: the candidate strings themselves (hostnames are
+    /// legal; resolution is per-epoch and skip+warn). Shared verbatim by
+    /// startup, the web-UI save path, and `anywhere -t` like the rest of
+    /// validate_config_refs.
     fn check_p2p_hub_refs(
         inbounds: &[InboundConfig],
     ) -> Result<(), ConfigError> {
@@ -399,9 +405,6 @@ impl OutboundRegistry {
             };
             let has_candidates =
                 hub.candidates.as_ref().is_some_and(|c| !c.is_empty());
-            if !has_candidates {
-                continue;
-            }
             let has_signal = hub
                 .signal_url
                 .as_deref()
@@ -414,15 +417,28 @@ impl OutboundRegistry {
                     .as_deref()
                     .filter(|t| !t.is_empty())
                     .unwrap_or("quic");
-                return Err(ConfigError {
-                    key: "p2p_hub_candidates_require_signal_url",
-                    detail: format!(
-                        "p2p_hub inbound '{name}': candidates require \
-                         signal_url (static external candidates are \
-                         published through signaling; without it they \
-                         would never reach a leaf)"
-                    ),
-                });
+                if has_candidates {
+                    return Err(ConfigError {
+                        key: "p2p_hub_candidates_require_signal_url",
+                        detail: format!(
+                            "p2p_hub inbound '{name}': candidates require \
+                             signal_url (static external candidates are \
+                             published through signaling; without it they \
+                             would never reach a leaf)"
+                        ),
+                    });
+                }
+                if hub.upnp {
+                    return Err(ConfigError {
+                        key: "p2p_hub_upnp_require_signal_url",
+                        detail: format!(
+                            "p2p_hub inbound '{name}': upnp = true \
+                             requires signal_url (the gateway assigns a \
+                             random external port at runtime; only \
+                             signaling can publish it to a leaf)"
+                        ),
+                    });
+                }
             }
         }
         Ok(())
@@ -1589,6 +1605,57 @@ mod tests {
         )
         .unwrap();
         assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    #[test]
+    fn p2p_hub_upnp_requires_signal_url() {
+        // upnp = true without signal_url: the gateway assigns a RANDOM
+        // external port at runtime, so static-candidate mode has no way to
+        // publish the mapping (only signaling reaches the leaf).
+        let config = Config::from_string(
+            "[[inbounds]]\n\
+             type = \"quic\"\n\
+             listen = \"[::]:4433\"\n\
+             [inbounds.p2p_hub]\n\
+             upnp = true\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "p2p_hub_upnp_require_signal_url", "{err}");
+        assert!(err.to_string().contains("random external port"), "{err}");
+
+        // With signal_url the flag is accepted (the happy path; also with
+        // an explicit lease).
+        let config = Config::from_string(
+            "[[inbounds]]\n\
+             type = \"quic\"\n\
+             listen = \"[::]:4433\"\n\
+             [inbounds.p2p_hub]\n\
+             signal_url = \"https://hermes.example.com\"\n\
+             upnp = true\n\
+             upnp_lease_secs = 600\n",
+        )
+        .unwrap();
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+
+        // Candidates + upnp without signal_url: the candidates check wins
+        // (same root cause, first-listed key).
+        let config = Config::from_string(
+            "[[inbounds]]\n\
+             type = \"quic\"\n\
+             listen = \"[::]:4433\"\n\
+             [inbounds.p2p_hub]\n\
+             upnp = true\n\
+             candidates = [\"home.example.com:4433\"]\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(
+            err.key, "p2p_hub_candidates_require_signal_url",
+            "{err}"
+        );
     }
 
     #[test]
