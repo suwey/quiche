@@ -294,7 +294,7 @@ mod tests {
     fn known_name_ssh() {
         // SSH has port 22 + sniff match
         let result = parse_protocol("ssh");
-        assert!(result.len() >= 1);
+        assert!(!result.is_empty());
         assert!(result.iter().any(|m| matches!(
             m,
             ProtocolMatch::Sniffed(n) if n == "ssh"

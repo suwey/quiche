@@ -248,7 +248,7 @@ mod tests {
     fn size_jitter_unclamped() {
         let sj = SizeJitter::new(Range::new(100, 200));
         let s = sj.next_raw();
-        assert!(s >= 100 && s <= 200);
+        assert!((100..=200).contains(&s));
     }
 
     #[test]

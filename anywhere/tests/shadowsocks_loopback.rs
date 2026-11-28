@@ -291,7 +291,7 @@ async fn multi_segment_password_works() {
             Destination::from_str(&format!("127.0.0.1:{echo_port}")).unwrap();
 
         let password =
-            format!("{}:{}", b64(&vec![0x11u8; 32]), b64(&vec![0x22u8; 32]));
+            format!("{}:{}", b64(&[0x11u8; 32]), b64(&[0x22u8; 32]));
         let users_toml = format!(
             "[[users]]\nname = \"bob\"\npassword = \"{password}\"\n"
         );
@@ -338,7 +338,7 @@ async fn mixed_users_skip_non_psk_passwords() {
         let dest =
             Destination::from_str(&format!("127.0.0.1:{echo_port}")).unwrap();
 
-        let psk = b64(&vec![0x33u8; 32]);
+        let psk = b64(&[0x33u8; 32]);
         let users_toml = format!(
             "[[users]]\nname = \"anytls-user\"\npassword = \"hunter2\"\n\
              [[users]]\nname = \"ss-user\"\npassword = \"{psk}\"\n"
@@ -361,8 +361,8 @@ async fn wrong_psk_rejected() {
         let dest =
             Destination::from_str(&format!("127.0.0.1:{echo_port}")).unwrap();
 
-        let server_psk = b64(&vec![0x42u8; 32]);
-        let wrong_psk = b64(&vec![0x00u8; 32]);
+        let server_psk = b64(&[0x42u8; 32]);
+        let wrong_psk = b64(&[0x00u8; 32]);
         let users_toml = format!(
             "[[users]]\nname = \"alice\"\npassword = \"{server_psk}\"\n"
         );

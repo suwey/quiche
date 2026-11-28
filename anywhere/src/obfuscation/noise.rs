@@ -249,6 +249,6 @@ mod tests {
         let inj = NoiseInjector::new(config);
         let data = inj.generate_noise_data(100, &[10, 20]);
         assert_eq!(data.len(), 100);
-        assert!(data.iter().all(|&b| b >= 10 && b <= 20));
+        assert!(data.iter().all(|&b| (10..=20).contains(&b)));
     }
 }

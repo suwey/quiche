@@ -1712,6 +1712,100 @@ pub fn cleanup_stale_routing() {
     log::info!("macOS: stale TUN routes / NDP / pf cleaned up");
 }
 
+/// Run a `route` command, returning an error on non-zero exit.
+///
+/// Uses `status()` (not `output()`) so macOS uses `posix_spawn` instead of
+/// `fork()+exec()`. `fork()` is O(RSS): it copies the entire page table even
+/// though pages are copy-on-write. With hundreds of MB of RSS this makes each
+/// command take 0.5-2s instead of ~1ms.
+fn run_route_cmd(args: &[&str]) -> Result<(), String> {
+    log::debug!("route {}", args.join(" "));
+    let mut command = Command::new("route");
+    command.args(args);
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    record_route_command_pid(child.id());
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        // "route delete" may fail if route doesn't exist; log but don't error.
+        if args.contains(&"delete") {
+            log::debug!("route delete (may be already gone)");
+            return Ok(());
+        }
+        return Err(format!(
+            "route {} failed (exit {})",
+            args.join(" "),
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
+}
+/// Run a `pfctl` command, returning an error on non-zero exit.
+///
+/// Uses `status()` (not `output()`) so macOS uses `posix_spawn` instead of
+/// `fork()+exec()`. See [`run_route_cmd`] for rationale.
+fn run_pfctl_cmd(args: &[&str]) -> Result<(), String> {
+    log::debug!("pfctl {}", args.join(" "));
+    let status = Command::new("pfctl")
+        .args(args)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "pfctl {} failed (exit {})",
+            args.join(" "),
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
+}
+
+/// Run a `networksetup` command and return stdout as a string.
+fn run_networksetup_cmd(args: &[&str]) -> String {
+    log::debug!("networksetup {}", args.join(" "));
+    let output = Command::new("networksetup").args(args).output();
+    match output {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+        Err(e) => {
+            log::warn!("networksetup {} failed: {e}", args.join(" "));
+            String::new()
+        },
+    }
+}
+
+/// Get the IPv4 address of the primary physical interface (en0/en1/...).
+fn get_en0_ipv4() -> Option<String> {
+    let iface = default_physical_iface()?;
+    let output = Command::new("ifconfig").args([&iface]).output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("inet ")
+            && let Some(ip) = rest.split_whitespace().next() {
+                return Some(ip.to_string());
+            }
+    }
+    None
+}
+
+/// Find the default physical interface by looking up the default route.
+fn default_physical_iface() -> Option<String> {
+    let output = Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(iface) = line.strip_prefix("interface:") {
+            let iface = iface.trim();
+            if !iface.is_empty() {
+                return Some(iface.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::ifconfig_output_has_global_v4;
@@ -1910,98 +2004,4 @@ mod tests {
         let not_associated = "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLE,MULTICAST>\n\tstatus: associating\n\tinet 192.168.50.30\n";
         assert!(!interface_output_is_ready(not_associated, true));
     }
-}
-
-/// Run a `route` command, returning an error on non-zero exit.
-///
-/// Uses `status()` (not `output()`) so macOS uses `posix_spawn` instead of
-/// `fork()+exec()`. `fork()` is O(RSS): it copies the entire page table even
-/// though pages are copy-on-write. With hundreds of MB of RSS this makes each
-/// command take 0.5-2s instead of ~1ms.
-fn run_route_cmd(args: &[&str]) -> Result<(), String> {
-    log::debug!("route {}", args.join(" "));
-    let mut command = Command::new("route");
-    command.args(args);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    record_route_command_pid(child.id());
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        // "route delete" may fail if route doesn't exist; log but don't error.
-        if args.contains(&"delete") {
-            log::debug!("route delete (may be already gone)");
-            return Ok(());
-        }
-        return Err(format!(
-            "route {} failed (exit {})",
-            args.join(" "),
-            status.code().unwrap_or(-1)
-        ));
-    }
-    Ok(())
-}
-/// Run a `pfctl` command, returning an error on non-zero exit.
-///
-/// Uses `status()` (not `output()`) so macOS uses `posix_spawn` instead of
-/// `fork()+exec()`. See [`run_route_cmd`] for rationale.
-fn run_pfctl_cmd(args: &[&str]) -> Result<(), String> {
-    log::debug!("pfctl {}", args.join(" "));
-    let status = Command::new("pfctl")
-        .args(args)
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!(
-            "pfctl {} failed (exit {})",
-            args.join(" "),
-            status.code().unwrap_or(-1)
-        ));
-    }
-    Ok(())
-}
-
-/// Run a `networksetup` command and return stdout as a string.
-fn run_networksetup_cmd(args: &[&str]) -> String {
-    log::debug!("networksetup {}", args.join(" "));
-    let output = Command::new("networksetup").args(args).output();
-    match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(e) => {
-            log::warn!("networksetup {} failed: {e}", args.join(" "));
-            String::new()
-        },
-    }
-}
-
-/// Get the IPv4 address of the primary physical interface (en0/en1/...).
-fn get_en0_ipv4() -> Option<String> {
-    let iface = default_physical_iface()?;
-    let output = Command::new("ifconfig").args([&iface]).output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("inet ")
-            && let Some(ip) = rest.split_whitespace().next() {
-                return Some(ip.to_string());
-            }
-    }
-    None
-}
-
-/// Find the default physical interface by looking up the default route.
-fn default_physical_iface() -> Option<String> {
-    let output = Command::new("route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let line = line.trim();
-        if let Some(iface) = line.strip_prefix("interface:") {
-            let iface = iface.trim();
-            if !iface.is_empty() {
-                return Some(iface.to_string());
-            }
-        }
-    }
-    None
 }

@@ -1652,9 +1652,6 @@ fn mask_to_ipv4_addr(len: u8) -> Ipv4Addr {
     Ipv4Addr::from(bits.to_be_bytes())
 }
 
-/// Find the utun interface name that has the given address configured.
-/// On macOS, the kernel assigns utunN names automatically; we need to
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,9 +20,10 @@ pub mod windows;
 
 /// Pure-iphlpapi routing primitives for the Windows TUN (no subprocesses).
 /// Windows-only: all types come from windows-sys behind Windows-specific
-/// Cargo features, so the module is only compiled on Windows.
+/// Cargo features, so the module is only compiled on Windows. `pub(crate)`:
+/// p2p/candidate.rs reuses the adapter enumeration for candidate gathering.
 #[cfg(target_os = "windows")]
-pub(super) mod windows_route;
+pub(crate) mod windows_route;
 
 /// Run an arbitrary command, returning an error on non-zero exit.
 /// All shell commands from TUN routing should go through this so
@@ -54,8 +55,8 @@ pub(super) fn run_cmd(
 /// guards' trigger predicate ("the physical interface carries a routable
 /// v6 address"). Link-local (fe80::/10), ULA (fc00::/7), multicast and
 /// loopback all fall outside the range. Pure so every platform's parser
-/// shares one definition and it is testable anywhere.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+/// shares one definition and it is testable anywhere — no cfg gate:
+/// p2p/candidate.rs uses it on every target including Android.
 pub(crate) fn is_global_v6(addr: std::net::Ipv6Addr) -> bool {
     let hextet = u16::from_be_bytes([addr.octets()[0], addr.octets()[1]]);
     (0x2000..=0x3FFF).contains(&hextet)

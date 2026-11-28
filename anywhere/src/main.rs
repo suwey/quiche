@@ -223,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ua = args
             .sub_ua
             .clone()
-            .unwrap_or_else(|| anywhere::fingerprint::subscription_ua());
+            .unwrap_or_else(anywhere::fingerprint::subscription_ua);
         match plan {
             ImportPlan::Subscription { url, out } => {
                 anywhere::subscription::run_subscription(&url, &ua, &out)

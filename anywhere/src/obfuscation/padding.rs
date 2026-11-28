@@ -486,7 +486,7 @@ mod tests {
         assert!(!p.is_empty());
         // HPACK-encoded length should be within [100-2, 1000+2]
         let encoded = hpack_huffman_encoded_len(&p);
-        assert!(encoded >= 98 && encoded <= 1002);
+        assert!((98..=1002).contains(&encoded));
     }
 
     #[test]

@@ -2199,7 +2199,7 @@ mod tests {
             let pair = pool.allocate(&format!("d{i}.test")).await;
             assert!(pool.contains_v6(pair.v6));
             let host = u64::from_be_bytes(pair.v6.octets()[8..16].try_into().unwrap());
-            assert!(host >= 2 && host < 0x10000, "host {host} outside /112");
+            assert!((2..0x10000).contains(&host), "host {host} outside /112");
         }
     }
 

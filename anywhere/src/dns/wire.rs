@@ -470,7 +470,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn walk_reads_type_ttl_and_rdata() {
         let r = response("cdn.example.com", &[300], Some(1800));
         let pos = answers_start(&r).unwrap();

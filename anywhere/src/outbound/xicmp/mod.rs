@@ -63,12 +63,16 @@ use crate::relay::StreamRelay;
 
 use carrier::EchoCarrier;
 
+/// Opens one ICMP carrier per session (raw vs dgram sockets are decided
+/// inside the factory — tests inject a loopback shim through it).
+pub(crate) type CarrierFactory =
+    Arc<dyn Fn() -> std::io::Result<Arc<dyn EchoCarrier>> + Send + Sync>;
+
 pub struct XicmpOutboundClient {
     ips: Vec<IpAddr>,
     dgram: bool,
     password: String,
-    carrier_factory:
-        Option<Arc<dyn Fn() -> std::io::Result<Arc<dyn EchoCarrier>> + Send + Sync>>,
+    carrier_factory: Option<CarrierFactory>,
     /// Built on the first dial, then shared by every session.
     hub: Mutex<Option<Arc<EchoHub>>>,
 }

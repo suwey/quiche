@@ -2222,11 +2222,10 @@ pub(crate) mod testutil {
                                     .collect();
                                 clen = v.parse().unwrap_or(0);
                             }
-                            if let Some(i) = text.find("\r\n\r\n") {
-                                if head.len() >= i + 4 + clen {
+                            if let Some(i) = text.find("\r\n\r\n")
+                                && head.len() >= i + 4 + clen {
                                     break;
                                 }
-                            }
                         },
                     }
                 }
@@ -2384,7 +2383,7 @@ mod tests {
             .await;
             println!(
                 "probe {i}: read {:?} at {:?}",
-                read.map(|r| r.map(|n| n)),
+                read,
                 start.elapsed()
             );
             tokio::time::sleep(Duration::from_secs(1)).await;

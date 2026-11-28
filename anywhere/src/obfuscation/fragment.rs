@@ -761,11 +761,12 @@ mod tests {
         body.extend_from_slice(&extensions);
 
         let body_len = body.len();
-        let mut handshake = Vec::new();
-        handshake.push(0x01);
-        handshake.push((body_len >> 16) as u8 & 0xff);
-        handshake.push((body_len >> 8) as u8 & 0xff);
-        handshake.push(body_len as u8 & 0xff);
+        let mut handshake = vec![
+            0x01,
+            (body_len >> 16) as u8,
+            (body_len >> 8) as u8,
+            body_len as u8,
+        ];
         handshake.extend_from_slice(&body);
 
         let rec_len = handshake.len();

@@ -565,7 +565,7 @@ impl ArqReceiver {
         let keys = self.reorder.buffered_seq_numbers();
         let mut ranges: Vec<(u32, u32)> = Vec::new();
         for k in keys {
-            if (k as u64) < cum as u64 {
+            if k < cum as u64 {
                 continue;
             }
             let k = k as u32;

@@ -236,10 +236,10 @@ tls_fragment = false
     tokio::spawn(run_relay_loop(inbound));
     wait_listening(listen_port).await;
 
-    let client = AnyTlsOutboundClient::from_config(vec![&config.outbounds[0]])
+    
+    AnyTlsOutboundClient::from_config(vec![&config.outbounds[0]])
         .await
-        .expect("anytls outbound from config");
-    client
+        .expect("anytls outbound from config")
 }
 
 /// Write `payload` in 16 KB chunks (the frame limit is 64 KB; the real

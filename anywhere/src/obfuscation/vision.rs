@@ -699,7 +699,7 @@ mod tests {
         out.extend_from_slice(&(content.len() as u16).to_be_bytes());
         out.extend_from_slice(&(padding as u16).to_be_bytes());
         out.extend_from_slice(content);
-        out.extend(std::iter::repeat(0u8).take(padding));
+        out.extend(std::iter::repeat_n(0u8, padding));
         out
     }
 

@@ -815,7 +815,7 @@ mod tests {
 
         let pinned = crate::certpin::TrustConfig::from_config(
             Some(&pem),
-            Some(&[pin.clone()]),
+            Some(std::slice::from_ref(&pin)),
         )
         .unwrap()
         .unwrap();

@@ -26,11 +26,11 @@ pub const ECHO_HEADER_LEN: usize = 8;
 /// RFC 1071 internet checksum (big-endian ones' complement sum).
 pub fn checksum(b: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = b.chunks_exact(2);
-    for c in &mut chunks {
+    let (chunks, remainder) = b.as_chunks::<2>();
+    for c in chunks {
         sum += u16::from_be_bytes([c[0], c[1]]) as u32;
     }
-    if let [hi] = chunks.remainder() {
+    if let [hi] = remainder {
         sum += ((*hi as u16) << 8) as u32;
     }
     while sum >> 16 != 0 {

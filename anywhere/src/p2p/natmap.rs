@@ -652,10 +652,12 @@ fn parse_proc_net_route(table: &str) -> Option<IpAddr> {
 
 /// Windows: `GetIpForwardTable` walk for the `0.0.0.0/0` row, reading its
 /// next-hop address (network byte order). Same table walk as
-/// `outbound::common::physical_iface_index`'s v4 branch.
+/// `outbound::common::physical_iface_index`'s v4 branch: the two-call
+/// pattern hands iphlpapi OUR buffer (no `FreeMibTable` — that is only for
+/// the API-allocated `MIB_IPFORWARD_TABLE2` buffers), so the `Vec` owns
+/// the memory and dropping it is the whole release story.
 #[cfg(target_os = "windows")]
 fn default_gateway_windows() -> Option<IpAddr> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::FreeMibTable;
     use windows_sys::Win32::NetworkManagement::IpHelper::GetIpForwardTable;
     use windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPFORWARDTABLE;
 
@@ -675,13 +677,10 @@ fn default_gateway_windows() -> Option<IpAddr> {
             table.table.as_ptr(),
             table.dwNumEntries as usize,
         );
-        let found = entries
+        entries
             .iter()
             .find(|e| e.dwForwardDest == 0 && e.dwForwardMask == 0)
-            .map(|e| IpAddr::V4(Ipv4Addr::from(e.dwForwardNextHop.to_be())));
-        // The table buffer is heap-allocated by iphlpapi: release it.
-        FreeMibTable(table.cast());
-        found
+            .map(|e| IpAddr::V4(Ipv4Addr::from(e.dwForwardNextHop.to_be())))
     }
 }
 

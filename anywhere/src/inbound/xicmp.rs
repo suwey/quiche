@@ -145,6 +145,7 @@ impl XicmpInbound {
 
     /// Process one echo request. `Err` = no reply — e.g. password
     /// mismatch, which must look like no tunnel.
+    #[allow(clippy::too_many_arguments)]
     async fn process(
         id: u16, seq: u16, data: &[u8], src: IpAddr, passwords: &[String],
         sessions: &SessionMap, carrier: &Arc<dyn EchoCarrier>,

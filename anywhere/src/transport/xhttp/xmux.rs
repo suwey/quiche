@@ -698,18 +698,20 @@ mod tests {
         let _s2 = mgr.acquire_uplink().await.unwrap();
         let _s3 = mgr.acquire_uplink().await.unwrap();
 
-        // All 3 connections should now have running=1
-        let pool = mgr.connections.lock();
-        assert_eq!(pool.len(), 3, "pool should have 3 entries");
-        for (i, entry) in pool.iter().enumerate() {
-            assert_eq!(
-                entry.lifecycle.running_count(),
-                1,
-                "entry {} should have running=1",
-                i
-            );
+        // All 3 connections should now have running=1. The guard lives in
+        // its own block: no await point may fall inside its lexical scope.
+        {
+            let pool = mgr.connections.lock();
+            assert_eq!(pool.len(), 3, "pool should have 3 entries");
+            for (i, entry) in pool.iter().enumerate() {
+                assert_eq!(
+                    entry.lifecycle.running_count(),
+                    1,
+                    "entry {} should have running=1",
+                    i
+                );
+            }
         }
-        drop(pool);
 
         // 4th acquire should find no reusable connection (all at max_concurrency=1)
         // and max_connections=3 is hit, so it creates a temporary connection.
@@ -752,21 +754,22 @@ mod tests {
         let _session1 = mgr.acquire_uplink().await.unwrap();
 
         // The pool entry should now have running=1 and max_concurrency=1,
-        // so it's not reusable.
-        let pool = mgr.connections.lock();
-        assert_eq!(pool.len(), 1);
-        let running = pool[0].lifecycle.running_count();
-        assert_eq!(running, 1, "expected running=1, got {}", running);
-        // Verify the entry is not reusable with max_concurrency=1
-        let test_limits = PoolLimits {
-            max_concurrency: 1,
-            ..Default::default()
-        };
-        assert!(
-            !pool[0].is_reusable(&test_limits),
-            "entry should not be reusable at max concurrency"
-        );
-        drop(pool);
+        // so it's not reusable. Guard scoped: dropped before the awaits below.
+        {
+            let pool = mgr.connections.lock();
+            assert_eq!(pool.len(), 1);
+            let running = pool[0].lifecycle.running_count();
+            assert_eq!(running, 1, "expected running=1, got {}", running);
+            // Verify the entry is not reusable with max_concurrency=1
+            let test_limits = PoolLimits {
+                max_concurrency: 1,
+                ..Default::default()
+            };
+            assert!(
+                !pool[0].is_reusable(&test_limits),
+                "entry should not be reusable at max concurrency"
+            );
+        }
 
         // Inject a second connection for the second acquire
         let send_req2 = connect_plain_h2(addr).await;

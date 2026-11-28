@@ -218,14 +218,9 @@ async fn spawn_udp_echo_server() -> u16 {
     let port = sock.local_addr().unwrap().port();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
-        loop {
-            match sock.recv_from(&mut buf).await {
-                Ok((n, src)) => {
-                    if sock.send_to(&buf[..n], src).await.is_err() {
-                        break;
-                    }
-                },
-                Err(_) => break,
+        while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+            if sock.send_to(&buf[..n], src).await.is_err() {
+                break;
             }
         }
     });

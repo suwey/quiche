@@ -231,7 +231,7 @@ pub fn encode_response(
             }
             ancount = idx;
         },
-        DNS_TYPE_CNAME | _ => {
+        _ => {
             // CNAME uses [`encode_cname_response`] (RDATA is a re-encoded
             // tunnel domain); the generic slicer does not apply.
         },

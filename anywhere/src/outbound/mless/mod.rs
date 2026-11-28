@@ -1263,7 +1263,7 @@ mod tests {
         let client = test_client(vec![Arc::clone(&m1), Arc::clone(&m2)]);
 
         // Slot 1 owns a dial that has hung past the suspect threshold.
-        let (sid, _srx) = m1.try_register_stream().unwrap();
+        let (_sid, _srx) = m1.try_register_stream().unwrap();
         *m1.pending_dial_since.lock() = Some(
             Instant::now() - PENDING_DIAL_SUSPECT - std::time::Duration::from_secs(1),
         );

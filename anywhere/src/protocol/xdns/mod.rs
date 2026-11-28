@@ -321,7 +321,7 @@ impl XdnsDomain {
         let budget = len_limit.saturating_sub(name_wire_len + 1);
         let n_chunks = budget / (label_limit + 1);
         let left = budget % (label_limit + 1);
-        let tail = if left > 1 { left - 1 } else { 0 };
+        let tail = left.saturating_sub(1);
         let total_chars = n_chunks * label_limit + tail;
         let cap = total_chars * 5 / 8; // base32 DecodedLen, no padding
         if cap < MIN_CAP {
@@ -545,9 +545,9 @@ mod tests {
             let mut data = vec![0u8; n];
             getrandom::fill(&mut data).unwrap();
             let enc = base32_encode(&data);
-            assert!(enc.chars().all(|c| c.is_ascii_lowercase()
+            assert!(enc.chars().all(|c: char| c.is_ascii_lowercase()
                 || c.is_ascii_digit()
-                || ('a'..='z').contains(&c)));
+                || c.is_ascii_lowercase()));
             assert_eq!(base32_decode(&enc).unwrap(), data, "len {n}");
         }
     }

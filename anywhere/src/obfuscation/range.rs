@@ -177,7 +177,7 @@ mod tests {
         let r = Range::new(10, 20);
         for _ in 0..1000 {
             let v = r.rand();
-            assert!(v >= 10 && v <= 20, "value {} out of [10, 20]", v);
+            assert!((10..=20).contains(&v), "value {} out of [10, 20]", v);
         }
     }
 
@@ -192,7 +192,7 @@ mod tests {
         let r = Range::new(100, 200);
         let d = r.rand_duration();
         let ms = d.as_millis();
-        assert!(ms >= 100 && ms <= 200);
+        assert!((100..=200).contains(&ms));
     }
 
     #[test]

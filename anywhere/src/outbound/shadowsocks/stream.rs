@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(s.write_nonce, [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // 100 bytes -> 1 chunk -> +2.
-        s.write(&vec![0xCDu8; 100]).await.unwrap();
+        s.write(&[0xCDu8; 100]).await.unwrap();
         assert_eq!(s.write_nonce, [8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // Closing the client lets the drain task observe EOF and exit.

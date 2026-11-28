@@ -2730,7 +2730,7 @@ mod tests {
             "GET {} HTTP/1.1\r\nHost: {gv_host}\r\nUser-Agent: com.google.\
              android.youtube/20.10.38 (Linux; U; Android 14) gzip\r\n\
              Accept: */*\r\nConnection: close\r\n\r\n",
-            &gv_url[gv_url.find("googlevideo.com").map(|i| i + "googlevideo.com".len()).unwrap_or(0)..]
+            gv_url[gv_url.find("googlevideo.com").map(|i| i + "googlevideo.com".len()).unwrap_or(0)..]
                 .split('&')
                 .map(|p| if p.starts_with("url=") { url_escape(p) } else { p.to_string() })
                 .collect::<Vec<_>>()
@@ -2789,7 +2789,7 @@ mod tests {
                     }
                     total += n;
                     chunks += 1;
-                    if chunks % 32 == 0 {
+                    if chunks.is_multiple_of(32) {
                         println!(
                             "progress: {total} bytes, {:?} elapsed",
                             start.elapsed()
@@ -2815,24 +2815,19 @@ mod tests {
     /// Bridge `Box<dyn StreamRelay>` (async-trait) to AsyncRead/AsyncWrite.
     /// Both directions go through a shared mutex; the in-flight futures own
     /// their buffers and the lock guard, so no self-referential borrows.
+    type PinnedRelayFut<T> = std::pin::Pin<
+        Box<dyn std::future::Future<Output = T> + Send>,
+    >;
+
+    // PinnedRelayFut is the factoring the lint asks for; the remaining
+    // complexity is the tuple payload inside Option<...>, silenced once here.
+    #[allow(clippy::type_complexity)]
     struct RelayIo {
         inner: std::sync::Arc<
             tokio::sync::Mutex<Box<dyn crate::relay::StreamRelay>>,
         >,
-        read_fut: Option<
-            std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = io::Result<(usize, Vec<u8>)>,
-                        > + Send,
-                >,
-            >,
-        >,
-        write_fut: Option<
-            std::pin::Pin<
-                Box<dyn std::future::Future<Output = io::Result<()>> + Send>,
-            >,
-        >,
+        read_fut: Option<PinnedRelayFut<io::Result<(usize, Vec<u8>)>>>,
+        write_fut: Option<PinnedRelayFut<io::Result<()>>>,
         leftover: Vec<u8>,
     }
 
@@ -3113,7 +3108,7 @@ mod tests {
             public_key = "Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc="
             short_id = "0123abcd"
         "#;
-        let cfg: OutboundConfig = toml::from_str(&toml).unwrap();
+        let cfg: OutboundConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.flow.as_deref(), Some("xtls-rprx-vision"));
         let reality = cfg.reality.as_ref().unwrap();
         let params = reality.parse().unwrap();
@@ -3176,10 +3171,6 @@ mod tests {
         validate_vless_config(&cfg).unwrap();
     }
 
-    /// Reality outbound through the UI latency path: `OutboundClient::
-    /// test_latency` (the default impl used by `ui/mod.rs`'s delay handlers)
-    /// must drive the REALITY dial path and report failure gracefully —
-    /// here against a plain TCP listener that cannot answer a TLS handshake.
     // -- direct-first WSS/CDN fallback ladder (OpenRung) ----------------------
 
     use crate::config::WssFallbackConfig;
@@ -3481,9 +3472,12 @@ mod tests {
         assert!(err.contains("canonical"), "{err}");
     }
 
+    /// Reality outbound through the UI latency path: `OutboundClient::
+    /// test_latency` (the default impl used by `ui/mod.rs`'s delay handlers)
+    /// must drive the REALITY dial path and report failure gracefully —
+    /// here against a plain TCP listener that cannot answer a TLS handshake.
     #[tokio::test]
     async fn test_latency_drives_reality_dial_path() {
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
