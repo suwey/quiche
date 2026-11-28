@@ -56,8 +56,11 @@ punch_token = "change-me-punch-token"
 device = "phone"
 peer_device = "home"
 # b) 静态候选（无信令；对端地址写死，适合预置好的设备。需要 peer_device）。
-#    同时配置时 signal_url 优先，candidates 被忽略：
-# candidates = ["192.168.50.1:4433", "[240e:xx::xx]:4433"]
+#    支持 DDNS 主机名（每个打洞 epoch 重新解析——缓存 60 s，1 s 轮询
+#    循环不会每 tick 打 DNS）。同时配置时 signal_url 优先，candidates
+#    被忽略：
+# candidates = ["home.example.com:4433", "192.168.50.1:4433",
+#               "[240e:xx::xx]:4433"]
 
 # STUN 服务器（v4 反射地址发现；v6 直连打洞不需要 STUN）。缺省 = 仅本地
 # 候选（纯 v6 环境可整段删掉）。

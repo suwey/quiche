@@ -25,7 +25,9 @@
 //!   for the engine (T4) to retry on its own schedule; nothing here loops.
 //! - [`StaticSignal`] — fixed candidate list, zero network. The
 //!   no-network/static mode: both sides are configured with each other's
-//!   addresses and no signaling round-trip happens at all.
+//!   addresses and no signaling round-trip happens at all. Raw strings
+//!   (DDNS hostnames allowed) resolve lazily per poll behind a cache
+//!   window, so each punch epoch picks up DDNS changes.
 //!
 //! The wire structs ([`SignalCandidate`], [`RegisterBody`], [`PeerSet`],
 //! [`PeerResponse`]) are deliberately separate from the T1 [`Candidate`] /
@@ -42,6 +44,7 @@ use serde::Serialize;
 
 use crate::p2p::candidate::Candidate;
 use crate::p2p::candidate::CandidateKind;
+use crate::p2p::candidate::resolve_candidate_strings;
 
 /// Hard budget for one register round-trip (DNS + TCP + TLS + HTTP).
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,8 +58,9 @@ const SIGNAL_USER_AGENT: &str = "anywhere-p2p-signal";
 
 /// One candidate as it travels over the signaling JSON.
 ///
-/// `kind` is one of `"v6_direct" | "v4_lan" | "v4_reflexive"` — see
-/// [`kind_to_wire`]/[`kind_from_wire`]. `addr` is a `SocketAddr` string.
+/// `kind` is one of `"v6_direct" | "v4_external" | "v4_lan" |
+/// "v4_reflexive"` — see [`kind_to_wire`]/[`kind_from_wire`]. `addr` is a
+/// `SocketAddr` string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalCandidate {
     pub addr: String,
@@ -136,10 +140,13 @@ pub trait SignalBackend: Send + Sync {
     fn device(&self) -> &str;
 }
 
-/// CandidateKind → wire string. Order/labels mirror the worker's kind list.
+/// CandidateKind → wire string. Order/labels mirror the worker's kind list
+/// (the worker treats `kind` as an opaque string — it stores and echoes
+/// whatever label we send, so new kinds are additive).
 fn kind_to_wire(kind: CandidateKind) -> &'static str {
     match kind {
         CandidateKind::V6Direct => "v6_direct",
+        CandidateKind::V4External => "v4_external",
         CandidateKind::V4Lan => "v4_lan",
         CandidateKind::V4Reflexive => "v4_reflexive",
     }
@@ -150,6 +157,7 @@ fn kind_to_wire(kind: CandidateKind) -> &'static str {
 fn kind_from_wire(kind: &str) -> Option<CandidateKind> {
     match kind {
         "v6_direct" => Some(CandidateKind::V6Direct),
+        "v4_external" => Some(CandidateKind::V4External),
         "v4_lan" => Some(CandidateKind::V4Lan),
         "v4_reflexive" => Some(CandidateKind::V4Reflexive),
         _ => None,
@@ -289,29 +297,80 @@ impl SignalBackend for HermesSignal {
     }
 }
 
-/// Static-candidate backend: no network, no worker.
+/// Static-candidate backend: no hermes Worker, no signaling round-trips.
 ///
 /// Both peers are provisioned with each other's addresses out of band;
-/// `register` is a no-op and `poll_peer` always reports the fixed list.
-#[derive(Clone, Debug)]
+/// `register` is a no-op and `poll_peer` reports the configured list. The
+/// list is stored RAW (strings, DDNS hostnames allowed) and resolved
+/// lazily inside `poll_peer` behind a [`STATIC_RESOLVE_CACHE`] window:
+/// the engine's 1 s poll loop never hammers the resolver, while a
+/// re-punch epoch still picks up a DDNS change within a minute.
+///
+/// Zero-network construction contract: [`StaticSignal::new`] performs no
+/// resolution and no I/O — it is cheap and async-safe to call anywhere;
+/// the first `poll_peer` pays the lookup.
+#[derive(Debug)]
 pub struct StaticSignal {
     device: String,
     peer_device: String,
-    candidates: Vec<Candidate>,
+    /// Raw user-asserted candidate strings (`"host:port"`,
+    /// `"[v6]:port"`; DDNS hostnames allowed).
+    candidates: Vec<String>,
+    /// Resolved set + the instant it was resolved (the cache baseline).
+    /// tokio's Mutex because resolution awaits spawn_blocking while held,
+    /// which serializes concurrent polls onto one shared lookup instead
+    /// of racing duplicate DNS round-trips.
+    resolved:
+        tokio::sync::Mutex<Option<(tokio::time::Instant, Vec<Candidate>)>>,
 }
 
+impl Clone for StaticSignal {
+    fn clone(&self) -> Self {
+        // The resolve cache is per-instance (a tokio Mutex is not Clone,
+        // and sharing it across clones would couple unrelated tasks):
+        // clones — e.g. the phase-A signal task's copy — start cold and
+        // resolve on their first poll.
+        Self {
+            device: self.device.clone(),
+            peer_device: self.peer_device.clone(),
+            candidates: self.candidates.clone(),
+            resolved: tokio::sync::Mutex::new(None),
+        }
+    }
+}
+
+/// Cache window for the resolved static set: long enough that the 1 s
+/// poll loop never hits DNS on every tick, short enough that a re-punch
+/// epoch picks up a DDNS change within a minute.
+const STATIC_RESOLVE_CACHE: Duration = Duration::from_secs(60);
+
 impl StaticSignal {
-    /// Fixed candidates for `peer_device`, from our point of view as
-    /// `config.device`.
+    /// Raw candidate strings for `peer_device`, from our point of view as
+    /// `config.device`. Performs no resolution (see the struct docs).
     pub fn new(
         config: &SignalConfig, peer_device: impl Into<String>,
-        candidates: Vec<Candidate>,
+        candidates: Vec<String>,
     ) -> Self {
         Self {
             device: config.device.clone(),
             peer_device: peer_device.into(),
             candidates,
+            resolved: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Resolved candidate set, refreshing the cache once its window has
+    /// expired (DDNS re-resolution — see the struct docs).
+    async fn resolved_candidates(&self) -> Vec<Candidate> {
+        let mut cache = self.resolved.lock().await;
+        if let Some((at, cands)) = cache.as_ref()
+            && at.elapsed() < STATIC_RESOLVE_CACHE
+        {
+            return cands.clone();
+        }
+        let fresh = resolve_candidate_strings(&self.candidates).await;
+        *cache = Some((tokio::time::Instant::now(), fresh.clone()));
+        fresh
     }
 }
 
@@ -326,9 +385,10 @@ impl SignalBackend for StaticSignal {
         &self,
     ) -> Result<Option<(String, Vec<Candidate>, u64)>, Box<dyn std::error::Error>>
     {
+        let candidates = self.resolved_candidates().await;
         Ok(Some((
             self.peer_device.clone(),
-            self.candidates.clone(),
+            candidates,
             // Static candidates have no signaling round to carry an epoch.
             0,
         )))
@@ -362,10 +422,12 @@ impl AnySignal {
         Self::Hermes(HermesSignal::new(config))
     }
 
-    /// Build the static backend: fixed candidates for `peer_device`.
+    /// Build the static backend: raw candidate strings (DDNS hostnames
+    /// allowed) for `peer_device` — resolved lazily on poll, see
+    /// [`StaticSignal`].
     pub fn static_(
         config: &SignalConfig, peer_device: impl Into<String>,
-        candidates: Vec<Candidate>,
+        candidates: Vec<String>,
     ) -> Self {
         Self::Static(StaticSignal::new(config, peer_device, candidates))
     }
@@ -632,6 +694,7 @@ mod tests {
                     { "addr": "192.168.1.10:4242", "kind": "v4_lan" },
                     { "addr": "[240e:1::2]:4242", "kind": "v6_direct" },
                     { "addr": "203.0.113.9:1111", "kind": "v4_reflexive" },
+                    { "addr": "203.0.113.7:4433", "kind": "v4_external" },
                     // Malformed entries are skipped, never fail the poll.
                     { "addr": "not-an-addr", "kind": "v4_lan" },
                     { "addr": "10.0.0.5:1", "kind": "mystery" }
@@ -651,13 +714,19 @@ mod tests {
             .expect("one peer registered");
         assert_eq!(peer_device, "hub");
         assert_eq!(epoch, 7);
-        assert_eq!(candidates.len(), 3, "bad addr/kind entries are dropped");
+        assert_eq!(candidates.len(), 4, "bad addr/kind entries are dropped");
 
         assert!(
             candidates
                 .iter()
                 .any(|c| c.addr.to_string() == "192.168.1.10:4242"
                     && c.kind == CandidateKind::V4Lan)
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.addr.to_string() == "203.0.113.7:4433"
+                    && c.kind == CandidateKind::V4External)
         );
         assert!(
             candidates
@@ -710,17 +779,22 @@ mod tests {
             device: "phone".to_string(),
             stun_servers: Vec::new(),
         };
+        // Literal strings — resolution is DNS-free for these.
+        let strings = vec![
+            "10.0.0.2:4242".to_string(),
+            "[2001:db8::9]:4242".to_string(),
+        ];
         let candidates = vec![
-            Candidate {
-                addr: "10.0.0.2:4242".parse().unwrap(),
-                kind: CandidateKind::V4Lan,
-            },
             Candidate {
                 addr: "[2001:db8::9]:4242".parse().unwrap(),
                 kind: CandidateKind::V6Direct,
             },
+            Candidate {
+                addr: "10.0.0.2:4242".parse().unwrap(),
+                kind: CandidateKind::V4External,
+            },
         ];
-        let signal = StaticSignal::new(&config, "hub", candidates.clone());
+        let signal = StaticSignal::new(&config, "hub", strings);
 
         // Zero network: register is a no-op that always succeeds.
         signal
@@ -733,9 +807,59 @@ mod tests {
             .expect("static poll never fails")
             .expect("static poll always has the fixed set");
         assert_eq!(peer_device, "hub");
-        assert_eq!(polled, candidates, "fixed candidate list round-trips");
+        assert_eq!(
+            polled, candidates,
+            "raw strings resolve to the fixed candidate set (rank-sorted)"
+        );
         assert_eq!(epoch, 0);
         assert_eq!(signal.device(), "phone");
+    }
+
+    #[tokio::test]
+    async fn static_signal_resolves_lazily_and_caches() {
+        // Construction contract: new() must not resolve (zero-network,
+        // async-safe); the first poll pays the lookup, the second poll
+        // inside the cache window reuses it.
+        let config = SignalConfig {
+            signal_url: "http://unused.invalid".to_string(),
+            punch_token: "unused".to_string(),
+            device: "phone".to_string(),
+            stun_servers: Vec::new(),
+        };
+        let signal = StaticSignal::new(
+            &config,
+            "hub",
+            vec!["localhost:4433".to_string()],
+        );
+        assert!(
+            signal.resolved.lock().await.is_none(),
+            "new() must not resolve synchronously"
+        );
+
+        let (_, first, _) = signal
+            .poll_peer()
+            .await
+            .expect("static poll never fails")
+            .expect("fixed set");
+        assert!(
+            first
+                .iter()
+                .any(|c| c.addr.ip().is_loopback() && c.addr.port() == 4433),
+            "first poll resolves 'localhost' to a loopback candidate: {first:?}"
+        );
+
+        let at1 = signal.resolved.lock().await.as_ref().unwrap().0;
+        let (_, second, _) = signal
+            .poll_peer()
+            .await
+            .expect("static poll never fails")
+            .expect("fixed set");
+        assert_eq!(first, second, "cached set is stable across polls");
+        let at2 = signal.resolved.lock().await.as_ref().unwrap().0;
+        assert_eq!(
+            at1, at2,
+            "second poll within the cache window must not re-resolve"
+        );
     }
 
     #[tokio::test]
@@ -748,11 +872,12 @@ mod tests {
         };
         let candidates = vec![Candidate {
             addr: "10.0.0.2:4242".parse().unwrap(),
-            kind: CandidateKind::V4Lan,
+            kind: CandidateKind::V4External,
         }];
 
-        // Construction + inherent delegation.
-        let signal = AnySignal::static_(&config, "hub", candidates.clone());
+        // Construction + inherent delegation (raw string, no DNS).
+        let signal =
+            AnySignal::static_(&config, "hub", vec!["10.0.0.2:4242".to_string()]);
         assert_eq!(signal.device(), "phone");
         signal
             .register(&candidates, 7)
@@ -782,12 +907,18 @@ mod tests {
     fn kind_wire_mapping_round_trip() {
         for kind in [
             CandidateKind::V6Direct,
+            CandidateKind::V4External,
             CandidateKind::V4Lan,
             CandidateKind::V4Reflexive,
         ] {
             assert_eq!(kind_from_wire(kind_to_wire(kind)), Some(kind));
         }
         assert_eq!(kind_from_wire("v6_direct"), Some(CandidateKind::V6Direct));
+        assert_eq!(
+            kind_from_wire("v4_external"),
+            Some(CandidateKind::V4External)
+        );
+        assert_eq!(kind_to_wire(CandidateKind::V4External), "v4_external");
         assert_eq!(kind_from_wire(""), None);
         assert_eq!(kind_from_wire("V4_LAN"), None, "labels are lowercase-only");
         assert_eq!(kind_from_wire("udp"), None);

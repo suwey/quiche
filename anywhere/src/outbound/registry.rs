@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::config::InboundConfig;
 use crate::config::OutboundConfig;
 use crate::inbound::Destination;
 use crate::outbound::OutboundClient;
@@ -48,6 +49,10 @@ use crate::relay::StreamRelay;
 /// - `masque_server_required` — a `masque` outbound has no `server`
 /// - `masque_udp_path_template_invalid` — a `masque` `udp_path_template`
 ///   is set but lacks `{target_host}` or `{target_port}`
+/// - `p2p_hub_candidates_require_signal_url` — `[inbounds.p2p_hub]`
+///   `candidates` are set without `signal_url` (static external
+///   candidates are published through signaling; with no signaling they
+///   would never reach a leaf)
 ///
 /// The UI layer adds transport-level keys around these (`config_parse_error`,
 /// `config_read_error`, `config_write_error`, `no_config_path`,
@@ -185,6 +190,7 @@ impl OutboundRegistry {
         Self::check_group_cycles(&config.outbounds)?;
         Self::check_p2p_refs(&config.outbounds)?;
         Self::check_masque_refs(&config.outbounds)?;
+        Self::check_p2p_hub_refs(&config.inbounds)?;
         Ok(())
     }
 
@@ -371,6 +377,52 @@ impl OutboundRegistry {
                         ),
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// P2P hub inbound integrity: `[inbounds.p2p_hub]` `candidates` (the
+    /// user-asserted DNAT/DDNS external addresses) are published through
+    /// signaling, so they only make sense when `signal_url` is set — a
+    /// hub without it runs no punch engine at all and the candidates
+    /// would never reach a leaf. Deliberately NOT checked here: the
+    /// candidate strings themselves (hostnames are legal; resolution is
+    /// per-epoch and skip+warn). Shared verbatim by startup, the web-UI
+    /// save path, and `anywhere -t` like the rest of validate_config_refs.
+    fn check_p2p_hub_refs(
+        inbounds: &[InboundConfig],
+    ) -> Result<(), ConfigError> {
+        for inbound in inbounds.iter().filter(|i| i.p2p_hub.is_some()) {
+            let Some(hub) = inbound.p2p_hub.as_ref() else {
+                continue;
+            };
+            let has_candidates =
+                hub.candidates.as_ref().is_some_and(|c| !c.is_empty());
+            if !has_candidates {
+                continue;
+            }
+            let has_signal = hub
+                .signal_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some();
+            if !has_signal {
+                let name = inbound
+                    .tag
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("quic");
+                return Err(ConfigError {
+                    key: "p2p_hub_candidates_require_signal_url",
+                    detail: format!(
+                        "p2p_hub inbound '{name}': candidates require \
+                         signal_url (static external candidates are \
+                         published through signaling; without it they \
+                         would never reach a leaf)"
+                    ),
+                });
             }
         }
         Ok(())
@@ -1497,6 +1549,60 @@ mod tests {
     #[test]
     fn p2p_fallback_to_non_p2p_target_is_allowed() {
         let config = p2p_config("fallback = \"direct\"\n");
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    // --- p2p hub inbound validation keys ---
+
+    #[test]
+    fn p2p_hub_candidates_without_signal_url_is_rejected() {
+        // Static external candidates are published through signaling; a
+        // hub without signal_url runs no punch engine and the candidates
+        // would never reach a leaf.
+        let config = Config::from_string(
+            "[[inbounds]]\n\
+             type = \"quic\"\n\
+             listen = \"[::]:4433\"\n\
+             [inbounds.p2p_hub]\n\
+             candidates = [\"home.example.com:4433\"]\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(
+            err.key, "p2p_hub_candidates_require_signal_url",
+            "{err}"
+        );
+        assert!(err.to_string().contains("signal_url"), "{err}");
+    }
+
+    #[test]
+    fn p2p_hub_candidates_with_signal_url_passes_and_hostnames_are_legal() {
+        // Hostnames are legal candidates — validation never parses them.
+        let config = Config::from_string(
+            "[[inbounds]]\n\
+             type = \"quic\"\n\
+             listen = \"[::]:4433\"\n\
+             [inbounds.p2p_hub]\n\
+             signal_url = \"https://hermes.example.com\"\n\
+             candidates = [\"home.example.com:4433\", \"[2001:db8::1]:4433\"]\n",
+        )
+        .unwrap();
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    #[test]
+    fn p2p_hub_without_candidates_needs_no_signal_url() {
+        // signal_url-less p2p_hub = plain QUIC serving; that is only an
+        // error once candidates are configured (no consumer otherwise).
+        let config = Config::from_string(
+            "[[inbounds]]\n\
+             type = \"quic\"\n\
+             listen = \"[::]:4433\"\n\
+             [inbounds.p2p_hub]\n\
+             punch_token = \"tok\"\n",
+        )
+        .unwrap();
         assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
     }
 

@@ -38,7 +38,6 @@ use super::MAX_DATAGRAM;
 use super::PunchEngine;
 use super::PunchError;
 use super::QUIC_LIKE_MIN_LEN;
-use super::build_offer;
 use super::random_tag;
 use crate::p2p::AddressFamily;
 use crate::p2p::candidate::Candidate;
@@ -80,8 +79,15 @@ impl PunchEngine {
 
         let reflexives = self.discover_reflexives(&socket).await;
         let locals = gather_local_candidates(&self.config.exclude_ifaces);
-        let offer = build_offer(locals, &[(family, local)], reflexives);
-        self.publish(&offer).await;
+        // One published set: local + reflexive candidates, plus the
+        // configured static candidates (user-asserted DNAT/DDNS external
+        // addresses, V4External/V6Direct) merged in with static entries
+        // winning the addr dedupe. The monitor keepalive re-resolves the
+        // static half for DDNS freshness; this signal task only lives for
+        // the phase-A window, so it just re-registers the set published
+        // moments ago.
+        self.build_and_publish(locals, &[(family, local)], reflexives)
+            .await;
 
         // Signal task: poll the leaf's candidates (1s cadence) and
         // re-register our set every keepalive. Updates flow through a watch

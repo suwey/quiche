@@ -68,6 +68,7 @@ use crate::p2p::candidate::Candidate;
 use crate::p2p::candidate::CandidateKind;
 use crate::p2p::candidate::gather_local_candidates;
 use crate::p2p::candidate::reflexive_candidates;
+use crate::p2p::candidate::resolve_candidate_strings;
 use crate::p2p::signal::AnySignal;
 use crate::p2p::sock::PunchSocket;
 
@@ -138,6 +139,14 @@ pub struct EngineConfig {
     /// names — a candidate pointing into our own TUN is the self-DDoS
     /// failure mode the bypass machinery exists to prevent).
     pub exclude_ifaces: Vec<String>,
+    /// User-asserted externally reachable candidate strings ("host:port",
+    /// `"[v6]:port"`; DDNS hostnames allowed) — hub side only: they are
+    /// resolved (`candidate::resolve_candidate_strings`) and merged into
+    /// the published offer with static entries winning the addr dedupe,
+    /// and re-resolved every keepalive cycle for DDNS freshness. Leaf-side
+    /// static candidates live in the signal backend (`StaticSignal`), not
+    /// here.
+    pub static_candidates: Vec<String>,
 }
 
 impl EngineConfig {
@@ -154,6 +163,7 @@ impl EngineConfig {
             keepalive_secs: 30,
             epoch: 0,
             exclude_ifaces: Vec::new(),
+            static_candidates: Vec::new(),
         }
     }
 }
@@ -278,6 +288,12 @@ pub struct PunchEngine {
     leaf: Mutex<LeafState>,
     /// Last successfully published candidate set — the keepalive baseline.
     published: Mutex<Vec<Candidate>>,
+    /// Addr set of the static candidates that were merged into the last
+    /// successfully published offer — the monitor keepalive's DDNS
+    /// baseline ("has the resolved set changed?"). Updated only on
+    /// successful publishes so a failed register keeps retrying the
+    /// change instead of silently matching the baseline.
+    static_addrs: Mutex<HashSet<SocketAddr>>,
     /// Current punch epoch (config seed, bumped by the monitor).
     epoch: AtomicU64,
 }
@@ -301,6 +317,7 @@ impl PunchEngine {
             prebound: Mutex::new(sockets),
             leaf: Mutex::new(LeafState::default()),
             published: Mutex::new(Vec::new()),
+            static_addrs: Mutex::new(HashSet::new()),
             epoch,
             config,
             signal,
@@ -415,29 +432,79 @@ impl PunchEngine {
                 }
             }
         }
-        let offer = build_offer(fresh, &socket_refs, reflexives);
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        match self.signal.register(&offer, epoch).await {
-            Ok(()) => {
-                *self.published.lock().unwrap() = offer;
-                log::info!("p2p: monitor published re-punch (epoch {epoch})");
-                sig
-            },
-            Err(e) => {
-                log::warn!("p2p: monitor re-punch publish failed, retrying: {e}");
-                local_sig
-            },
+        if self
+            .build_and_publish(fresh, &socket_refs, reflexives)
+            .await
+        {
+            log::info!("p2p: monitor published re-punch (epoch {epoch})");
+            sig
+        } else {
+            log::warn!("p2p: monitor re-punch publish failed, retrying");
+            local_sig
         }
     }
 
     /// Re-register the last published set (same epoch) to refresh its TTL.
+    /// With static candidates configured (hub side), this tick doubles as
+    /// the DDNS refresh point: the configured strings are re-resolved and,
+    /// when the resolved addr set changed (add/remove — the DDNS record
+    /// moved), the whole offer is republished so leaves see the new
+    /// address within one keepalive cycle instead of waiting for an
+    /// interface change. DDNS TTLs are typically minutes; one getaddrinfo
+    /// per keepalive cycle (30 s default) bounds staleness well below a
+    /// record's lifetime without hammering the resolver. A transient
+    /// resolution failure removes the addr set for one cycle and heals on
+    /// the next — same contract as the leaf's per-epoch re-resolution.
     async fn on_keepalive_tick(&self) {
         let cached = self.published.lock().unwrap().clone();
         if cached.is_empty() {
             return; // nothing published yet (pre-punch)
         }
+        if self.config.static_candidates.is_empty() {
+            self.republish_cached(&cached).await;
+            return;
+        }
+        let statics =
+            resolve_candidate_strings(&self.config.static_candidates).await;
+        let fresh: HashSet<SocketAddr> =
+            statics.iter().map(|c| c.addr).collect();
+        if fresh == *self.static_addrs.lock().unwrap() {
+            self.republish_cached(&cached).await;
+            return;
+        }
+        // Changed: rebuild the offer — drop the previously-static addrs
+        // and anything colliding with a fresh static addr (statics win the
+        // dedupe), then merge the fresh set in.
+        let prev = self.static_addrs.lock().unwrap().clone();
+        let mut offer: Vec<Candidate> = cached
+            .into_iter()
+            .filter(|c| !prev.contains(&c.addr) && !fresh.contains(&c.addr))
+            .collect();
+        offer.extend(statics);
+        offer.sort_by_key(|c| (c.rank(), c.addr));
+        offer.dedup();
         let epoch = self.current_epoch();
-        match self.signal.register(&cached, epoch).await {
+        match self.signal.register(&offer, epoch).await {
+            Ok(()) => {
+                *self.published.lock().unwrap() = offer;
+                *self.static_addrs.lock().unwrap() = fresh;
+                log::info!(
+                    "p2p: static candidate set re-resolved — republished \
+                     (epoch {epoch})"
+                );
+            },
+            Err(e) => {
+                // Baseline untouched: the next keepalive retries the change.
+                log::warn!("p2p: keepalive static re-publish failed: {e}")
+            },
+        }
+    }
+
+    /// Cheap keepalive: re-register the cached published set, same epoch.
+    async fn republish_cached(&self, cached: &[Candidate]) {
+        let epoch = self.current_epoch();
+        match self.signal.register(cached, epoch).await {
             Ok(()) => {
                 log::debug!(
                     "p2p: keepalive re-registered {} candidate(s)",
@@ -445,6 +512,32 @@ impl PunchEngine {
                 );
             },
             Err(e) => log::warn!("p2p: keepalive re-register failed: {e}"),
+        }
+    }
+
+    /// Full publish path for the hub (phase A) and the monitor's re-punch:
+    /// local + reflexive candidates via [`build_offer`], then the
+    /// configured static candidates resolved and merged in (static entries
+    /// win the addr dedupe — the user's DNAT/DDNS view is the authoritative
+    /// external view; a reflexive mapping identical to a static one is
+    /// redundant). On a successful publish the resolved static addr set
+    /// becomes the keepalive DDNS baseline; on failure nothing is recorded
+    /// so the next tick retries the change.
+    async fn build_and_publish(
+        &self, locals: Vec<Candidate>, sockets: &[(AddressFamily, SocketAddr)],
+        reflexives: Vec<Candidate>,
+    ) -> bool {
+        let offer = build_offer(locals, sockets, reflexives);
+        let statics =
+            resolve_candidate_strings(&self.config.static_candidates).await;
+        let static_addrs: HashSet<SocketAddr> =
+            statics.iter().map(|c| c.addr).collect();
+        let offer = merge_static_candidates(offer, statics);
+        if self.publish(&offer).await {
+            *self.static_addrs.lock().unwrap() = static_addrs;
+            true
+        } else {
+            false
         }
     }
 
@@ -554,6 +647,26 @@ fn build_offer(
     offer
 }
 
+/// Merge user-asserted static candidates into a built offer: static
+/// entries win the addr dedupe over local/reflexive candidates (the
+/// user's DNAT/DDNS view is the authoritative external view; a reflexive
+/// or local mapping identical to a static one is redundant), and the
+/// result is rank-sorted again. Call after [`build_offer`].
+fn merge_static_candidates(
+    mut offer: Vec<Candidate>, statics: Vec<Candidate>,
+) -> Vec<Candidate> {
+    if statics.is_empty() {
+        return offer;
+    }
+    let static_addrs: HashSet<SocketAddr> =
+        statics.iter().map(|c| c.addr).collect();
+    offer.retain(|c| !static_addrs.contains(&c.addr));
+    offer.extend(statics);
+    offer.sort_by_key(|c| (c.rank(), c.addr));
+    offer.dedup();
+    offer
+}
+
 /// Filter peer candidates to the families we hold sockets for, dedupe by
 /// address and rank-order them (probe/connect priority order).
 fn usable_peers(
@@ -637,6 +750,7 @@ mod tests {
         assert_eq!(cfg.epoch, 0);
         assert!(cfg.stun_servers.is_empty());
         assert!(cfg.exclude_ifaces.is_empty());
+        assert!(cfg.static_candidates.is_empty());
         assert_eq!(EngineConfig::default().role, EngineRole::Leaf);
     }
 
@@ -696,6 +810,61 @@ mod tests {
     }
 
     #[test]
+    fn merge_static_candidates_wins_on_duplicate_addr() {
+        // Static entries win the addr dedupe over local/reflexive
+        // candidates, and the merged offer is rank-sorted (v6 direct,
+        // external, LAN, reflexive).
+        let offer = build_offer(
+            vec![
+                Candidate {
+                    addr: "[2001:db8::9]:0".parse().unwrap(),
+                    kind: CandidateKind::V6Direct,
+                },
+                Candidate {
+                    addr: "192.168.1.7:0".parse().unwrap(),
+                    kind: CandidateKind::V4Lan,
+                },
+            ],
+            &[
+                (AddressFamily::V6, "[::]:4444".parse().unwrap()),
+                (AddressFamily::V4, "127.0.0.1:5555".parse().unwrap()),
+            ],
+            vec![Candidate {
+                // Same addr as the static candidate below — redundant.
+                addr: "203.0.113.9:4433".parse().unwrap(),
+                kind: CandidateKind::V4Reflexive,
+            }],
+        );
+        let statics = vec![Candidate {
+            addr: "203.0.113.9:4433".parse().unwrap(),
+            kind: CandidateKind::V4External,
+        }];
+        let merged = merge_static_candidates(offer, statics);
+        let kinds: Vec<CandidateKind> =
+            merged.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                CandidateKind::V6Direct,
+                CandidateKind::V4External,
+                CandidateKind::V4Lan,
+            ],
+            "static V4External wins its addr over the reflexive entry: \
+             {merged:?}"
+        );
+        // An empty static set leaves the offer untouched.
+        let plain = build_offer(
+            vec![Candidate {
+                addr: "192.168.1.7:0".parse().unwrap(),
+                kind: CandidateKind::V4Lan,
+            }],
+            &[(AddressFamily::V4, "127.0.0.1:5555".parse().unwrap())],
+            Vec::new(),
+        );
+        assert_eq!(merge_static_candidates(plain.clone(), Vec::new()), plain);
+    }
+
+    #[test]
     fn usable_peers_filters_dedupes_and_ranks() {
         let cands = vec![
             Candidate {
@@ -747,5 +916,180 @@ mod tests {
         let a = random_tag();
         let b = random_tag();
         assert_ne!(a, b, "CSPRNG tags never repeat");
+    }
+
+    // --- hub_prepare publish capture (static candidates over the wire) ---
+
+    /// One captured signaling request.
+    #[derive(Debug, Clone)]
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    /// Minimal loopback mock of the hermes signaling endpoints: answers
+    /// `punch/register` with ok and `punch/peer/<device>` with an empty
+    /// peer list, recording every request. This is the capturing "fake
+    /// SignalBackend" of this module: `SignalBackend` is not
+    /// dyn-compatible and the engine holds the concrete `AnySignal` enum,
+    /// so the capture rides the real `HermesSignal` against this mock
+    /// (same pattern as the signal.rs unit tests).
+    async fn spawn_signal_mock(
+    ) -> (SocketAddr, Arc<Mutex<Vec<CapturedRequest>>>) {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        async fn read_request(
+            stream: &mut tokio::net::TcpStream,
+        ) -> Option<CapturedRequest> {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let head_end = loop {
+                let n = stream.read(&mut chunk).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) =
+                    buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    break pos + 4;
+                }
+                if buf.len() > 64 * 1024 {
+                    return None;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let request_line = lines.next().unwrap_or("");
+            let mut parts = request_line.split(' ');
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let content_length = head
+                .split("\r\n")
+                .find_map(|l| {
+                    l.split_once(':').and_then(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                })
+                .unwrap_or(0);
+            let mut body = buf[head_end..].to_vec();
+            while body.len() < content_length {
+                let n = stream.read(&mut chunk).await.ok()?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body.truncate(content_length.min(body.len()));
+            Some(CapturedRequest {
+                method,
+                path,
+                body: String::from_utf8_lossy(&body).to_string(),
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<CapturedRequest>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    let body = if request.path.starts_with("/punch/peer/") {
+                        r#"{"peers":[]}"#
+                    } else {
+                        r#"{"ok":true,"registered":true}"#
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: \
+                         application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sink.lock().unwrap().push(request);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, captured)
+    }
+
+    #[tokio::test]
+    async fn hub_prepare_publishes_static_candidates_merged() {
+        let _ = env_logger::try_init();
+        let (addr, captured) = spawn_signal_mock().await;
+        let engine = PunchEngine::new(
+            EngineConfig {
+                role: EngineRole::Hub,
+                hub_probe_window: Duration::from_millis(400),
+                hub_probe_interval: Duration::from_millis(100),
+                static_candidates: vec![
+                    "203.0.113.9:4433".to_string(),
+                    "[2001:db8::9]:4433".to_string(),
+                ],
+                ..EngineConfig::new(EngineRole::Hub)
+            },
+            AnySignal::hermes(crate::p2p::signal::SignalConfig {
+                signal_url: format!("http://{addr}"),
+                punch_token: "tok".to_string(),
+                device: "hub".to_string(),
+                stun_servers: Vec::new(),
+            }),
+        );
+        let socket = PunchSocket::bind_at("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind punch socket");
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.hub_prepare(socket),
+        )
+        .await
+        .expect("hub_prepare budget")
+        .expect("phase A ends on window expiry");
+        drop(prepared);
+
+        let registers: Vec<CapturedRequest> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/punch/register")
+            .cloned()
+            .collect();
+        assert!(
+            !registers.is_empty(),
+            "hub_prepare must publish the merged offer"
+        );
+        assert_eq!(registers[0].method, "POST", "register is a POST");
+        let body: crate::p2p::signal::RegisterBody =
+            serde_json::from_str(&registers[0].body)
+                .expect("register body is a RegisterBody");
+        assert_eq!(body.device, "hub");
+        for (addr_text, kind) in [
+            ("203.0.113.9:4433", "v4_external"),
+            ("[2001:db8::9]:4433", "v6_direct"),
+        ] {
+            assert!(
+                body.candidates.iter().any(|c| {
+                    c.kind == kind && c.addr == addr_text
+                }),
+                "static candidate {addr_text} ({kind}) must be published, \
+                 got {:?}",
+                body.candidates
+            );
+        }
     }
 }

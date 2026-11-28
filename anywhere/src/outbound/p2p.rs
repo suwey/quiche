@@ -44,9 +44,6 @@
 //! outbound, so the reference graph stays a star (no fallback chains).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::net::Ipv4Addr;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -61,8 +58,6 @@ use crate::inbound::Destination;
 use crate::outbound::OutboundClient;
 use crate::outbound::quic::QuicClientParams;
 use crate::outbound::quic::QuicOutboundClient;
-use crate::p2p::Candidate;
-use crate::p2p::CandidateKind;
 use crate::p2p::EngineConfig;
 use crate::p2p::EngineRole;
 use crate::p2p::PunchEngine;
@@ -446,19 +441,20 @@ async fn build_signal(
             .clone()
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| DEFAULT_DEVICE.to_string());
-        let mut parsed = Vec::new();
+        // Hostnames are legal now (DDNS re-resolves per punch epoch), so
+        // candidates are stored RAW in the backend and resolved lazily at
+        // poll time (`StaticSignal`, skip+warn per failure). Only the
+        // DNS-free SHAPE is gated here, so a typo fails at construction
+        // instead of silently producing an empty candidate set forever.
+        let mut strings = Vec::new();
         for cand in candidates {
-            match cand.parse::<SocketAddr>() {
-                Ok(addr) => parsed.push(Candidate {
-                    addr,
-                    kind: static_candidate_kind(addr),
-                }),
-                Err(_) => {
-                    log::warn!("p2p: skipping unparsable candidate '{cand}'")
-                },
+            if looks_like_candidate_string(cand) {
+                strings.push(cand.to_string());
+            } else {
+                log::warn!("p2p: skipping unparsable candidate '{cand}'")
             }
         }
-        if parsed.is_empty() {
+        if strings.is_empty() {
             return Err("p2p: no parsable static candidates".into());
         }
         let signal_cfg = SignalConfig {
@@ -469,23 +465,35 @@ async fn build_signal(
             device,
             stun_servers: Vec::new(),
         };
-        return Ok(AnySignal::static_(&signal_cfg, peer_device, parsed));
+        return Ok(AnySignal::static_(&signal_cfg, peer_device, strings));
     }
 
     Err("p2p outbound requires signal_url or candidates".into())
 }
 
-/// Best-effort kind for a static candidate. The wire has no kind field, so
-/// classification is heuristic — it only affects the probe/connect RANK
-/// between multiple static candidates (v6 first, private v4 next, public
-/// v4 reflexive last), never reachability.
-fn static_candidate_kind(addr: SocketAddr) -> CandidateKind {
-    match addr.ip() {
-        IpAddr::V6(_) => CandidateKind::V6Direct,
-        IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => {
-            CandidateKind::V4Lan
+/// DNS-free shape gate for user-asserted candidate strings (`"host:port"`,
+/// `"[v6]:port"`): a non-empty host part and a non-empty numeric port.
+/// Deliberately NOT an address parse — a DDNS hostname is a legal host
+/// part, and reachability/resolution failures surface at poll time with a
+/// warning instead ([`crate::p2p::candidate::resolve_candidate_strings`]).
+fn looks_like_candidate_string(s: &str) -> bool {
+    let s = s.trim();
+    if s.starts_with('[') {
+        // Bracketed v6 literal: "[...]:port".
+        return s.rsplit_once("]:").is_some_and(|(_, port)| {
+            !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+        });
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) => {
+            // A bare v6 literal without brackets is ambiguous with
+            // host:port — rejected here just like the old SocketAddr parse.
+            !host.is_empty()
+                && !host.contains(':')
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
         },
-        IpAddr::V4(Ipv4Addr { .. }) => CandidateKind::V4Reflexive,
+        None => false,
     }
 }
 
@@ -603,15 +611,39 @@ mod tests {
     }
 
     #[test]
-    fn static_candidate_kind_classification() {
-        let v6: SocketAddr = "[2001:db8::1]:4242".parse().unwrap();
-        let lan: SocketAddr = "192.168.1.7:4242".parse().unwrap();
-        let loopback: SocketAddr = "127.0.0.1:4242".parse().unwrap();
-        let public: SocketAddr = "203.0.113.9:4242".parse().unwrap();
-        assert_eq!(static_candidate_kind(v6), CandidateKind::V6Direct);
-        assert_eq!(static_candidate_kind(lan), CandidateKind::V4Lan);
-        assert_eq!(static_candidate_kind(loopback), CandidateKind::V4Lan);
-        assert_eq!(static_candidate_kind(public), CandidateKind::V4Reflexive);
+    fn candidate_string_shape_gate() {
+        // Legal shapes: hostnames (DDNS), v4/v6 literals with ports.
+        assert!(looks_like_candidate_string("home.example.com:4433"));
+        assert!(looks_like_candidate_string("127.0.0.1:9000"));
+        assert!(looks_like_candidate_string("[2001:db8::1]:4433"));
+        assert!(looks_like_candidate_string(" 192.168.50.1:4433 "));
+        // Illegal shapes: no port, empty halves, bare bracketed v6,
+        // ambiguous bare-v6, non-numeric port.
+        assert!(!looks_like_candidate_string("not-an-addr"));
+        assert!(!looks_like_candidate_string("home.example.com"));
+        assert!(!looks_like_candidate_string("[2001:db8::1]"));
+        assert!(!looks_like_candidate_string("host:"));
+        assert!(!looks_like_candidate_string(":4433"));
+        assert!(!looks_like_candidate_string("host:port"));
+        assert!(!looks_like_candidate_string("2001:db8::1"));
+    }
+
+    #[tokio::test]
+    async fn hostname_candidates_build_static_signal() {
+        // DDNS hostnames are legal: no DNS at construction (stored raw in
+        // the backend, resolved per punch attempt).
+        let config = p2p_config(&[
+            ("password", "\"pw\""),
+            ("candidates", "[\"home.example.com:4433\", \"[2001:db8::1]:4433\"]"),
+            ("peer_device", "\"hub\""),
+        ]);
+        let client = P2pOutboundClient::from_config(
+            &config,
+            Arc::new(std::sync::OnceLock::new()),
+        )
+        .await
+        .expect("hostname static-candidate config builds without DNS");
+        assert!(matches!(client.engine.signal, AnySignal::Static(_)));
     }
 
     #[tokio::test]

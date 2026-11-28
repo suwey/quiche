@@ -24,8 +24,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anywhere::p2p::Candidate;
-use anywhere::p2p::CandidateKind;
 use anywhere::p2p::PunchEngine;
 use anywhere::p2p::PunchError;
 use anywhere::p2p::PunchSocket;
@@ -203,6 +201,8 @@ async fn punch_quic_roundtrip() {
         let leaf_addr = leaf_socket.local_addr().unwrap();
 
         // Hub engine: short phase-A window + fast probes for the test.
+        // Static candidates are raw strings now (resolved per punch
+        // attempt); the loopback literals need no DNS.
         let hub_engine = std::sync::Arc::new(PunchEngine::new(
             EngineConfig {
                 role: EngineRole::Hub,
@@ -213,7 +213,7 @@ async fn punch_quic_roundtrip() {
             AnySignal::static_(
                 &signal_config("hub"),
                 "leaf",
-                vec![Candidate { addr: leaf_addr, kind: CandidateKind::V4Lan }],
+                vec![leaf_addr.to_string()],
             ),
         ));
 
@@ -264,7 +264,7 @@ async fn punch_quic_roundtrip() {
             AnySignal::static_(
                 &signal_config("leaf"),
                 "hub",
-                vec![Candidate { addr: hub_addr, kind: CandidateKind::V4Lan }],
+                vec![hub_addr.to_string()],
             ),
             vec![leaf_socket],
         );
@@ -420,7 +420,7 @@ async fn punch_leaf_unreachable_peer_bounded_failure() {
             AnySignal::static_(
                 &signal_config("leaf-neg"),
                 "ghost",
-                vec![Candidate { addr: dead, kind: CandidateKind::V4Lan }],
+                vec![dead.to_string()],
             ),
             vec![leaf_socket],
         );

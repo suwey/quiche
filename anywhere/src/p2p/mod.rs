@@ -10,7 +10,9 @@
 //! - [`stun`] — a minimal RFC 8489 STUN client (Binding method only) that
 //!   learns our NAT-reflexive address from an existing bypass socket.
 //! - [`candidate`] — gathers the addresses we could offer a peer: global
-//!   v6 (`V6Direct`), LAN v4 (`V4Lan`) and STUN-reflexive (`V4Reflexive`).
+//!   v6 (`V6Direct`), LAN v4 (`V4Lan`) and STUN-reflexive (`V4Reflexive`),
+//!   plus the user-asserted external v4 (`V4External` — manual DNAT/DDNS,
+//!   resolved from config strings per punch epoch / keepalive cycle).
 //! - [`sock`] — the punch socket: one bypass-bound UDP socket that walks
 //!   the phases `gather → probe/punch → connect` and is then released to
 //!   the QUIC data plane via `Socket::try_from`.

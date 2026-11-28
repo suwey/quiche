@@ -4,15 +4,21 @@
 //! P2P network candidate gathering.
 //!
 //! A candidate is one address we can offer a peer as a potential data-path
-//! endpoint. We gather exactly three kinds, ranked in that order:
+//! endpoint. There are four kinds, ranked in this order (the first three
+//! are gathered, the fourth is user-asserted):
 //!
 //! 1. `V6Direct` — a global unicast v6 (2000::/3) on a physical interface.
 //!    NAT-free by definition, so a v6 pair punches trivially. v6-first is
 //!    the project's design principle (see the v6 guard routes and
 //!    `tun::platform::is_global_v6` leak guards).
-//! 2. `V4Lan` — an RFC1918 v4 address. Same-NAT peers reach it directly;
+//! 2. `V4External` — a user/gateway-asserted externally reachable v4
+//!    address: a manual DNAT port forward (WAN → hub LAN) named by DDNS
+//!    hostname or literal, later also a UPnP-leased mapping. The guarantee
+//!    comes from the forward rule, not from a probe, so it is authoritative
+//!    even against an endpoint-dependent hub NAT.
+//! 3. `V4Lan` — an RFC1918 v4 address. Same-NAT peers reach it directly;
 //!    cross-NAT it is useless but cheap to offer.
-//! 3. `V4Reflexive` — a STUN-reflexive v4 mapping, discovered through the
+//! 4. `V4Reflexive` — a STUN-reflexive v4 mapping, discovered through the
 //!    punch socket so it reflects the mapping NATs actually see.
 //!
 //! Enumeration deliberately reuses in-tree facilities instead of pulling an
@@ -47,6 +53,10 @@ use crate::inbound::tun::platform::is_global_v6;
 pub enum CandidateKind {
     /// Global unicast IPv6 — no NAT in the path.
     V6Direct,
+    /// User/gateway-asserted externally reachable IPv4 — a manual DNAT
+    /// port forward named by DDNS hostname or literal (UPnP will reuse
+    /// this kind). Guaranteed by the forward rule, not by a probe.
+    V4External,
     /// RFC1918 IPv4 on a physical interface — works for same-NAT peers.
     V4Lan,
     /// STUN-reflexive address as observed by a server outside the NAT.
@@ -54,15 +64,19 @@ pub enum CandidateKind {
 }
 
 impl CandidateKind {
-    /// Rank ordering: `V6Direct < V4Lan < V4Reflexive`.
+    /// Rank ordering: `V6Direct < V4External < V4Lan < V4Reflexive`.
     ///
     /// The discriminant order of the enum IS the rank — try v6 first
-    /// (NAT-free), then LAN v4 (same-NAT shortcut), then reflexive v4.
+    /// (NAT-free), then the asserted external v4 (an address with a DNAT
+    /// rule behind it is address-independent: it works against
+    /// endpoint-dependent hub NATs where a reflexive mapping does not),
+    /// then LAN v4 (same-NAT shortcut), then reflexive v4.
     pub fn rank(self) -> u8 {
         match self {
             CandidateKind::V6Direct => 0,
-            CandidateKind::V4Lan => 1,
-            CandidateKind::V4Reflexive => 2,
+            CandidateKind::V4External => 1,
+            CandidateKind::V4Lan => 2,
+            CandidateKind::V4Reflexive => 3,
         }
     }
 }
@@ -151,6 +165,90 @@ fn reflexive_kind(addr: SocketAddr) -> CandidateKind {
         CandidateKind::V6Direct
     } else {
         CandidateKind::V4Reflexive
+    }
+}
+
+/// Resolve user-asserted candidate strings (`"host:port"`, `"[v6]:port"`;
+/// hostnames = DDNS) into candidates.
+///
+/// This function IS the user-asserted-candidate path, so classification is
+/// hardcoded and documented here: a resolved v6 address becomes
+/// [`CandidateKind::V6Direct`] (no NAT in the path) and a resolved v4
+/// becomes [`CandidateKind::V4External`] (the user/gateway asserted its
+/// external reachability — manual DNAT, DDNS; UPnP later publishes the
+/// same kind). Loopback/private v4 is deliberately NOT reclassified as
+/// LAN: the caller asserted the address, and the only reason to configure
+/// one is reachability through it (a same-LAN leaf punching the router's
+/// DNAT address works fine through the higher-ranked kind).
+///
+/// Literal addresses parse without DNS. Hostnames resolve through
+/// `ToSocketAddrs` on a blocking thread (same precedent as the outbound
+/// `server` fields and [`crate::p2p::resolve_stun_servers`]); each
+/// resolution that returns multiple addrs yields one candidate per
+/// resolved address, so a dual-stack DDNS name offers both families.
+/// Failures warn + skip — a DDNS name that is temporarily unresolvable
+/// must not fail the whole publish.
+pub async fn resolve_candidate_strings(strings: &[String]) -> Vec<Candidate> {
+    use std::net::ToSocketAddrs;
+
+    let mut out = Vec::new();
+    for string in strings {
+        let trimmed = string.trim();
+        if trimmed.is_empty() {
+            log::warn!("p2p: skipping empty candidate string");
+            continue;
+        }
+        // Literal first (no DNS), then hostname resolution off the async
+        // executor — getaddrinfo blocks for seconds on dead resolvers.
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            out.push(Candidate {
+                addr,
+                kind: asserted_candidate_kind(addr),
+            });
+            continue;
+        }
+        let target = trimmed.to_string();
+        let lookup = tokio::task::spawn_blocking(move || {
+            target
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<SocketAddr>>())
+        })
+        .await;
+        match lookup {
+            Ok(Ok(addrs)) if addrs.is_empty() => {
+                log::warn!("p2p: candidate '{trimmed}' resolved to no addresses")
+            },
+            Ok(Ok(addrs)) => {
+                for addr in addrs {
+                    out.push(Candidate {
+                        addr,
+                        kind: asserted_candidate_kind(addr),
+                    });
+                }
+            },
+            Ok(Err(e)) => {
+                log::warn!("p2p: candidate '{trimmed}' unresolvable: {e}")
+            },
+            Err(e) => {
+                log::warn!(
+                    "p2p: candidate resolution task failed for '{trimmed}': {e}"
+                )
+            },
+        }
+    }
+    // (rank, addr) for deterministic output; dedup drops repeated addrs
+    // (multi-record resolvers often list the same address twice).
+    out.sort_by_key(|c| (c.rank(), c.addr));
+    out.dedup();
+    out
+}
+
+/// Kind for a user-asserted candidate address: v6 direct, v4 external
+/// (see [`resolve_candidate_strings`] for the rationale).
+fn asserted_candidate_kind(addr: SocketAddr) -> CandidateKind {
+    match addr {
+        SocketAddr::V4(_) => CandidateKind::V4External,
+        SocketAddr::V6(_) => CandidateKind::V6Direct,
     }
 }
 
@@ -307,11 +405,17 @@ mod tests {
 
     #[test]
     fn rank_ordering_v6_first() {
-        // The whole point of rank(): global v6 beats LAN v4 beats
-        // reflexive v4.
-        assert!(CandidateKind::V6Direct.rank() < CandidateKind::V4Lan.rank());
+        // The whole point of rank(): global v6 beats the asserted external
+        // v4 (DNAT/DDNS), which beats LAN v4, which beats reflexive v4.
+        assert!(CandidateKind::V6Direct.rank() < CandidateKind::V4External.rank());
+        assert!(
+            CandidateKind::V4External.rank() < CandidateKind::V4Lan.rank()
+        );
         assert!(CandidateKind::V4Lan.rank() < CandidateKind::V4Reflexive.rank());
         assert_eq!(CandidateKind::V6Direct.rank(), 0);
+        assert_eq!(CandidateKind::V4External.rank(), 1);
+        assert_eq!(CandidateKind::V4Lan.rank(), 2);
+        assert_eq!(CandidateKind::V4Reflexive.rank(), 3);
 
         let candidates = vec![
             Candidate {
@@ -323,6 +427,10 @@ mod tests {
                 kind: CandidateKind::V4Lan,
             },
             Candidate {
+                addr: "203.0.113.9:4433".parse().unwrap(),
+                kind: CandidateKind::V4External,
+            },
+            Candidate {
                 addr: "[2001:db8::7]:0".parse().unwrap(),
                 kind: CandidateKind::V6Direct,
             },
@@ -330,8 +438,57 @@ mod tests {
         let mut sorted = candidates;
         sorted.sort_by_key(|c| (c.rank(), c.addr));
         assert_eq!(sorted[0].kind, CandidateKind::V6Direct);
-        assert_eq!(sorted[1].kind, CandidateKind::V4Lan);
-        assert_eq!(sorted[2].kind, CandidateKind::V4Reflexive);
+        assert_eq!(sorted[1].kind, CandidateKind::V4External);
+        assert_eq!(sorted[2].kind, CandidateKind::V4Lan);
+        assert_eq!(sorted[3].kind, CandidateKind::V4Reflexive);
+    }
+
+    #[tokio::test]
+    async fn resolve_candidate_strings_literals_and_localhost() {
+        // Literals classify without DNS; "localhost" resolves through the
+        // system resolver to loopback on every supported host (loopback is
+        // safe to assert — no external network involved).
+        let resolved = resolve_candidate_strings(&[
+            "localhost:4433".to_string(),
+            "203.0.113.9:4433".to_string(),
+            "[2001:db8::9]:4433".to_string(),
+        ])
+        .await;
+        assert!(
+            resolved.iter().any(|c| {
+                c.addr == "203.0.113.9:4433".parse().unwrap()
+                    && c.kind == CandidateKind::V4External
+            }),
+            "v4 literal classifies as V4External: {resolved:?}"
+        );
+        assert!(
+            resolved.iter().any(|c| {
+                c.addr == "[2001:db8::9]:4433".parse().unwrap()
+                    && c.kind == CandidateKind::V6Direct
+            }),
+            "bracketed v6 literal classifies as V6Direct: {resolved:?}"
+        );
+        assert!(
+            resolved
+                .iter()
+                .any(|c| c.addr.ip().is_loopback() && c.addr.port() == 4433),
+            "localhost resolves to a loopback candidate: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_candidate_strings_skips_unresolvable() {
+        // An unresolvable DDNS name is skipped with a warning, never fatal
+        // (".invalid" is guaranteed not to resolve — RFC 2606).
+        let resolved = resolve_candidate_strings(&[
+            "no-such-host.invalid:4433".to_string(),
+            "".to_string(),
+        ])
+        .await;
+        assert!(
+            resolved.is_empty(),
+            "unresolvable/empty strings are skipped: {resolved:?}"
+        );
     }
 
     #[test]

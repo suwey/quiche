@@ -310,6 +310,11 @@ impl QuicInbound {
         let mut engine_config = EngineConfig::new(EngineRole::Hub);
         engine_config.stun_servers = stun_servers;
         engine_config.exclude_ifaces = hub.exclude_ifaces.unwrap_or_default();
+        // User-asserted external candidates (manual DNAT + DDNS): resolved
+        // and merged into the published offer by the engine, re-resolved
+        // every keepalive cycle for DDNS freshness.
+        engine_config.static_candidates =
+            hub.candidates.clone().unwrap_or_default();
         let signal = AnySignal::hermes(SignalConfig {
             signal_url,
             punch_token,

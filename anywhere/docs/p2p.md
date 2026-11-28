@@ -31,8 +31,12 @@
 ## 2. 设计要点
 
 1. **v6 优先**。候选分类 `CandidateKind::rank`：`V6Direct(0) <
-   V4Lan(1) < V4Reflexive(2)`（`p2p/candidate.rs`）。全球单播 v6 端点
-   中间没有 NAT，不需要针孔；探测竞速与静态候选的排序都按此 rank。
+   V4External(1) < V4Lan(2) < V4Reflexive(3)`（`p2p/candidate.rs`）。全球
+   单播 v6 端点中间没有 NAT，不需要针孔；`V4External` 是用户/网关断言的
+   外部可达 v4（手动 DNAT 端口转发 + DDNS，UPnP 之后复用同一 kind）——
+   它的保证来自转发规则而非探测，地址无关（对 endpoint-dependent 的
+   hub NAT 同样成立），所以排在反射地址之前；LAN 仍高于反射（同 LAN
+   leaf 场景）。探测竞速与静态候选的排序都按此 rank。
 2. **hub 先探后听（probe-before-Initials）**。v6 有状态防火墙：入站
    包若无出站流对应项则丢弃，而叶子的 QUIC Initial 恰是它在打洞
    socket 上的第一批出站包。`tokio_quiche::listen` 会吃掉 socket，
@@ -147,7 +151,48 @@
    走 bypass 出物理网卡。TUN 在机时把 TUN 接口名写进
    `exclude_ifaces`（引擎不自动补——TUN 名在 inbound 构造后才确定）。
 
-### 3.4 Android
+### 3.4 手动 DNAT + DDNS 模式
+
+路由器能做端口转发（koolshare 等家用固件的常态）+ 有 DDNS 域名时，hub
+可以把「保证可达的外部地址」通过信令直接告诉 leaf——leaf 不需要写死
+静态 `candidates`，保持信令模式即可（对比旧行为：leaf 侧静态候选只收
+IP 字面量，DDNS 无处可填）。这是有公网 v4（或 DNAT 过的 v4）家庭宽带
+最省事的组法。
+
+步骤：
+
+1. **路由器 DNAT**：WAN UDP 4433 → hub 的 LAN ip:4433（QUIC 只走一个
+   UDP socket，TCP 不需要转发）。
+2. **DDNS**：把家里公网 IP 绑到域名，如 `home.example.com`。
+3. **hub 配置**（`config/p2p-hub.toml`）：`[inbounds.p2p_hub]` 在信令
+   字段之外加一行
+
+   ```toml
+   candidates = ["home.example.com:4433"]
+   ```
+
+   v6 用户直接写 `"[240e:xx::xx]:4433"`；公网 IP 字面量同样合法。
+4. **leaf**：保持 3.3 的 `signal_url` 信令模式，`candidates` 留空。
+
+机制与注意事项：
+
+- 该候选以 `v4_external` kind（解析出 v6 则 `v6_direct`）并入 hub 发布
+  的候选集，同地址去重时静态条目优先（用户的 DNAT 视角是权威的外部
+  视图）；leaf 探测竞速时它排在反射地址之前（rank 见设计要点 1）。
+- **DDNS 重新解析**：hub 侧每个 keepalive 周期（默认 30 s）重新解析
+  `candidates`，解析出的地址集有增删即重发布；leaf 侧静态 `candidates`
+  同样支持 DDNS 主机名，每个打洞 epoch 重新解析（缓存 60 s，1 s 轮询
+  循环不会每 tick 打 DNS）。两者都走系统解析器——与 quic/masque 出站
+  `server` 字段同一先例与注意事项；解析失败仅告警跳过，不影响发布，
+  下个周期自愈。
+- **koolshare 推荐**：hub 就跑在路由器上，DNAT 目标是路由器自身——
+  多数固件上"WAN → 本机"的转发直接生效；固件 UI 不支持转发到自身时
+  手写 iptables 即可（`iptables -t nat -A PREROUTING -p udp --dport
+  4433 -j DNAT --to-destination :4433`）。
+- 校验：`p2p_hub.candidates` 配了但没配 `signal_url` 会被
+  `p2p_hub_candidates_require_signal_url` 拒绝（没有信令就没有消费者）。
+
+### 3.5 Android
 
 零应用改动，纯 TOML 透传：`ProxyVpnService` 把 `filesDir/anywhere.toml`
 读成字符串经 `EngineBridge.startEngine(config, tunFd, …)` 交给 Rust
@@ -227,8 +272,10 @@ punch socket 已由 `bind_udp_bypass` 的 Android 分支自动 `protect()`。
 - **hub phase B 缺席**：`listen` 吃掉 socket 后 hub 不再主动探测；
   路径级 NAT 重绑定靠 quiche 被动迁移兜，恢复手段 = 重打 epoch。
   leaf→hub 方向的重打靠 monitor 重注册 + 下次拨号。
-- **UPnP / NAT-PMP 未实现**：v4 hub 侧针孔（端口转发）要手动；仅
-  LAN 直连/公网 v4/v6 场景免配置。
+- **UPnP / NAT-PMP 未实现**：v4 hub 侧针孔的自动租约要手动；手动 DNAT
+  场景可用 `[inbounds.p2p_hub] candidates` 把保证可达的外部地址发布给
+  leaf（见 3.4），UPnP 租约的自动发布留给后续版本（复用同一
+  `v4_external` kind 与发布路径）。
 - **QUIC datagram（RFC 9221）未启用**：UDP 现走 UoT v2 over H3 流
   （可靠流 + 会话语义），datagram 帧路径留给后续版本。
 - **p2p fallback 链不存在**：星型图由校验强制

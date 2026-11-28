@@ -219,6 +219,17 @@ pub struct P2pHubConfig {
     /// failure mode the bypass machinery exists to prevent).
     #[serde(default)]
     pub exclude_ifaces: Option<Vec<String>>,
+    /// User-asserted externally reachable candidates ("host:port",
+    /// `"[v6]:port"`; DDNS hostnames allowed): merged into the published
+    /// candidate set with static entries winning the addr dedupe. This is
+    /// the manual-DNAT + DDNS hook — the user port-forwards WAN UDP 4433
+    /// to the hub and tells leaves the guaranteed-reachable address
+    /// through signaling. Hostnames re-resolve every keepalive cycle
+    /// (DDNS freshness). Requires `signal_url` — without it there is no
+    /// signaling consumer and the candidates would never be published
+    /// (`p2p_hub_candidates_require_signal_url`).
+    #[serde(default)]
+    pub candidates: Option<Vec<String>>,
 }
 
 /// REALITY inbound section — field names mirror xray's REALITYConfig
