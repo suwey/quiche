@@ -7,7 +7,7 @@ serve_path = "/Users/sss/MetaCudeXD/compress-dist"
 cache_dir = "/tmp"
 
 [[inbounds]]
-type = "tun" #only support in linux with ip & iptables.
+type = "tun" # desktop: macOS/Windows need admin, Linux needs ip & iptables + root; Android ships its own VPN service.
 tag = "tun-in"
 
 [[inbounds]]

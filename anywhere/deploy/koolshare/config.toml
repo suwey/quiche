@@ -9,7 +9,8 @@ cache_dir = "/jffs/anywhere"
 # [dns]
 # dns server used for direct out, default setted
 # support doh but pub doh server has rate limit, recommend set custom doh server
-# default only set last two udp servers
+# default only set last two udp servers (v4 pair); on a v6-primary tunnel the
+# default switches to the v6 pair (2400:3200::1, 2402:4e00::) automatically
 # direct = ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query", "https://doh.360.cn/dns-query", "223.5.5.5", "114.114.114.114"]
 # dns server ip used for others, default setted
 # remote = ["8.8.8.8", "1.1.1.1"]
@@ -17,14 +18,14 @@ cache_dir = "/jffs/anywhere"
 # fakeip = "198.18.0.0/15"
 
 [[inbounds]]
-type = "tun" #only support in linux with ip & iptables, run as root.
+type = "tun" # router (linux) with ip & iptables, run as root; desktop TUN also ships for macOS/Windows/Android.
 tag = "tun-in"
 # name = "tun0"
 # addr = "10.0.0.1/24"
 # mtu = 1500
 # Auto set iptables for tun, advance user can set false and manage all ip route & rules.
 # auto_route = true
-# Auto set iptables for dns, no effect when aute_route=false
+# Auto set iptables for dns, no effect when auto_route=false
 # auto_hijack = true
 # WAN ifaces are monitored dynamically and only get `from <wan_ip>` rules.
 # No effect when auto_hijack=false, linux desktop no need this
@@ -32,7 +33,8 @@ monitor_wan_ifaces = ["ppp0"]
 # LAN ifaces get startup `from <lan_ip>` / `to <lan_subnet>` bypass rules and DNAT mangle marks. 
 # No effect when auto_hijack=false, linux desktop no need this
 bypass_lan_ifaces = ["br0", "eth0"]
-# All local query direct out, default true for router, linux desktop must set false
+# All local query direct out, default true (platform-independent); linux
+# desktop should set false
 # local_direct = true
 
 [[inbounds]]
@@ -107,7 +109,7 @@ outbounds = ["A", "S", "CF1", "CF2"]
 
 [[rules]]
 # protocol examples: "both:1232" "tcp:123,1132" "udp:123,2222"
-protocol = "stun"  # both:3748,3749
+protocol = "stun"  # both:3478,3479
 outbound = "reject" # drop the traffic
 
 [[rules]]

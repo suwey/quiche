@@ -127,13 +127,19 @@ fn parse_pem_bundle(pem: &str) -> io::Result<Vec<X509>> {
 }
 
 /// Parse one pin: 64 hex chars or base64 (std/url-safe, padding optional)
-/// decoding to exactly 32 bytes.
+/// decoding to exactly 32 bytes. Colons and whitespace are stripped before
+/// parsing — `openssl x509 -fingerprint -sha256` prints the hex form
+/// colon-separated, and that output pastes in as-is.
 pub fn parse_pin(s: &str) -> io::Result<[u8; 32]> {
-    let s = s.trim();
+    let s: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect();
     let bytes: Vec<u8> = if s.len() == 64
         && s.chars().all(|c| c.is_ascii_hexdigit())
     {
-        decode_hex(s).ok_or_else(|| {
+        decode_hex(&s).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "certificate_pin: invalid hex",
@@ -141,12 +147,12 @@ pub fn parse_pin(s: &str) -> io::Result<[u8; 32]> {
         })?
     } else {
         base64::engine::general_purpose::STANDARD
-            .decode(s)
+            .decode(&s)
             .or_else(|_| {
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s)
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&s)
             })
             .or_else(|_| {
-                base64::engine::general_purpose::URL_SAFE.decode(s)
+                base64::engine::general_purpose::URL_SAFE.decode(&s)
             })
             .map_err(|e| {
                 io::Error::new(
@@ -393,6 +399,18 @@ mod tests {
         let url = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode([0x5a; 32]);
         assert_eq!(parse_pin(&url).unwrap(), [0x5a; 32]);
+
+        // openssl x509 -fingerprint -sha256 prints colon-separated hex —
+        // the separator (and stray whitespace) must not break the paste.
+        let openssl = hex_pin
+            .as_bytes()
+            .chunks(2)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(openssl.len(), 95);
+        assert_eq!(parse_pin(&openssl).unwrap(), [0xab; 32]);
+        assert_eq!(parse_pin(&format!("  {openssl} ")).unwrap(), [0xab; 32]);
     }
 
     #[test]
