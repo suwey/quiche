@@ -32,8 +32,9 @@ key = "key.pem"
 # v6 无需针孔，有状态防火墙由下面的 p2p_hub 探测打开。
 # bypass = true 让监听 socket 走 bind_udp_bypass 绑定（逃出自家 TUN 的
 # 防 DDoS 机制）。当前 runner 在配置 TUN inbound 时会跳过一切 quic
-# inbound（互斥），hub 侧平时用不到它——保持 false；macOS 上无物理
-# 网卡时 bypass bind 会致命失败，listener 不启动。
+# inbound（互斥），hub 侧平时用不到它——保持 false（缺省 false，写出
+# 来只为显式）；macOS 上无物理网卡时 bypass bind 会致命失败，listener
+# 不启动。
 bypass = false
 
 [inbounds.p2p_hub]
@@ -46,7 +47,9 @@ punch_token = "change-me-punch-token"
 device = "home"
 # 叶子设备 id（hub 侧仅信息展示用——hub 接受 token 下任何 peer）。
 peer_device = "phone"
-# STUN 服务器（v4 反射地址发现；v6 直连不需要）。缺省 = 仅本地候选。
+# STUN 服务器（v4 反射地址发现；v6 直连不需要）。缺省 = 空——仅本地候选。
+# 每条支持 stun://host:port / stun:host:port / 裸 host:port，端口缺省
+# 3478（RFC 8489）；主机名经系统解析，解析失败逐条跳过不致命。
 stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"]
 # 手动 DNAT 后填 DDNS 主机名或公网 IP（v6 用户可直接写 "[v6]:port"）：
 # 路由器做了 WAN UDP 4433 → 本机 4433 的端口转发时，把保证可达的外部
@@ -62,8 +65,9 @@ stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"
 # 请求 UDP 端口映射并把分配的外部地址发布为 v4_external 候选——免手动
 # DNAT；随机外部端口 + 短租约 + 关闭时删除。必须信令模式（upnp = true
 # 而无 signal_url 会被 p2p_hub_upnp_require_signal_url 拒绝）。
-# upnp = true
-# upnp_lease_secs = 300
+# upnp = true            # 缺省 false（opt-in）
+# upnp_lease_secs = 300  # 缺省 300（秒；到期前按租期一半自动续租，
+#                        # 失败三振后自动摘除候选；关闭时删除映射）
 
 # 本机自用 socks（可选）；手机流量走的是上面的 quic inbound。
 [[inbounds]]

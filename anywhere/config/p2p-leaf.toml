@@ -62,8 +62,10 @@ peer_device = "home"
 # candidates = ["home.example.com:4433", "192.168.50.1:4433",
 #               "[240e:xx::xx]:4433"]
 
-# STUN 服务器（v4 反射地址发现；v6 直连打洞不需要 STUN）。缺省 = 仅本地
-# 候选（纯 v6 环境可整段删掉）。
+# STUN 服务器（v4 反射地址发现；v6 直连打洞不需要 STUN）。缺省 = 空——
+# 仅本地候选（纯 v6 环境可整段删掉）。每条支持 stun://host:port /
+# stun:host:port / 裸 host:port 三种写法，端口缺省 3478（RFC 8489）；
+# 主机名经系统解析（同 server 字段的先例），解析失败逐条跳过不致命。
 stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"]
 # 竞速预算（秒，默认 8）：探测竞速打不出确认路径就放弃本次打洞。
 punch_timeout_secs = 8
@@ -85,6 +87,9 @@ fallback = "CF"
 # certificate = "/path/to/hub-cert.pem"
 # certificate_pin = "<sha256-hex>"   # openssl x509 -fingerprint -sha256
 # insecure = true
+# 继承的出站级默认：fp 缺省 true（chrome TLS 指纹——打洞路径只对自家
+# hub，指纹无收益，想关就显式 fp = false）；ech 缺省 false；insecure
+# 缺省 false。
 
 [[rules]]
 # WebRTC 防泄漏：拦 TUN 内应用的 STUN（UDP 3478 等）。打洞引擎自己的

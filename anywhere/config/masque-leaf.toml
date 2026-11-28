@@ -33,7 +33,8 @@ tag = "direct"
 # listen = "[::]:4433"
 # cert = "cert.pem"
 # key = "key.pem"
-# udp = true                # 关键：false 时 connect-udp 一律 400 拒绝
+# udp = true                # 缺省 false；true 才接受 CONNECT-UDP，
+#                           # false 时一律 400 拒绝
 # ------------------------------------------------------------------
 # 自签证书一行生成（叶子端配 certificate 信任它，或临时 insecure = true）：
 #   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
@@ -45,9 +46,10 @@ server = "203.0.113.10:4433"   # 占位：quic inbound 的 listen 地址
 # 服务器端 [[users]] 里某一条 password（anywhere-auth）。第三方 MASQUE
 # 服务器不认识这个头——省略 password 即可（见下方注释变体）。
 password = "change-me-masque-password"
-# CONNECT-UDP :path 模板。默认即 RFC 9298 的示例形状（anywhere 服务器端
-# 只解析这个形状）；自定义模板只用于第三方服务器，缺 {target_host}/
-# {target_port} 任一占位符 = masque_udp_path_template_invalid 校验错误。
+# CONNECT-UDP :path 模板。缺省值 = 下一行注释里的字面量（即 RFC 9298 的
+# 示例形状；anywhere 服务器端只解析这个形状）。自定义模板只用于第三方
+# 服务器，缺 {target_host}/{target_port} 任一占位符 =
+# masque_udp_path_template_invalid 校验错误。
 # udp_path_template = "/.well-known/masque/udp/{target_host}/{target_port}/"
 
 # —— QUIC 握手 TLS 旋钮（与 quic 出站同构）——
@@ -56,6 +58,9 @@ password = "change-me-masque-password"
 # certificate = "/path/to/masque-cert.pem"
 # certificate_pin = "<sha256-hex>"   # openssl x509 -fingerprint -sha256
 # insecure = true
+# 继承的出站级默认：fp 缺省 true（chrome TLS 指纹）；ech 缺省 false；
+# insecure 缺省 false；tls_fragment 缺省 true（QUIC over UDP 不走 TCP
+# 分片，对本出站无实际作用）。
 
 # 第三方 RFC 9298 服务器变体（WARP 除外——注册 token 自动化未实现，见
 # docs/masque.md 部署节）：对方不认识 anywhere-auth，省略 password；证书
