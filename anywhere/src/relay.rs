@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::sink::SinkExt;
+use quiche::h3::NameValue;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -210,6 +211,14 @@ pub struct H3Relay {
     receiver: InboundFrameStream,
     read_buf: Vec<u8>,
     read_pos: usize,
+    /// The H3 stream this relay rides on (client side only — the request
+    /// stream id the driver allocated). The MASQUE outbound derives the
+    /// RFC 9297 quarter stream id from it; server-side relays leave it
+    /// unset (they learn the id from the headers event directly).
+    stream_id: Option<u64>,
+    /// Response headers the server answered the request with (client side
+    /// only). The MASQUE outbound inspects `capsule-protocol` here.
+    response_headers: Vec<quiche::h3::Header>,
 }
 
 impl H3Relay {
@@ -221,7 +230,38 @@ impl H3Relay {
             receiver,
             read_buf: Vec::new(),
             read_pos: 0,
+            stream_id: None,
+            response_headers: Vec::new(),
         }
+    }
+
+    /// Client-side constructor carrying the request stream id and the
+    /// response headers ([`QuicOutboundClient::connect_extended`] feeds it).
+    pub fn with_response(
+        sender: OutboundFrameSender, receiver: InboundFrameStream,
+        stream_id: Option<u64>, response_headers: Vec<quiche::h3::Header>,
+    ) -> Self {
+        Self {
+            sender,
+            receiver,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            stream_id,
+            response_headers,
+        }
+    }
+
+    /// The H3 stream id this relay rides on, when known (client side).
+    pub fn stream_id(&self) -> Option<u64> {
+        self.stream_id
+    }
+
+    /// Value of the first response header with the given (lowercase) name.
+    pub fn response_header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.response_headers
+            .iter()
+            .find(|h| h.name() == name)
+            .map(|h| h.value())
     }
 }
 

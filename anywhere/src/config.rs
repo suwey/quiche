@@ -572,6 +572,16 @@ pub struct OutboundConfig {
     /// TUN-hosting devices configure it here explicitly.
     #[serde(default)]
     pub exclude_ifaces: Option<Vec<String>>,
+
+    /// MASQUE outbound: RFC 9298 CONNECT-UDP request path template.
+    /// `{target_host}` and `{target_port}` are substituted per dial; IPv6
+    /// hosts render bracketed (`[2001:db8::1]`), domains and IPv4 as-is.
+    /// Default: the RFC 9298 §3.2 example shape
+    /// (`/.well-known/masque/udp/{target_host}/{target_port}/`) — the
+    /// anywhere server half parses exactly that shape, so a custom template
+    /// only works against third-party servers configured for it.
+    #[serde(default)]
+    pub udp_path_template: Option<String>,
 }
 
 fn default_rule_type() -> String {

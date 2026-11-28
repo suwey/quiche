@@ -12,6 +12,8 @@ use tokio_quiche::ServerH3Driver;
 use tokio_quiche::http3::driver::H3Event;
 use tokio_quiche::http3::driver::IncomingH3Headers;
 use tokio_quiche::http3::driver::OutboundFrame;
+use tokio_quiche::http3::driver::OutboundFrameSender;
+use tokio_quiche::http3::driver::InboundFrameStream;
 use tokio_quiche::http3::driver::ServerEventStream;
 use tokio_quiche::http3::driver::ServerH3Event;
 use tokio_quiche::http3::settings::Http3Settings;
@@ -28,6 +30,7 @@ use crate::inbound::Destination;
 use crate::inbound::Inbound;
 use crate::inbound::InboundConn;
 use crate::outbound::common::bind_udp_bypass;
+use crate::outbound::masque::parse_udp_path_target;
 use crate::p2p::EngineConfig;
 use crate::p2p::EngineRole;
 use crate::p2p::PunchEngine;
@@ -35,6 +38,7 @@ use crate::p2p::PunchError;
 use crate::p2p::PunchSocket;
 use crate::p2p::signal::AnySignal;
 use crate::p2p::signal::SignalConfig;
+use crate::protocol::capsule::CapsulePacketRelay;
 use crate::protocol::uot::UOT_MAGIC_ADDRESS;
 use crate::protocol::uot::UotPacketRelay;
 use crate::protocol::uot::read_uot_request;
@@ -45,6 +49,23 @@ use crate::relay::H3Relay;
 /// client writes it immediately after the CONNECT 200, so this only ever
 /// fires on a broken client.
 const UOT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Send a `status` error response and FIN, ending the request stream
+/// (connect-udp rejection path — the plain CONNECT reject below predates
+/// this helper and keeps its inline shape).
+async fn reject_stream(
+    frame_sender: &mut OutboundFrameSender, stream_id: u64, status: &[u8],
+    reason: &str,
+) {
+    log::warn!("stream {stream_id} rejected: {reason}");
+    let err_headers = vec![quiche::h3::Header::new(b":status", status)];
+    let _ = frame_sender
+        .send(OutboundFrame::Headers(err_headers, None))
+        .await;
+    let _ = frame_sender
+        .send(OutboundFrame::Body(Bytes::new(), true))
+        .await;
+}
 
 /// Background-listener task parameters, bundled because the p2p additions
 /// (`bypass`, `p2p_hub`) would otherwise push `run` to nine loose args.
@@ -338,12 +359,25 @@ impl QuicInbound {
     /// matching auth token, send 200 and forward an [`InboundConn`] over the
     /// channel.
     ///
-    /// When `udp` is enabled, a CONNECT whose authority is the UoT magic
-    /// address (`sp.v2.udp-over-tcp.arpa`) is treated as a UDP session —
-    /// the exact convention the anytls server half uses (`inbound/anytls.rs`
-    /// magic-address check + request-frame read). Everything else keeps the
-    /// plain TCP CONNECT behavior unchanged: no first-frame sniffing, so a
-    /// TCP client that stalls before its first byte is never delayed.
+    /// UDP sessions are signalled two ways, both gated by the `udp` flag:
+    ///
+    /// - RFC 9298 CONNECT-UDP: `:method: CONNECT` + `:protocol: connect-udp`.
+    ///   The target comes from the `:path` (parsed as the RFC 9298 default
+    ///   template shape, see [`parse_udp_path_target`]); the stream then
+    ///   carries RFC 9297 capsule framing
+    ///   ([`CapsulePacketRelay`], DATAGRAM capsules with the request's
+    ///   quarter stream id) instead of TCP bytes. The anywhere-auth check is
+    ///   the same gate as plain CONNECT. With `udp = false` such requests
+    ///   are rejected with 400 (the plain TCP path has no capsule decoder,
+    ///   so answering 200 would strand the client in a broken byte stream).
+    /// - UoT v2: a CONNECT whose authority is the UoT magic address
+    ///   (`sp.v2.udp-over-tcp.arpa`) — the exact convention the anytls
+    ///   server half uses (`inbound/anytls.rs` magic-address check +
+    ///   request-frame read).
+    ///
+    /// Everything else keeps the plain TCP CONNECT behavior unchanged: no
+    /// first-frame sniffing, so a TCP client that stalls before its first
+    /// byte is never delayed.
     async fn handle_headers(
         headers: IncomingH3Headers, udp: bool, passwords: &[String],
         conn_tx: &mpsc::Sender<InboundConn>,
@@ -359,6 +393,8 @@ impl QuicInbound {
         let mut method = None;
         let mut authority = None;
         let mut auth_header = None;
+        let mut protocol = None;
+        let mut path = None;
 
         for h in &list {
             match h.name() {
@@ -373,15 +409,25 @@ impl QuicInbound {
                     auth_header =
                         Some(String::from_utf8_lossy(h.value()).to_string());
                 },
+                b":protocol" => {
+                    protocol =
+                        Some(String::from_utf8_lossy(h.value()).to_string());
+                },
+                b":path" => {
+                    path = Some(String::from_utf8_lossy(h.value()).to_string());
+                },
                 _ => {},
             }
         }
 
         log::info!(
-            "stream {stream_id} method={method:?} authority={authority:?} auth={auth_header:?}"
+            "stream {stream_id} method={method:?} authority={authority:?} \
+             auth={auth_header:?} protocol={protocol:?}"
         );
 
         let is_connect = method.as_deref() == Some("CONNECT");
+        let is_connect_udp =
+            is_connect && protocol.as_deref() == Some("connect-udp");
         let auth_ok = auth_header.is_some()
             && passwords
                 .iter()
@@ -404,6 +450,24 @@ impl QuicInbound {
             let _ = frame_sender
                 .send(OutboundFrame::Body(Bytes::new(), true))
                 .await;
+            return;
+        }
+
+        // RFC 9298 CONNECT-UDP branch. Auth was already checked above —
+        // the exact same anywhere-auth gate as plain CONNECT. Handled
+        // before the authority-parses-as-destination step below: the
+        // CONNECT-UDP authority names the MASQUE server, not the proxied
+        // target (that lives in :path), so it need not parse as one.
+        if is_connect_udp {
+            Self::handle_connect_udp(
+                stream_id,
+                path.as_deref(),
+                udp,
+                frame_sender,
+                frame_receiver,
+                conn_tx,
+            )
+            .await;
             return;
         }
 
@@ -500,6 +564,103 @@ impl QuicInbound {
         if conn_tx.send(inbound_conn).await.is_err() {
             log::error!(
                 "stream {stream_id} failed to send InboundConn (receiver dropped)"
+            );
+        }
+    }
+
+    /// RFC 9298 CONNECT-UDP request handler (see [`Self::handle_headers`]
+    /// for the dispatch context).
+    ///
+    /// Parses the proxied target from `:path`, answers 200 + `capsule-protocol:
+    /// ?1`, and hands the stream to the shared [`CapsulePacketRelay`] as an
+    /// [`InboundConn::Udp`] — the server half of the MASQUE outbound's
+    /// `dial_udp`. DATAGRAM capsules carry the request stream's quarter
+    /// stream id (stream_id / 4); the same stream id is seen on both
+    /// connection halves, so one value serves both directions.
+    async fn handle_connect_udp(
+        stream_id: u64, path: Option<&str>, udp: bool,
+        mut frame_sender: OutboundFrameSender,
+        frame_receiver: InboundFrameStream,
+        conn_tx: &mpsc::Sender<InboundConn>,
+    ) {
+        // udp = false → the plain TCP path below would answer 200 and relay
+        // raw bytes, stranding the capsule client in a broken byte stream.
+        // Reject instead (same 400 + FIN shape as the plain CONNECT rejects).
+        if !udp {
+            reject_stream(
+                &mut frame_sender,
+                stream_id,
+                b"400",
+                "connect-udp requested but inbound udp is disabled",
+            )
+            .await;
+            return;
+        }
+
+        let Some(req_path) = path else {
+            reject_stream(
+                &mut frame_sender,
+                stream_id,
+                b"400",
+                "connect-udp request missing :path",
+            )
+            .await;
+            return;
+        };
+
+        let initial_dest = match parse_udp_path_target(req_path) {
+            Ok(d) => d,
+            Err(e) => {
+                reject_stream(
+                    &mut frame_sender,
+                    stream_id,
+                    b"400",
+                    &format!("connect-udp bad path {req_path:?}: {e}"),
+                )
+                .await;
+                return;
+            },
+        };
+
+        // 200 + capsule-protocol: ?1 (RFC 9298 §3.2 — the server includes
+        // the header when the tunnel carries capsules; the client-side check
+        // is deliberately lenient about servers that omit it, but ours does
+        // send it).
+        let ok_headers = vec![
+            quiche::h3::Header::new(b":status", b"200"),
+            quiche::h3::Header::new(b"capsule-protocol", b"?1"),
+        ];
+        if frame_sender
+            .send(OutboundFrame::Headers(ok_headers, None))
+            .await
+            .is_err()
+        {
+            log::error!("stream {stream_id} connect-udp 200 failed");
+            return;
+        }
+
+        let qsid = stream_id / 4;
+        log::info!(
+            "stream {stream_id} CONNECT-UDP capsule session to {initial_dest} \
+             (qsid {qsid})"
+        );
+
+        let relay = H3Relay::new(frame_sender, frame_receiver);
+        let inbound_conn = InboundConn::Udp {
+            initial_destination: initial_dest.clone(),
+            packet: Box::new(CapsulePacketRelay::new(
+                relay,
+                qsid,
+                initial_dest,
+            )),
+            source: "0.0.0.0:0".parse().unwrap(),
+            type_: "quic".to_string(),
+        };
+
+        if conn_tx.send(inbound_conn).await.is_err() {
+            log::error!(
+                "stream {stream_id} failed to send InboundConn \
+                 (receiver dropped)"
             );
         }
     }

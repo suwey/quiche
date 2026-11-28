@@ -12,7 +12,7 @@ use tokio_quiche::http3::driver::ClientEventStream;
 use tokio_quiche::http3::driver::ClientH3Event;
 use tokio_quiche::http3::driver::ClientRequestSender;
 use tokio_quiche::http3::driver::H3Event;
-use tokio_quiche::http3::driver::InboundFrameStream;
+use tokio_quiche::http3::driver::IncomingH3Headers;
 use tokio_quiche::http3::driver::NewClientRequest;
 use tokio_quiche::http3::driver::OutboundFrameSender;
 use tokio_quiche::http3::settings::Http3Settings;
@@ -39,12 +39,7 @@ use crate::relay::StreamRelay;
 
 type PendingMap = Arc<
     Mutex<
-        HashMap<
-            u64,
-            oneshot::Sender<
-                Result<(OutboundFrameSender, InboundFrameStream), String>,
-            >,
-        >,
+        HashMap<u64, oneshot::Sender<Result<IncomingH3Headers, String>>>,
     >,
 >;
 
@@ -284,8 +279,12 @@ impl QuicOutboundClient {
                         let mut pending = pending.lock().await;
                         if let Some(sender) = pending.remove(&req_id) {
                             if status.as_deref() == Some("200") {
-                                let _ =
-                                    sender.send(Ok((headers.send, headers.recv)));
+                                // Hand the whole headers frame over: the
+                                // caller needs the stream id (RFC 9297
+                                // quarter stream id) and the response
+                                // headers (capsule-protocol check) besides
+                                // the frame halves.
+                                let _ = sender.send(Ok(headers));
                             } else {
                                 let _ = sender
                                     .send(Err(format!("rejected: {:?}", status)));
@@ -376,23 +375,29 @@ impl QuicOutboundClient {
         Ok(())
     }
 
-    /// Opens a new H3 CONNECT stream to `authority` and returns the frame
-    /// halves once the server answers 200.
+    /// Opens an H3 request stream with a caller-provided header list and
+    /// returns an [`H3Relay`] once the server answers 200.
     ///
-    /// Shared by [`OutboundClient::dial`] (plain TCP byte streams) and
-    /// [`OutboundClient::dial_udp`] (UoT v2 UDP sessions): identical
-    /// CONNECT/anywhere-auth header contract, identical reconnect-once
-    /// loop, identical response timeout. The caller decides what the
-    /// stream carries after the 200 — raw bytes or the UoT request frame.
-    async fn connect_stream(
-        &self, authority: &str,
-    ) -> Result<
-        (OutboundFrameSender, InboundFrameStream),
-        Box<dyn std::error::Error>,
-    > {
-        let target = authority.to_string();
-        // Loop to retry once after reconnection on channel failure.
+    /// Generalization of `connect_stream`: the caller owns the full header
+    /// list (pseudo-headers included), so the MASQUE outbound
+    /// (`outbound/masque.rs`) can issue RFC 9298 CONNECT-UDP requests
+    /// (`:protocol: connect-udp` + `:path`) through the same connection,
+    /// event loop, reconnect-once retry, and response timeout as plain
+    /// CONNECT. Wire behavior for the existing quic/p2p paths is unchanged —
+    /// `connect_stream` feeds this its historical header list verbatim.
+    ///
+    /// The returned relay carries the request stream id (the MASQUE client
+    /// derives the RFC 9297 quarter stream id from it) and the response
+    /// headers (its `capsule-protocol` check).
+    pub async fn connect_extended(
+        &self, headers: Vec<quiche::h3::Header>,
+    ) -> Result<H3Relay, Box<dyn std::error::Error>> {
+        // Loop to retry once after reconnection on channel failure. The
+        // header list is consumed by each send attempt, so every iteration
+        // clones it.
+        let base_headers = headers;
         loop {
+            let headers = base_headers.clone();
             let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst);
 
             let (tx, rx) = oneshot::channel();
@@ -407,17 +412,6 @@ impl QuicOutboundClient {
                 inner.pending.lock().await.insert(req_id, tx);
                 inner.request_sender.clone()
             }; // <-- Mutex lock dropped here
-
-            let mut headers = vec![
-                quiche::h3::Header::new(b":method", b"CONNECT"),
-                quiche::h3::Header::new(b":authority", target.as_bytes()),
-            ];
-            if !self.password.is_empty() {
-                headers.push(quiche::h3::Header::new(
-                    b"anywhere-auth",
-                    self.password.as_bytes(),
-                ));
-            }
 
             if request_sender
                 .send(NewClientRequest {
@@ -438,19 +432,61 @@ impl QuicOutboundClient {
             let _body_sender =
                 body_rx.await.map_err(|_| "body_writer channel closed")?;
 
-            // Wait for the CONNECT response (200 or error) with a 10-second
-            // timeout.
-            let (sender, receiver) =
+            // Wait for the response (200 or error) with a 10-second timeout.
+            let response =
                 tokio::time::timeout(Duration::from_secs(10), rx)
                     .await
                     .map_err(|_| "dial timeout")?
                     .map_err(|_| "dial cancelled")?
                     .map_err(|_| "outbound connect rejected")?;
 
-            log::info!("QUIC outbound CONNECT {target} established");
+            let IncomingH3Headers {
+                stream_id,
+                headers: response_headers,
+                send,
+                recv,
+                ..
+            } = response;
 
-            return Ok((sender, receiver));
+            log::debug!(
+                "QUIC outbound request established (stream {stream_id})"
+            );
+
+            return Ok(H3Relay::with_response(
+                send,
+                recv,
+                Some(stream_id),
+                response_headers,
+            ));
         }
+    }
+
+    /// Opens a new H3 CONNECT stream to `authority` and returns the relay
+    /// once the server answers 200.
+    ///
+    /// Shared by [`OutboundClient::dial`] (plain TCP byte streams) and
+    /// [`OutboundClient::dial_udp`] (UoT v2 UDP sessions): identical
+    /// CONNECT/anywhere-auth header contract, identical reconnect-once
+    /// loop, identical response timeout. The caller decides what the
+    /// stream carries after the 200 — raw bytes or the UoT request frame.
+    async fn connect_stream(
+        &self, authority: &str,
+    ) -> Result<H3Relay, Box<dyn std::error::Error>> {
+        let target = authority.to_string();
+        let mut headers = vec![
+            quiche::h3::Header::new(b":method", b"CONNECT"),
+            quiche::h3::Header::new(b":authority", target.as_bytes()),
+        ];
+        if !self.password.is_empty() {
+            headers.push(quiche::h3::Header::new(
+                b"anywhere-auth",
+                self.password.as_bytes(),
+            ));
+        }
+
+        let relay = self.connect_extended(headers).await?;
+        log::info!("QUIC outbound CONNECT {target} established");
+        Ok(relay)
     }
 }
 
@@ -467,8 +503,8 @@ impl OutboundClient for QuicOutboundClient {
     async fn dial(
         &self, dest: &Destination,
     ) -> Result<Box<dyn StreamRelay>, Box<dyn std::error::Error>> {
-        let (sender, receiver) = self.connect_stream(&dest.to_string()).await?;
-        Ok(Box::new(H3Relay::new(sender, receiver)))
+        let relay = self.connect_stream(&dest.to_string()).await?;
+        Ok(Box::new(relay))
     }
 
     /// Opens a UDP session tunnelled over an H3 stream with UoT v2,
@@ -488,11 +524,8 @@ impl OutboundClient for QuicOutboundClient {
         &self, initial_dest: &Destination,
     ) -> Result<Box<dyn PacketRelay>, Box<dyn std::error::Error>> {
         let magic = uot_magic_address_with_port();
-        let (sender, receiver) = self.connect_stream(&magic).await?;
+        let mut relay = self.connect_stream(&magic).await?;
 
-        // Wrap in the existing StreamRelay adapter so the shared
-        // UotPacketRelay can drive this H3 stream like any other.
-        let mut relay = H3Relay::new(sender, receiver);
         let req = encode_request(false, initial_dest)?;
         relay.write(&req).await?;
         Ok(Box::new(UotPacketRelay::new(relay)))

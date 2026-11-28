@@ -45,6 +45,9 @@ use crate::relay::StreamRelay;
 /// - `p2p_fallback_not_allowed` — a `p2p` `fallback` tag points at a p2p
 ///   outbound (itself or another) — fallback chains are rejected so the
 ///   reference graph stays a star
+/// - `masque_server_required` — a `masque` outbound has no `server`
+/// - `masque_udp_path_template_invalid` — a `masque` `udp_path_template`
+///   is set but lacks `{target_host}` or `{target_port}`
 ///
 /// The UI layer adds transport-level keys around these (`config_parse_error`,
 /// `config_read_error`, `config_write_error`, `no_config_path`,
@@ -181,6 +184,59 @@ impl OutboundRegistry {
         Self::check_urltest_children(&config.outbounds)?;
         Self::check_group_cycles(&config.outbounds)?;
         Self::check_p2p_refs(&config.outbounds)?;
+        Self::check_masque_refs(&config.outbounds)?;
+        Ok(())
+    }
+
+    /// MASQUE outbound integrity: the `server` field (the wrapped QUIC+H3
+    /// transport dials it before any CONNECT-UDP request can be sent) and,
+    /// when set, the `udp_path_template` shape — both `{target_host}` and
+    /// `{target_port}` must be present, the same contract
+    /// `masque::build_udp_path` enforces at dial time. Shared verbatim by
+    /// startup, the web-UI save path, and `anywhere -t` like the rest of
+    /// validate_config_refs.
+    ///
+    /// There is deliberately no shared "requires server" gate for quic-like
+    /// outbounds: their missing-server failure surfaces at construction as a
+    /// deferred client that retries per dial (fault recovery). Masque is
+    /// checked here anyway so the two failure modes users hit in practice —
+    /// a placeholder config and a hand-edited template — fail at
+    /// `-t` / web-UI-save time instead of on the first dial.
+    fn check_masque_refs(
+        outbounds: &[OutboundConfig],
+    ) -> Result<(), ConfigError> {
+        for cfg in outbounds.iter().filter(|o| o.type_ == "masque") {
+            let tag = Self::tag(cfg).map_err(|e| ConfigError {
+                key: "outbound_missing_tag",
+                detail: format!("outbound without a tag: {e}"),
+            })?;
+            if cfg
+                .server
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return Err(ConfigError {
+                    key: "masque_server_required",
+                    detail: format!(
+                        "masque '{tag}': server (host:port) is required"
+                    ),
+                });
+            }
+            if let Some(template) = cfg.udp_path_template.as_deref()
+                && (!template.contains("{target_host}")
+                    || !template.contains("{target_port}"))
+            {
+                return Err(ConfigError {
+                    key: "masque_udp_path_template_invalid",
+                    detail: format!(
+                        "masque '{tag}': udp_path_template must contain \
+                         {{target_host}} and {{target_port}}"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -411,7 +467,11 @@ impl OutboundRegistry {
         if !cfg.ech || cfg.ech_config.is_some() || cfg.reality.is_some() {
             return cfg.clone();
         }
-        if cfg.type_ != "vless" && cfg.type_ != "anytls" && cfg.type_ != "quic" {
+        if cfg.type_ != "vless"
+            && cfg.type_ != "anytls"
+            && cfg.type_ != "quic"
+            && cfg.type_ != "masque"
+        {
             return cfg.clone();
         }
         let host = match crate::outbound::common::resolve_sni(cfg) {
@@ -462,6 +522,17 @@ impl OutboundRegistry {
                 let cfg = Self::resolve_outbound_ech(cfg, dns_direct).await;
                 Arc::new(QuicOutboundClient::from_config(vec![&cfg]).await?)
                     as Arc<dyn OutboundClient>
+            },
+            // MASQUE rides the same QUIC+H3 transport as `quic`, so its
+            // `ech = true` resolves through DNS HTTPS records the same way.
+            "masque" => {
+                let cfg = Self::resolve_outbound_ech(cfg, dns_direct).await;
+                Arc::new(
+                    crate::outbound::masque::MasqueOutboundClient::from_config(
+                        vec![&cfg],
+                    )
+                    .await?,
+                ) as Arc<dyn OutboundClient>
             },
             // The p2p outbound is deliberately NOT routed through
             // resolve_outbound_ech: its handshake usually has no hostname
@@ -1002,6 +1073,7 @@ mod tests {
             punch_timeout_secs: None,
             fallback: None,
             exclude_ifaces: None,
+            udp_path_template: None,
         }
     }
 
@@ -1425,6 +1497,92 @@ mod tests {
     #[test]
     fn p2p_fallback_to_non_p2p_target_is_allowed() {
         let config = p2p_config("fallback = \"direct\"\n");
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    // --- masque validation keys ---
+
+    fn masque_config(extra: &str) -> Config {
+        Config::from_string(&format!(
+            "[[outbounds]]\n\
+             type = \"masque\"\n\
+             tag = \"masque\"\n\
+             server = \"masque.example.com:443\"\n\
+             {extra}\n\
+             [[outbounds]]\n\
+             type = \"direct\"\n\
+             tag = \"direct\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn valid_masque_config_passes() {
+        assert!(
+            OutboundRegistry::validate_config_refs(&masque_config("")).is_ok()
+        );
+    }
+
+    #[test]
+    fn masque_without_server_is_rejected() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"masque\"\n\
+             tag = \"masque\"\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "masque_server_required", "{err}");
+        assert!(err.to_string().contains("masque"), "{err}");
+    }
+
+    #[test]
+    fn masque_blank_server_is_rejected() {
+        // Same key as omitted: a whitespace-only placeholder server is no
+        // server. Mirrors the trim logic of the p2p password check.
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"masque\"\n\
+             tag = \"masque\"\n\
+             server = \"   \"\n",
+        )
+        .unwrap();
+        let err =
+            OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "masque_server_required", "{err}");
+    }
+
+    #[test]
+    fn masque_template_missing_placeholders_is_rejected() {
+        // Each partial drops one of the two placeholders — the same contract
+        // masque::build_udp_path enforces at dial time, surfaced here so
+        // `-t` and the web-UI save path reject it up front.
+        let partials = [
+            "udp_path_template = \"/static/path\"\n",
+            "udp_path_template = \"/udp/{target_host}\"\n",
+            "udp_path_template = \"/udp/{target_port}\"\n",
+        ];
+        for partial in partials {
+            let config = masque_config(partial);
+            let err = OutboundRegistry::validate_config_refs(&config)
+                .unwrap_err();
+            assert_eq!(err.key, "masque_udp_path_template_invalid", "{err}");
+            assert!(
+                err.to_string().contains("udp_path_template"),
+                "error should name the field: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn masque_custom_template_with_both_placeholders_passes() {
+        // Exotic shapes are allowed: the anywhere server half only parses
+        // the default template shape (a warning at construction), but
+        // against third-party servers a custom segment order is legitimate.
+        let config = masque_config(
+            "udp_path_template = \"/udp/{target_port}/{target_host}\"\n",
+        );
         assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
     }
 }

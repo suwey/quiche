@@ -1,0 +1,77 @@
+# anywhere MASQUE leaf（RFC 9298 CONNECT-UDP）示例配置。
+# 协议走读见 docs/masque.md；UoT（既有 UDP 隧道）对照见 docs/anytls/uot.md。
+#
+# MASQUE = UDP 也骑标准化的 HTTP/3 extended CONNECT（:protocol: connect-udp）
+# + RFC 9297 capsule 封装：对中间观察者与普通 H3 请求无异（可被 CDN 前置），
+# 且对任何第三方 RFC 9298 服务器通用。自托管场景服务器端就是一个 quic
+# inbound（udp = true）——两侧对齐的字段见下方注释段；TCP 仍走普通 H3
+# CONNECT，同一 QUIC 连接复用。
+
+[dns]
+# fakeip = "198.18.0.0/15"
+# 透明代理（TUN）才需要 fake-ip；socks 场景注释掉即可。
+
+[[inbounds]]
+type = "socks5"
+listen = "127.0.0.1:1080"
+
+# 回退出站：MASQUE 服务器不可达时的直连兜底（无占位值，开箱即用）。
+[[outbounds]]
+type = "direct"
+tag = "direct"
+
+# MASQUE 出站：自托管——服务器端是 anywhere 的 quic inbound。下面整段
+# （[[users]] + [[inbounds]]）放到运行 anywhere 服务的机器上，两侧的
+# password 必须是同一条：
+# ------------------------------------------------------------------
+# [[users]]
+# name = "leaf"
+# password = "change-me-masque-password"
+#
+# [[inbounds]]
+# type = "quic"
+# listen = "[::]:4433"
+# cert = "cert.pem"
+# key = "key.pem"
+# udp = true                # 关键：false 时 connect-udp 一律 400 拒绝
+# ------------------------------------------------------------------
+# 自签证书一行生成（叶子端配 certificate 信任它，或临时 insecure = true）：
+#   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+#     -keyout key.pem -out cert.pem -days 3650 -nodes -subj "/CN=anywhere-masque"
+[[outbounds]]
+type = "masque"
+tag = "masque"
+server = "203.0.113.10:4433"   # 占位：quic inbound 的 listen 地址
+# 服务器端 [[users]] 里某一条 password（anywhere-auth）。第三方 MASQUE
+# 服务器不认识这个头——省略 password 即可（见下方注释变体）。
+password = "change-me-masque-password"
+# CONNECT-UDP :path 模板。默认即 RFC 9298 的示例形状（anywhere 服务器端
+# 只解析这个形状）；自定义模板只用于第三方服务器，缺 {target_host}/
+# {target_port} 任一占位符 = masque_udp_path_template_invalid 校验错误。
+# udp_path_template = "/.well-known/masque/udp/{target_host}/{target_port}/"
+
+# —— QUIC 握手 TLS 旋钮（与 quic 出站同构）——
+# 自签服务器证书：推荐配 certificate 信任锚（内联 PEM 或路径），或固定
+# 叶子证书指纹；临时将就可 insecure = true（证书校验整体关闭）。
+# certificate = "/path/to/masque-cert.pem"
+# certificate_pin = "<sha256-hex>"   # openssl x509 -fingerprint -sha256
+# insecure = true
+
+# 第三方 RFC 9298 服务器变体（WARP 除外——注册 token 自动化未实现，见
+# docs/masque.md 部署节）：对方不认识 anywhere-auth，省略 password；证书
+# 按对方的来——通常配 sni 对齐其域名 + certificate_pin 固定其叶子证书。
+# [[outbounds]]
+# type = "masque"
+# tag = "third-party"
+# server = "masque.example.net:443"
+# sni = "masque.example.net"
+# certificate_pin = "<sha256-hex-of-their-leaf-cert>"
+
+[[rules]]
+# LAN/私有网段直连（在家里连 NAS 等）。
+geo_url = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs"
+outbound = "direct"
+
+# 默认走 MASQUE：TCP = H3 CONNECT、UDP = CONNECT-UDP capsule 会话。
+[[rules]]
+outbound = "masque"

@@ -1068,6 +1068,7 @@ mod tests {
             punch_timeout_secs: None,
             fallback: None,
             exclude_ifaces: None,
+            udp_path_template: None,
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1121,6 +1122,7 @@ mod tests {
             punch_timeout_secs: None,
             fallback: None,
             exclude_ifaces: None,
+            udp_path_template: None,
         };
         assert!(SshOutboundClient::from_config(&cfg).await.is_err());
     }
@@ -1174,6 +1176,7 @@ mod tests {
             punch_timeout_secs: None,
             fallback: None,
             exclude_ifaces: None,
+            udp_path_template: None,
         };
         // from_config does NOT fail on spawn failure or port timeout — it
         // logs a warning and returns the client.
