@@ -12,6 +12,12 @@ use crate::outbound::common::apply_fingerprint_to_ctx;
 // FingerprintHook – Chrome TLS fingerprint mimicry
 // ---------------------------------------------------------------------------
 
+/// PQ-first key exchange group list for QUIC links without a Chrome
+/// fingerprint ctx (mirrors `apply_fingerprint_to_ctx`'s order; see
+/// `docs/pq-tls-audit.md` §2). Without it, plain QUIC dials would offer
+/// BoringSSL's compiled-in defaults and negotiate PQ only by luck.
+const QUIC_PQ_FIRST_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384";
+
 /// [`ConnectionHook`] that implements Chrome TLS fingerprint mimicry.
 ///
 /// Configures cipher suites, signature algorithms, certificate compression,
@@ -91,14 +97,26 @@ impl ConnectionHook for FingerprintHook {
     }
 }
 
+/// Builds the QUIC client `ConnectionHook` for the given TLS knobs.
+///
+/// `pq_tls` drives the post-handshake PQ detection
+/// ([`crate::crypto::pq::check_negotiated_group`], enforce = fail the
+/// handshake on a non-PQ negotiated group) and, together with the missing
+/// Chrome fingerprint, the explicit PQ-first curve list set in
+/// [`QuicTlsHook::configure_ssl`].
 pub fn quic_connection_hook(
-    fp: bool, ech_config: Option<String>, ech: bool, insecure: bool,
-    trust: Option<&crate::certpin::TrustConfig>, server_name: &str,
+    fp: bool, ech_config: Option<String>, ech: bool, pq_tls: bool,
+    insecure: bool, trust: Option<&crate::certpin::TrustConfig>,
+    server_name: &str,
 ) -> Option<Arc<dyn ConnectionHook + Send + Sync + 'static>> {
     let inner = FingerprintHook::into_arc_option(fp, ech_config, ech);
     let trust = if insecure { None } else { trust.cloned() };
     let ip_literal = server_name.parse::<std::net::IpAddr>().is_ok();
-    if inner.is_none() && trust.is_none() && (insecure || !ip_literal) {
+    if inner.is_none() &&
+        trust.is_none() &&
+        !pq_tls &&
+        (insecure || !ip_literal)
+    {
         return None;
     }
     Some(Arc::new(QuicTlsHook {
@@ -106,7 +124,46 @@ pub fn quic_connection_hook(
         insecure,
         trust,
         server_name: server_name.to_string(),
+        pq_tls,
     }))
+}
+
+/// [`ConnectionHook`] for the QUIC server inbound (`inbound::quic`):
+/// explicit PQ-first curve list + warn-only post-handshake PQ detection.
+///
+/// The server has no `pq_tls` config knob — the negotiated group is chosen
+/// by the client's offer against our curve list, so enforcement would be a
+/// per-client-policy decision we deliberately don't make (warn-only keeps
+/// the gray rollout form; see `docs/pq-tls-audit.md` §7).
+pub fn quic_server_connection_hook()
+-> Arc<dyn ConnectionHook + Send + Sync + 'static> {
+    Arc::new(QuicServerPqHook)
+}
+
+struct QuicServerPqHook;
+
+impl ConnectionHook for QuicServerPqHook {
+    // No custom SSL context: returning `None` keeps tokio-quiche's default
+    // config, which loads the certificate/key via `TlsCertificatePaths`.
+    fn create_custom_ssl_context_builder(
+        &self, _settings: Option<TlsCertificatePaths<'_>>,
+    ) -> Option<SslContextBuilder> {
+        None
+    }
+
+    fn configure_ssl(&self, ssl: &mut SslRef) {
+        if let Err(e) = ssl.set_curves_list(QUIC_PQ_FIRST_CURVES) {
+            log::warn!("Failed to set PQ-first curves list: {e:?}");
+        }
+    }
+
+    fn on_handshake_completed(&self, ssl: &mut SslRef) -> std::io::Result<()> {
+        crate::crypto::pq::check_negotiated_group(
+            "quic-server",
+            ssl.curve_name(),
+            false, // warn-only: no pq_tls knob on the server side
+        )
+    }
 }
 
 struct QuicTlsHook {
@@ -114,6 +171,9 @@ struct QuicTlsHook {
     insecure: bool,
     trust: Option<crate::certpin::TrustConfig>,
     server_name: String,
+    /// Enforce post-quantum key exchange after the handshake
+    /// (`OutboundConfig::pq_tls`).
+    pq_tls: bool,
 }
 
 impl ConnectionHook for QuicTlsHook {
@@ -153,11 +213,29 @@ impl ConnectionHook for QuicTlsHook {
         if let Some(inner) = &self.inner {
             inner.configure_ssl(ssl);
         }
+        // PQ-first key exchange groups on the non-fingerprint path: the
+        // Chrome-fingerprint ctx builder already carries this list via
+        // `apply_fingerprint_to_ctx`, so only plain QUIC dials need it here.
+        if self.inner.is_none()
+            && let Err(e) = ssl.set_curves_list(QUIC_PQ_FIRST_CURVES)
+        {
+            log::warn!("Failed to set PQ-first curves list: {e:?}");
+        }
         if !self.insecure
             && let Ok(ip) = self.server_name.parse::<std::net::IpAddr>()
         {
             let _ = ssl.param_mut().set_ip(ip);
         }
+    }
+
+    fn on_handshake_completed(&self, ssl: &mut SslRef) -> std::io::Result<()> {
+        // enforce (`pq_tls = true`) fails the handshake via the
+        // tokio-quiche io worker; warn-only keeps the link alive.
+        crate::crypto::pq::check_negotiated_group(
+            &self.server_name,
+            ssl.curve_name(),
+            self.pq_tls,
+        )
     }
 }
 

@@ -46,4 +46,14 @@ pub trait ConnectionHook {
     /// Called after each `SSL` object is created from the `SSL_CTX`,
     /// allowing per-connection TLS configuration such as ECH or ALPS.
     fn configure_ssl(&self, _ssl: &mut SslRef) {}
+
+    /// Called once per connection after the TLS handshake has completed,
+    /// allowing post-handshake inspection of the negotiated TLS state (for
+    /// example post-quantum key exchange detection via
+    /// [`SslRef::curve_name`](boring::ssl::SslRef::curve_name)).
+    ///
+    /// Returning an error fails the handshake and tears the connection down.
+    fn on_handshake_completed(&self, _ssl: &mut SslRef) -> std::io::Result<()> {
+        Ok(())
+    }
 }

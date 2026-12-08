@@ -158,6 +158,31 @@ impl Handshake {
         Some(curve.to_string())
     }
 
+    /// Returns the name of the negotiated key exchange group (e.g.
+    /// "X25519MLKEM768"), or `None` if no group has been negotiated yet.
+    ///
+    /// Unlike [`Handshake::curve()`] this borrows BoringSSL's static name
+    /// table instead of allocating. Applications can use it for post-quantum
+    /// key exchange detection: group names containing "MLKEM" or "Kyber" are
+    /// PQ hybrids.
+    pub fn curve_name(&self) -> Option<&'static str> {
+        let curve_name = unsafe {
+            let curve_id = SSL_get_curve_id(self.as_ptr());
+            if curve_id == 0 {
+                return None;
+            }
+
+            let curve_name = SSL_get_curve_name(curve_id);
+            if curve_name.is_null() {
+                return None;
+            }
+
+            ffi::CStr::from_ptr(curve_name)
+        };
+
+        curve_name.to_str().ok()
+    }
+
     pub fn sigalg(&self) -> Option<String> {
         let sigalg = unsafe {
             let sigalg_id = SSL_get_peer_signature_algorithm(self.as_ptr());

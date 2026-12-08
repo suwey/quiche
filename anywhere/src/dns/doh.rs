@@ -375,9 +375,19 @@ impl DohClient {
             return None;
         }
 
-        // 3) hyper HTTP/2 client handshake. The `Connection` future is
-        //    driven in the background for the lifetime of the pooled entry.
-        //    Wrap the TLS stream in TokioIo for hyper's Read/Write traits.
+        // Metadata-level PQ check (warn-only): DoH has no pq_tls knob, and
+        // the ring provider here can't negotiate PQ groups anyway.
+        let _ = crate::crypto::pq::check_negotiated_group(
+            host,
+            session
+                .negotiated_key_exchange_group()
+                .and_then(|g| g.name().as_str()),
+            false,
+        );
+
+        // 3) hyper HTTP/2 client handshake. The `Connection` future is driven in
+        //    the background for the lifetime of the pooled entry. Wrap the TLS
+        //    stream in TokioIo for hyper's Read/Write traits.
         let io = TokioIo::new(tls);
         let exec = hyper_util::rt::TokioExecutor::new();
         let (send_req, conn) =

@@ -210,6 +210,12 @@ struct VlessDialSettings {
     tls_server: String,
     insecure: bool,
     tls_fp: bool,
+    /// PQ TLS enforcement (config `pq_tls`): forwarded to every
+    /// create_tls_stream_async ws/wss dial — `true` fails the dial when
+    /// the handshake does not negotiate a PQ key-exchange group, `false`
+    /// only warns. REALITY dials don't consult it (their PQ posture is a
+    /// separate link, handled where connect_reality_stream lands).
+    pq_tls: bool,
     fragment: Option<FragmentConfig>,
     /// certificate/certificate_pin trust config for the WS TLS dial
     /// (None = system-root verification only). REALITY dials ignore it —
@@ -294,12 +300,15 @@ impl VlessPool {
             ));
         }
         match &self.builder {
-            TransportBuilder::Ws { path, headers, ech, .. } => {
+            TransportBuilder::Ws {
+                path, headers, ech, ..
+            } => {
                 let tcp = connect_tcp_bypass(self.addr).await?;
                 let params = WsDialParams {
                     tls_server: &self.dial.tls_server,
                     insecure: self.dial.insecure,
                     tls_fp: self.dial.tls_fp,
+                    pq_tls: self.dial.pq_tls,
                     fragment: self.dial.fragment.as_ref(),
                     ech: ech.clone(),
                     path,
@@ -356,12 +365,15 @@ impl VlessPool {
             ));
         }
         match &self.builder {
-            TransportBuilder::Ws { path, headers, ech, .. } => {
+            TransportBuilder::Ws {
+                path, headers, ech, ..
+            } => {
                 let tcp = connect_tcp_bypass(self.addr).await?;
                 let params = WsDialParams {
                     tls_server: &self.dial.tls_server,
                     insecure: self.dial.insecure,
                     tls_fp: self.dial.tls_fp,
+                    pq_tls: self.dial.pq_tls,
                     fragment: self.dial.fragment.as_ref(),
                     ech: ech.clone(),
                     path,
@@ -620,6 +632,9 @@ impl VlessOutboundClient {
                     xhttp_config.port = addr.port();
                 }
                 xhttp_config.insecure = insecure;
+                // Carried for the rustls-side PQ check (xhttp/h2), which is
+                // wired by the xhttp/rustls PQ task — see docs/pq-tls-audit.md.
+                xhttp_config.pq_tls = cfg.pq_tls;
                 xhttp_config.trust = trust.clone();
                 // Cloudflare buffers the entire request body before the
                 // Worker sees a single byte (platform-wide, workers.dev and
@@ -764,6 +779,7 @@ impl VlessOutboundClient {
                 tls_server: tls_server.clone(),
                 insecure,
                 tls_fp,
+                pq_tls: cfg.pq_tls,
                 fragment,
                 trust,
             },
@@ -1050,23 +1066,28 @@ impl VlessOutboundClient {
             log::info!("connected through WSS front {}", front.id);
             let session = std::sync::Arc::new(session);
 
-            // 4. The bridge leg dials the local loopback listener and runs
-            //    the unmodified REALITY transport over it (fragmentation is
-            //    pointless on loopback). The pre-build water mark stays at 1:
-            //    every bridge connection burns one unit of the ticket's
-            //    stream budget, so warming 30 (the direct-pool default)
-            //    would spend half the ticket before any real traffic.
+            // 4. The bridge leg dials the local loopback listener and runs the
+            //    unmodified REALITY transport over it (fragmentation is pointless
+            //    on loopback). The pre-build water mark stays at 1: every bridge
+            //    connection burns one unit of the ticket's stream budget, so
+            //    warming 30 (the direct-pool default) would spend half the ticket
+            //    before any real traffic.
             let pool = VlessPool::new(
                 session.bridge_addr,
                 VlessDialSettings {
                     tls_server: self.tls_server.clone(),
                     insecure: self.insecure,
                     tls_fp: self.tls_fp,
+                    // REALITY bridge leg: no boring ws dial happens here,
+                    // so no PQ check to enforce.
+                    pq_tls: false,
                     fragment: None,
                     // REALITY bridge leg: certpin rejected by the validator
                     trust: None,
                 },
-                TransportBuilder::Reality { params: params.clone() },
+                TransportBuilder::Reality {
+                    params: params.clone(),
+                },
                 1,
             );
             pool.spawn_replenish();
@@ -2026,6 +2047,11 @@ pub(crate) struct WsDialParams<'a> {
     pub(crate) tls_server: &'a str,
     pub(crate) insecure: bool,
     pub(crate) tls_fp: bool,
+    /// PQ TLS enforcement for the TLS dial below (inert on the plain-WS
+    /// branch — there is no handshake to check). Sourced from the owning
+    /// outbound's `pq_tls` config (vless dial settings / mless
+    /// TransportContext).
+    pub(crate) pq_tls: bool,
     pub(crate) fragment: Option<&'a FragmentConfig>,
     pub(crate) ech: crate::ech::EchOffer<'a>,
     pub(crate) path: &'a str,
@@ -2051,6 +2077,7 @@ pub(crate) async fn build_ws_async(
         tls_server,
         insecure,
         tls_fp,
+        pq_tls,
         fragment,
         ech,
         path,
@@ -2073,9 +2100,10 @@ pub(crate) async fn build_ws_async(
         let ws = WsConnAsync::upgrade(tcp, path, host, &hdrs).await?;
         return Ok(WsStreamAsync::Plain(ws));
     }
-    // TLS fragment is now supported via AsyncFragmentStream in create_tls_stream_async.
+    // TLS fragment is now supported via AsyncFragmentStream in
+    // create_tls_stream_async.
     let ssl_stream = crate::outbound::common::create_tls_stream_async(
-        tcp, host, tls_fp, insecure, fragment, &ech, trust,
+        tcp, host, tls_fp, insecure, pq_tls, fragment, &ech, trust,
     )
     .await?;
     let ws = WsConnAsync::upgrade(ssl_stream, path, host, &hdrs).await?;

@@ -1180,15 +1180,29 @@ pub type TlsStream = SslStream<FragmentTcpStream<std::net::TcpStream>>;
 /// `SSL_VERIFY_NONE` in place unless `insecure` was false — without a pin
 /// callback, plain `insecure = false` now also verifies (PEER + system
 /// roots), matching the async path's connector behavior.
+///
+/// `pq_tls` controls the post-handshake PQ (post-quantum key exchange)
+/// check in [`crate::crypto::pq::check_negotiated_group`]: `true` enforces
+/// it — a classical (or unknown) negotiated group fails the dial with an
+/// `io::Error`; `false` only emits a `log::warn!` and keeps the link
+/// usable (the rollout/grey-period default).
 pub fn create_tls_stream(
-    tcp: std::net::TcpStream, sni: &str, fp: bool, insecure: bool,
+    tcp: std::net::TcpStream, sni: &str, fp: bool, insecure: bool, pq_tls: bool,
     fragment: Option<&FragmentConfig>, ech: &crate::ech::EchOffer<'_>,
     trust: Option<&crate::certpin::TrustConfig>,
 ) -> io::Result<TlsStream> {
-    let mut builder = SslContextBuilder::new(SslMethod::tls())
-        .map_err(io::Error::other)?;
+    let mut builder =
+        SslContextBuilder::new(SslMethod::tls()).map_err(io::Error::other)?;
     if fp {
         apply_fingerprint_to_ctx(&mut builder);
+    } else {
+        // Non-fingerprint path: BoringSSL's native default curve list may
+        // or may not include ML-KEM depending on the vendored version
+        // (audit doc, key fact 2), so pin the same PQ-first list the
+        // fingerprint path uses instead of leaving it to the default.
+        builder
+            .set_curves_list("X25519MLKEM768:X25519:P-256:P-384")
+            .map_err(io::Error::other)?;
     }
     if insecure {
         builder.set_verify(SslVerifyMode::NONE);
@@ -1240,21 +1254,26 @@ pub fn create_tls_stream(
         .unwrap_or_default();
     let resume_key = crate::tlsresume::cache_key(sni, fp, insecure, &trust_id);
     crate::tlsresume::try_resume(&mut ssl, &resume_key);
-    crate::ech::apply_ech_offer(&mut ssl, ech)
-        .map_err(io::Error::other)?;
+    crate::ech::apply_ech_offer(&mut ssl, ech).map_err(io::Error::other)?;
     // Always wrap with FragmentTcpStream.  When fragment is None,
     // fragment_enabled is false and all writes pass through unchanged.
     #[cfg(unix)]
     let frag_stream = FragmentTcpStream::new(tcp, fragment.cloned());
     #[cfg(not(unix))]
     let frag_stream = FragmentTcpStream::new_no_ack(tcp, fragment.cloned());
-    let mut stream = SslStream::new(ssl, frag_stream)
-        .map_err(io::Error::other)?;
-    stream
-        .connect()
-        .map_err(io::Error::other)?;
+    let mut stream =
+        SslStream::new(ssl, frag_stream).map_err(io::Error::other)?;
+    stream.connect().map_err(io::Error::other)?;
     crate::ech::verify_ech_outcome(stream.ssl(), ech)
         .map_err(io::Error::other)?;
+    // PQ check must run after a completed handshake (the negotiated group
+    // only becomes readable then) and after ECH verification, so an
+    // enforced failure never leaves a verified-but-classical link behind.
+    crate::crypto::pq::check_negotiated_group(
+        sni,
+        stream.ssl().curve_name(),
+        pq_tls,
+    )?;
     if stream.ssl().session_reused() {
         log::info!("TLS: session resumed for {sni} (PSK, no cert flight)");
     } else if let Some(session) = stream.ssl().session() {
@@ -1279,18 +1298,34 @@ pub type AsyncTlsStream = tokio_boring::SslStream<
 ///
 /// This mirrors [`create_tls_stream`] but returns a `tokio_boring::SslStream`
 /// that implements `tokio::io::AsyncRead + AsyncWrite`, enabling fully async
-/// WebSocket I/O. TLS fragment splitting is supported via `AsyncFragmentStream`.
+/// WebSocket I/O. TLS fragment splitting is supported via
+/// `AsyncFragmentStream`.
+///
+/// `pq_tls` controls the post-handshake PQ (post-quantum key exchange)
+/// check in [`crate::crypto::pq::check_negotiated_group`]: `true` enforces
+/// it — a classical (or unknown) negotiated group fails the dial with an
+/// `io::Error`; `false` only emits a `log::warn!` and keeps the link
+/// usable (the rollout/grey-period default).
 pub async fn create_tls_stream_async(
     tcp: tokio::net::TcpStream, sni: &str, fp: bool, insecure: bool,
-    fragment: Option<&FragmentConfig>, ech: &crate::ech::EchOffer<'_>,
-    trust: Option<&crate::certpin::TrustConfig>,
+    pq_tls: bool, fragment: Option<&FragmentConfig>,
+    ech: &crate::ech::EchOffer<'_>, trust: Option<&crate::certpin::TrustConfig>,
 ) -> io::Result<AsyncTlsStream> {
     use crate::obfuscation::fragment::AsyncFragmentStream;
     use boring::ssl::SslConnector;
-    let mut builder = SslConnector::builder(SslMethod::tls())
-        .map_err(io::Error::other)?;
+    // SslConnector::builder hands back an SslContextBuilder, so the
+    // PQ-first curve list below uses the exact same API as the sync path.
+    let mut builder =
+        SslConnector::builder(SslMethod::tls()).map_err(io::Error::other)?;
     if fp {
         apply_fingerprint_to_ctx(&mut builder);
+    } else {
+        // Non-fingerprint path: pin the PQ-first curve list explicitly
+        // (same list and rationale as the sync builder above) instead of
+        // relying on the vendored BoringSSL's default.
+        builder
+            .set_curves_list("X25519MLKEM768:X25519:P-256:P-384")
+            .map_err(io::Error::other)?;
     }
     if insecure {
         builder.set_verify(SslVerifyMode::NONE);
@@ -1320,22 +1355,25 @@ pub async fn create_tls_stream_async(
         log::debug!("certpin: no trust config for sni={sni}");
     }
     let connector = builder.build();
-    let mut config = connector
-        .configure()
-        .map_err(io::Error::other)?;
+    let mut config = connector.configure().map_err(io::Error::other)?;
     let trust_id = trust
         .map(crate::certpin::TrustConfig::resume_identity)
         .unwrap_or_default();
     let resume_key = crate::tlsresume::cache_key(sni, fp, insecure, &trust_id);
     crate::tlsresume::try_resume(&mut config, &resume_key);
-    crate::ech::apply_ech_offer(&mut config, ech)
-        .map_err(io::Error::other)?;
+    crate::ech::apply_ech_offer(&mut config, ech).map_err(io::Error::other)?;
     let frag_stream = AsyncFragmentStream::new(tcp, fragment);
     let tls = tokio_boring::connect(config, sni, frag_stream)
         .await
         .map_err(io::Error::other)?;
-    crate::ech::verify_ech_outcome(tls.ssl(), ech)
-        .map_err(io::Error::other)?;
+    crate::ech::verify_ech_outcome(tls.ssl(), ech).map_err(io::Error::other)?;
+    // See the sync create_tls_stream: PQ check runs post-handshake, after
+    // ECH verification, so enforced failures leave no classical link.
+    crate::crypto::pq::check_negotiated_group(
+        sni,
+        tls.ssl().curve_name(),
+        pq_tls,
+    )?;
     if tls.ssl().session_reused() {
         log::info!("TLS: session resumed for {sni} (PSK, no cert flight)");
     } else if let Some(session) = tls.ssl().session() {
@@ -1798,6 +1836,7 @@ mod ech_offer_tests {
             "localhost",
             false,
             true,
+            false,
             None,
             &EchOffer::Grease,
             None,
@@ -1821,6 +1860,7 @@ mod ech_offer_tests {
                 "localhost",
                 false,
                 true,
+                false,
                 None,
                 &offer,
                 None,

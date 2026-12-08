@@ -45,6 +45,7 @@ async fn connect_quic(
             false,
             None,
             false,
+            config.pq_tls,
             config.insecure,
             config.trust.as_deref(),
             &config.host,

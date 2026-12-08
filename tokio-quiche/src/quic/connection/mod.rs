@@ -69,6 +69,7 @@ use super::io::worker::RunningOrClosing;
 use super::io::worker::WriteState;
 use crate::QuicResult;
 use crate::metrics::Metrics;
+use crate::quic::ConnectionHook;
 use crate::quic::io::worker::INCOMING_QUEUE_SIZE;
 use crate::quic::io::worker::IoWorker;
 use crate::quic::io::worker::WriterConfig;
@@ -342,6 +343,7 @@ where
             #[cfg(feature = "perf-quic-listener-metrics")]
             init_rx_time: self.params.init_rx_time,
             metrics: self.params.metrics.clone(),
+            hook: self.params.hook,
         };
 
         let handshake_fut = async move {
@@ -483,6 +485,9 @@ where
     pub socket: Arc<Tx>,
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
+    /// Connection-level hook, invoked by the io worker on handshake
+    /// completion (see [`ConnectionHook::on_handshake_completed`]).
+    pub hook: Option<Arc<dyn ConnectionHook + Send + Sync + 'static>>,
 }
 
 /// Metadata about an established QUIC connection.

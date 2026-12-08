@@ -7594,6 +7594,20 @@ impl<F: BufFactory> Connection<F> {
         self.handshake.server_name()
     }
 
+    /// Returns the name of the TLS key exchange group negotiated for this
+    /// connection (e.g. `X25519MLKEM768`), or `None` if the handshake has
+    /// not completed yet (or no group is available).
+    ///
+    /// Applications can use this to detect whether a QUIC connection
+    /// negotiated a post-quantum key exchange: group names containing
+    /// `MLKEM`/`Kyber` are PQ hybrids.
+    #[cfg(feature = "boringssl-boring-crate")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "boringssl-boring-crate")))]
+    #[inline]
+    pub fn negotiated_group_name(&self) -> Option<&'static str> {
+        self.handshake.curve_name()
+    }
+
     /// Returns the peer's leaf certificate (if any) as a DER-encoded buffer.
     #[inline]
     pub fn peer_cert(&self) -> Option<&[u8]> {

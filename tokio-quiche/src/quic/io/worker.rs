@@ -44,6 +44,7 @@ use super::utilization_estimator::BandwidthReporter;
 use crate::QuicResult;
 use crate::metrics::Metrics;
 use crate::metrics::labels;
+use crate::quic::ConnectionHook;
 use crate::quic::QuicheConnection;
 use crate::quic::connection::ApplicationOverQuic;
 use crate::quic::connection::HandshakeError;
@@ -115,6 +116,7 @@ pub(crate) struct IoWorkerParams<Tx, M> {
     #[cfg(feature = "perf-quic-listener-metrics")]
     pub(crate) init_rx_time: Option<SystemTime>,
     pub(crate) metrics: M,
+    pub(crate) hook: Option<Arc<dyn ConnectionHook + Send + Sync + 'static>>,
 }
 
 pub(crate) struct IoWorker<Tx, M, S> {
@@ -131,6 +133,7 @@ pub(crate) struct IoWorker<Tx, M, S> {
     #[cfg(feature = "perf-quic-listener-metrics")]
     init_rx_time: Option<SystemTime>,
     metrics: M,
+    hook: Option<Arc<dyn ConnectionHook + Send + Sync + 'static>>,
     conn_stage: S,
     bw_estimator: BandwidthReporter,
 }
@@ -158,6 +161,7 @@ where
             #[cfg(feature = "perf-quic-listener-metrics")]
             init_rx_time: params.init_rx_time,
             metrics: params.metrics,
+            hook: params.hook,
             conn_stage,
             bw_estimator,
         }
@@ -881,6 +885,14 @@ where
             self.audit_log_stats
                 .set_transport_handshake_duration(handshake_info.elapsed());
 
+            // Post-handshake TLS inspection hook (e.g. post-quantum key
+            // exchange detection). Runs before the application's
+            // on_conn_established so a failing hook tears the connection
+            // down during the handshake stage.
+            if let Some(hook) = &self.hook {
+                hook.on_handshake_completed(qconn.as_mut())?;
+            }
+
             driver.on_conn_established(qconn, handshake_info)?;
         }
 
@@ -905,6 +917,7 @@ impl<Tx, M, S> From<IoWorker<Tx, M, S>> for IoWorkerParams<Tx, M> {
             #[cfg(feature = "perf-quic-listener-metrics")]
             init_rx_time: value.init_rx_time,
             metrics: value.metrics,
+            hook: value.hook,
         }
     }
 }

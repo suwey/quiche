@@ -215,6 +215,7 @@ impl MlessOutboundClient {
                     tls_server: tls_server.clone(),
                     insecure: cfg.insecure,
                     tls_fp: cfg.fp,
+                    pq_tls: cfg.pq_tls,
                     path,
                     headers,
                     fragment: if cfg.tls_fragment {
@@ -227,70 +228,70 @@ impl MlessOutboundClient {
             },
             _ => None,
         };
-        let shared_conn_mgr: Option<Arc<dyn ConnectionManager>> =
-            match transport.type_.as_str() {
-                "ws" => None,
-                "xhttp" => {
-                    use crate::transport::xhttp::config::XmuxConfig;
-                    use crate::transport::xhttp::{
-                        config::HttpVersionPref, xmux::XmuxConnectionManager,
-                    };
-                    let xc = transport
-                        .xhttp
-                        .as_ref()
-                        .ok_or("mless: missing [transport.xhttp] config")?;
-                    let mut xhttp_config = xc.clone();
-                    if xhttp_config.host.is_empty() {
-                        xhttp_config.host = tls_server.clone();
-                    }
-                    if xhttp_config.port == 0 {
-                        xhttp_config.port = addr.port();
-                    }
-                    xhttp_config.insecure = cfg.insecure;
-                    xhttp_config.trust = trust.clone();
-                    // mless requires a bidirectional streaming transport (uplink POST
-                    // body + downlink response body). Force stream-one regardless of
-                    // the user's mode setting, since packet-up/stream-up would break
-                    // the mless frame io_loop.
-                    xhttp_config.mode =
-                        crate::transport::xhttp::config::XhttpMode::StreamOne;
-                    // Hermes router intercepts UUID-like paths as logout
-                    // (router.ts: uuidRegex.test(访问路径) -> 302 redirect).
-                    // session_id is a UUID, so placing it in the path triggers
-                    // a 302. Force query placement to keep the path clean.
-                    xhttp_config.session_id_placement =
-                        crate::transport::xhttp::config::SessionPlacement::Query;
-                    let xhttp_config = Arc::new(xhttp_config);
-                    let default_xmux = XmuxConfig::default();
-                    let xmux_cfg = cfg.xmux.as_ref().unwrap_or(&default_xmux);
-                    Some(
-                        if xhttp_config.http_version == HttpVersionPref::Http3 {
-                            use crate::transport::xhttp::h3::H3ConnectionManager;
-                            Arc::new(
-                                H3ConnectionManager::from_config(
-                                    xhttp_config,
-                                    xmux_cfg,
-                                )
-                                .await?,
-                            )
-                        } else {
-                            Arc::new(
-                                XmuxConnectionManager::from_config(
-                                    xhttp_config,
-                                    xmux_cfg,
-                                )
-                                .await?,
-                            )
-                        },
+        let shared_conn_mgr: Option<Arc<dyn ConnectionManager>> = match transport
+            .type_
+            .as_str()
+        {
+            "ws" => None,
+            "xhttp" => {
+                use crate::transport::xhttp::config::HttpVersionPref;
+                use crate::transport::xhttp::config::XmuxConfig;
+                use crate::transport::xhttp::xmux::XmuxConnectionManager;
+                let xc = transport
+                    .xhttp
+                    .as_ref()
+                    .ok_or("mless: missing [transport.xhttp] config")?;
+                let mut xhttp_config = xc.clone();
+                if xhttp_config.host.is_empty() {
+                    xhttp_config.host = tls_server.clone();
+                }
+                if xhttp_config.port == 0 {
+                    xhttp_config.port = addr.port();
+                }
+                xhttp_config.insecure = cfg.insecure;
+                // Carried for the rustls-side PQ check (xhttp/h2), which
+                // is wired by the xhttp/rustls PQ task — see
+                // docs/pq-tls-audit.md.
+                xhttp_config.pq_tls = cfg.pq_tls;
+                xhttp_config.trust = trust.clone();
+                // mless requires a bidirectional streaming transport (uplink
+                // POST body + downlink response body). Force stream-one
+                // regardless of the user's mode setting, since
+                // packet-up/stream-up would break the mless frame io_loop.
+                xhttp_config.mode =
+                    crate::transport::xhttp::config::XhttpMode::StreamOne;
+                // Hermes router intercepts UUID-like paths as logout
+                // (router.ts: uuidRegex.test(访问路径) -> 302 redirect).
+                // session_id is a UUID, so placing it in the path triggers
+                // a 302. Force query placement to keep the path clean.
+                xhttp_config.session_id_placement =
+                    crate::transport::xhttp::config::SessionPlacement::Query;
+                let xhttp_config = Arc::new(xhttp_config);
+                let default_xmux = XmuxConfig::default();
+                let xmux_cfg = cfg.xmux.as_ref().unwrap_or(&default_xmux);
+                Some(if xhttp_config.http_version == HttpVersionPref::Http3 {
+                    use crate::transport::xhttp::h3::H3ConnectionManager;
+                    Arc::new(
+                        H3ConnectionManager::from_config(xhttp_config, xmux_cfg)
+                            .await?,
                     )
-                },
-                other => {
-                    return Err(format!(
-                        "mless: unsupported transport type '{other}'"
+                } else {
+                    Arc::new(
+                        XmuxConnectionManager::from_config(
+                            xhttp_config,
+                            xmux_cfg,
+                        )
+                        .await?,
                     )
-                    .into());
-                },
-            };
+                })
+            },
+            other => {
+                return Err(format!(
+                    "mless: unsupported transport type '{other}'"
+                )
+                .into());
+            },
+        };
 
         let build_conn_mgr = || -> Arc<dyn ConnectionManager> {
             match &ws_ctx {

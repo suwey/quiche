@@ -264,6 +264,7 @@ impl XmuxConnectionManager {
                 self.config.insecure,
                 version,
                 self.config.trust.as_deref(),
+                self.config.pq_tls,
             )
             .await
             .map_err(|e| ConnError::CreateFailed(e.to_string()))?;
@@ -303,11 +304,15 @@ impl XmuxConnectionManager {
             self.config.insecure,
             version,
             self.config.trust.as_deref(),
+            self.config.pq_tls,
         )
         .await
         .map_err(|e| ConnError::CreateFailed(e.to_string()))?;
 
-        Ok(AcquiredSendRequest { send_req, pool_slot: None })
+        Ok(AcquiredSendRequest {
+            send_req,
+            pool_slot: None,
+        })
     }
 
     /// Inject a pre-built H2 `SendRequest` into the pool.

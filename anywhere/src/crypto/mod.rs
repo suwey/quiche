@@ -7,6 +7,8 @@
 //! NOTE: `NoCrypto` is a design-time placeholder, never used.
 //! `CryptoFactory` trait is live (used by mless's `AheadXorFactory`).
 
+pub mod pq;
+
 use async_trait::async_trait;
 use std::io;
 

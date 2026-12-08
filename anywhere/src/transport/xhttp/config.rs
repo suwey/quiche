@@ -276,6 +276,13 @@ pub struct XhttpConfig {
     /// way `insecure` is backfilled). Never parsed from TOML.
     #[serde(skip)]
     pub trust: Option<std::sync::Arc<crate::certpin::TrustConfig>>,
+
+    /// PQ TLS enforcement, injected at outbound build time the same way
+    /// `insecure`/`trust` are backfilled (vless/mless copy it from the
+    /// outbound config). Consumed by the rustls-side PQ check of the
+    /// xhttp transport (see docs/pq-tls-audit.md); never parsed from TOML.
+    #[serde(skip)]
+    pub pq_tls: bool,
 }
 
 fn default_port() -> u16 {
@@ -333,6 +340,7 @@ impl Default for XhttpConfig {
             throttle: ThrottleConfig::default(),
             obfuscation: None,
             trust: None,
+            pq_tls: false,
         }
     }
 }

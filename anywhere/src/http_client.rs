@@ -190,6 +190,18 @@ async fn http_fetch_inner(
             .map_err(|_| format!("TLS handshake timeout ({host})"))?
             .map_err(|e| format!("TLS handshake {host}: {e}"))?;
 
+            // Metadata-level PQ check (warn-only): subscription/signaling
+            // fetches have no pq_tls knob, and the ring provider here can't
+            // negotiate PQ groups anyway.
+            let (_, session) = tls.get_ref();
+            let _ = crate::crypto::pq::check_negotiated_group(
+                host,
+                session
+                    .negotiated_key_exchange_group()
+                    .and_then(|g| g.name().as_str()),
+                false,
+            );
+
             let io = tls;
             do_hyper_request(io, build_req).await
         },

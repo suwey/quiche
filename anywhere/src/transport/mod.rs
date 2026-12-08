@@ -53,6 +53,11 @@ pub struct TransportContext {
     pub tls_server: String,
     pub insecure: bool,
     pub tls_fp: bool,
+    /// PQ TLS enforcement forwarded to the ws dial's create_tls_stream_async
+    /// (see `outbound::common::create_tls_stream_async`): `true` fails the
+    /// dial when the handshake does not negotiate a PQ key-exchange group,
+    /// `false` only warns.
+    pub pq_tls: bool,
     pub path: String,
     pub headers: HashMap<String, String>,
     pub fragment: Option<crate::tlsfragment::FragmentConfig>,

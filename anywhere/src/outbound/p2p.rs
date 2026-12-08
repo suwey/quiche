@@ -121,6 +121,9 @@ pub struct P2pOutboundClient {
     insecure: bool,
     /// Chrome TLS fingerprint on the ClientHello.
     fp: bool,
+    /// Enforce post-quantum key exchange on the QUIC TLS handshake
+    /// (`OutboundConfig::pq_tls`).
+    pq_tls: bool,
     /// Offer a GREASE ECH extension when no real config is published.
     ech: bool,
     /// Explicit ECH config (base64).
@@ -205,6 +208,7 @@ impl P2pOutboundClient {
             trust,
             insecure: config.insecure,
             fp: config.fp,
+            pq_tls: config.pq_tls,
             ech: config.ech,
             ech_config: config.ech_config.clone(),
             fallback: config.fallback.clone(),
@@ -280,6 +284,7 @@ impl P2pOutboundClient {
             fp: self.fp,
             ech_config: self.ech_config.clone(),
             ech: self.ech,
+            pq_tls: self.pq_tls,
             insecure: self.insecure,
             trust: self.trust.clone(),
         };

@@ -929,6 +929,11 @@ struct SessionParams {
     password: String,
     fp: bool,
     insecure: bool,
+    /// PQ TLS enforcement (config `pq_tls`): forwarded to every
+    /// create_tls_stream dial — `true` fails the session when the
+    /// handshake does not negotiate a PQ key-exchange group, `false`
+    /// only warns.
+    pq_tls: bool,
     fragment: Option<FragmentConfig>,
     /// ECH offer for TLS handshakes (config / grease / none, derived from
     /// `ech` + registry-resolved `ech_config`).
@@ -988,6 +993,7 @@ impl AnyTlsOutboundClient {
             password,
             fp: config.fp,
             insecure: config.insecure,
+            pq_tls: config.pq_tls,
             fragment,
             ech,
             trust,
@@ -1070,6 +1076,7 @@ impl AnyTlsOutboundClient {
         let password = params.password.clone();
         let fp = params.fp;
         let insecure = params.insecure;
+        let pq_tls = params.pq_tls;
         let frag = params.fragment.clone();
         let ech = params.ech.clone();
         let trust = params.trust.clone();
@@ -1085,16 +1092,24 @@ impl AnyTlsOutboundClient {
                     return;
                 },
             };
-            let mut stream =
-                match create_tls_stream(tcp, &sni, fp, insecure, frag.as_ref(), &ech, trust.as_deref()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::error!("anytls tls: {e}");
-                        inner_clone.closed.store(true, SeqCst);
-                        inner_clone.fail_all_streams(&format!("anytls tls: {e}"));
-                        return;
-                    },
-                };
+            let mut stream = match create_tls_stream(
+                tcp,
+                &sni,
+                fp,
+                insecure,
+                pq_tls,
+                frag.as_ref(),
+                &ech,
+                trust.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::error!("anytls tls: {e}");
+                    inner_clone.closed.store(true, SeqCst);
+                    inner_clone.fail_all_streams(&format!("anytls tls: {e}"));
+                    return;
+                },
+            };
             log::debug!("anytls TLS OK");
 
             // Auth

@@ -1314,7 +1314,18 @@ async fn connect_front_tls(
             .map_err(|e| format!("wss: TLS handshake {host} (no SNI): {e}"))
     } else {
         crate::outbound::common::create_tls_stream_async(
-            tcp, host, false, false, None, &crate::ech::EchOffer::None,
+            tcp,
+            host,
+            false,
+            false,
+            // pq_tls stays warn-only: fronts are signed-descriptor CDN
+            // endpoints (WssFrontConfig carries no pq_tls knob — the
+            // outbound's pq_tls governs the REALITY leg, not the front),
+            // and this dial is metadata/broker-level (ticket requests),
+            // not the user-configured main tunnel.
+            false,
+            None,
+            &crate::ech::EchOffer::None,
             // WSS fronts are CDN endpoints, not the pinned relay origin —
             // the outbound's certificate/certificate_pin never applies here.
             None,
@@ -1787,9 +1798,24 @@ async fn tls_connector_connect(
     .with_root_certificates(roots)
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|e| std::io::Error::other(format!("invalid server name '{host}': {e}")))?;
-    connector.connect(server_name, tcp).await
+    let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
+        std::io::Error::other(format!("invalid server name '{host}': {e}"))
+    })?;
+    let tls = connector.connect(server_name, tcp).await?;
+
+    // Metadata-level PQ check (warn-only): the broker ticket request has no
+    // pq_tls knob (see the WssFrontConfig note above), and the ring provider
+    // here can't negotiate PQ groups anyway.
+    let (_, session) = tls.get_ref();
+    let _ = crate::crypto::pq::check_negotiated_group(
+        host,
+        session
+            .negotiated_key_exchange_group()
+            .and_then(|g| g.name().as_str()),
+        false,
+    );
+
+    Ok(tls)
 }
 
 /// The broker-front ladder (connectcore/wss.go:212 requestWSSSessionTicket):

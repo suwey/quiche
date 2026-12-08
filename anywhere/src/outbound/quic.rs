@@ -59,6 +59,10 @@ pub struct QuicClientParams {
     pub ech_config: Option<String>,
     /// Offer a GREASE ECH extension when no real config is published.
     pub ech: bool,
+    /// Require post-quantum key exchange on the QUIC TLS handshake
+    /// (`OutboundConfig::pq_tls`): non-PQ negotiated groups fail the
+    /// handshake (see `crypto::pq::check_negotiated_group`).
+    pub pq_tls: bool,
     /// Skip peer certificate verification.
     pub insecure: bool,
     /// Extra CA anchors and leaf pins for the handshake.
@@ -100,6 +104,8 @@ pub struct QuicOutboundClient {
     ech: bool,
     /// Extra CA anchors and leaf pins for reconnects.
     trust: Option<Arc<TrustConfig>>,
+    /// Enforce post-quantum key exchange on (re)connects.
+    pq_tls: bool,
     /// Skip peer certificate verification when explicitly configured.
     insecure: bool,
 }
@@ -161,6 +167,7 @@ impl QuicOutboundClient {
                 fp: config.fp,
                 ech_config: config.ech_config.clone(),
                 ech: config.ech,
+                pq_tls: config.pq_tls,
                 insecure: config.insecure,
                 trust,
             },
@@ -203,6 +210,7 @@ impl QuicOutboundClient {
                 params.fp,
                 params.ech_config.clone(),
                 params.ech,
+                params.pq_tls,
                 params.insecure,
                 params.trust.as_deref(),
                 server_host,
@@ -245,6 +253,7 @@ impl QuicOutboundClient {
             ech_config: params.ech_config,
             ech: params.ech,
             trust: params.trust,
+            pq_tls: params.pq_tls,
             insecure: params.insecure,
         })
     }
@@ -346,6 +355,7 @@ impl QuicOutboundClient {
                 self.fp,
                 self.ech_config.clone(),
                 self.ech,
+                self.pq_tls,
                 self.insecure,
                 self.trust.as_deref(),
                 &self.server_host,

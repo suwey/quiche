@@ -186,15 +186,68 @@ impl OutboundRegistry {
     /// Deliberately tolerated: a defined child whose construction fails at
     /// startup (the Android placeholder template) — see
     /// DeferredOutboundClient.
-    pub fn validate_config_refs(
-        config: &Config,
-    ) -> Result<(), ConfigError> {
+    pub fn validate_config_refs(config: &Config) -> Result<(), ConfigError> {
         Self::validate_tags(&config.outbounds)?;
         Self::check_urltest_children(&config.outbounds)?;
         Self::check_group_cycles(&config.outbounds)?;
         Self::check_p2p_refs(&config.outbounds)?;
         Self::check_masque_refs(&config.outbounds)?;
+        Self::check_tls_baseline(&config.outbounds)?;
         Self::check_p2p_hub_refs(&config.inbounds)?;
+        Ok(())
+    }
+
+    /// TLS baseline for the outbounds whose confidentiality rests entirely
+    /// on their TLS layer: vless and mless. Both proxy raw bytes through
+    /// their transport, so a plaintext transport ships the protocol (and
+    /// every tunneled connection) in the clear — the same stance the
+    /// reality×insecure validator takes for REALITY's custom crypto. Such
+    /// configs are rejected here (startup / web-UI save / `anywhere -t`)
+    /// instead of silently degrading.
+    ///
+    /// Scope, from the per-type TLS determination in the outbound sources:
+    /// - vless ws / mless ws: the ONLY plaintext shape is an empty SNI —
+    ///   `build_ws_async` treats an empty `tls_server` as "no TLS"
+    ///   (vless/mod.rs); `sni` unset resolves to the server hostname, and an IP
+    ///   server without `sni` already fails `resolve_sni` at construction. So:
+    ///   ws transport + `sni = ""` → reject.
+    /// - vless/mless xhttp: the rustls h2/h1 dial always performs a TLS
+    ///   handshake (transport/xhttp/h2.rs::connect) and Http3 rides QUIC
+    ///   (always encrypted) — no plaintext shape, nothing to check. The rustls
+    ///   PQ knob itself is wired by the xhttp/rustls task.
+    /// - anytls: unconditionally dials `create_tls_stream` — always TLS, no
+    ///   plaintext shape, nothing to check.
+    /// - reality: TLS by definition.
+    /// Everything else (shadowsocks SS2022, carrier, ssh, xdns/xicmp,
+    /// quic/masque) has its own crypto or is QUIC-based and is
+    /// deliberately outside the TLS baseline (docs/pq-tls-audit.md §5).
+    fn check_tls_baseline(
+        outbounds: &[OutboundConfig],
+    ) -> Result<(), ConfigError> {
+        for cfg in outbounds
+            .iter()
+            .filter(|o| o.type_ == "vless" || o.type_ == "mless")
+        {
+            let tag = Self::tag(cfg).map_err(|e| ConfigError {
+                key: "outbound_missing_tag",
+                detail: format!("outbound without a tag: {e}"),
+            })?;
+            let plain_ws =
+                cfg.transport.as_ref().is_some_and(|t| t.type_ == "ws")
+                    && matches!(cfg.sni.as_deref(), Some(s) if s.is_empty());
+            if plain_ws {
+                return Err(ConfigError {
+                    key: "tls_baseline_plaintext",
+                    detail: format!(
+                        "{type_} '{tag}': ws transport with an empty sni runs \
+                         plaintext — plaintext transport without TLS is not \
+                         allowed (TLS is mandatory); set sni to enable TLS or \
+                         switch to a TLS/REALITY transport",
+                        type_ = cfg.type_
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1111,6 +1164,7 @@ mod tests {
             interval: None,
             url: None,
             insecure: false,
+            pq_tls: false,
             idle_session_check_interval: None,
             idle_session_timeout: None,
             min_idle_session: None,
@@ -1757,5 +1811,140 @@ mod tests {
             "udp_path_template = \"/udp/{target_port}/{target_host}\"\n",
         );
         assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    // --- TLS baseline (plaintext transport) validation ---
+
+    /// A vless ws transport with `sni = ""` is exactly the plaintext shape
+    /// `build_ws_async` dials without TLS (empty tls_server = plain WS):
+    /// rejected at validation instead of silently shipping cleartext.
+    #[test]
+    fn plaintext_vless_ws_is_rejected() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"vless\"\n\
+             tag = \"plain\"\n\
+             server = \"node.example.com:443\"\n\
+             password = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n\
+             sni = \"\"\n\
+             [outbounds.transport]\n\
+             type = \"ws\"\n\
+             [outbounds.transport.ws]\n\
+             path = \"/ws\"\n",
+        )
+        .unwrap();
+        let err = OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "tls_baseline_plaintext", "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("plaintext transport without TLS is not allowed"),
+            "error must state the TLS baseline: {msg}"
+        );
+        assert!(msg.contains("'plain'"), "error must name the tag: {msg}");
+    }
+
+    /// mless rides the same build_ws_async dial, so the same plaintext
+    /// shape exists and the same baseline applies.
+    #[test]
+    fn plaintext_mless_ws_is_rejected() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"mless\"\n\
+             tag = \"plain\"\n\
+             server = \"node.example.com:443\"\n\
+             password = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n\
+             sni = \"\"\n\
+             [outbounds.transport]\n\
+             type = \"ws\"\n\
+             [outbounds.transport.ws]\n\
+             path = \"/ws\"\n",
+        )
+        .unwrap();
+        let err = OutboundRegistry::validate_config_refs(&config).unwrap_err();
+        assert_eq!(err.key, "tls_baseline_plaintext", "{err}");
+    }
+
+    /// The TLS shapes pass: sni unset resolves to the server hostname
+    /// (WSS), a REALITY outbound is TLS by definition, and xhttp always
+    /// handshakes TLS rustls-side — none of them has a plaintext mode.
+    #[test]
+    fn tls_shaped_vless_and_mless_pass_baseline() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"vless\"\n\
+             tag = \"wss\"\n\
+             server = \"node.example.com:443\"\n\
+             password = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n\
+             [outbounds.transport]\n\
+             type = \"ws\"\n\
+             [outbounds.transport.ws]\n\
+             path = \"/ws\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"vless\"\n\
+             tag = \"reality\"\n\
+             server = \"node.example.com:443\"\n\
+             password = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n\
+             sni = \"\"\n\
+             [outbounds.reality]\n\
+             public_key = \"pbk\"\n\
+             short_id = \"01\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"mless\"\n\
+             tag = \"xhttp\"\n\
+             server = \"node.example.com:443\"\n\
+             password = \"b831381d-6324-4d53-ad4f-8cda48b30811\"\n\
+             sni = \"\"\n\
+             [outbounds.transport]\n\
+             type = \"xhttp\"\n",
+        )
+        .unwrap();
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    /// Self-crypto / QUIC protocols are deliberately outside the TLS
+    /// baseline (docs/pq-tls-audit.md §5): shadowsocks SS2022 and carrier
+    /// bring their own AEAD, quic/masque ride always-encrypted QUIC, ssh
+    /// shells out to OpenSSH — none may be rejected for lacking TLS.
+    #[test]
+    fn self_crypto_and_quic_outbounds_pass_baseline() {
+        let config = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"shadowsocks\"\n\
+             tag = \"ss\"\n\
+             server = \"ss.example.com:8388\"\n\
+             password = \"pw\"\n\
+             method = \"2022-blake3-aes-256-gcm\"\n\
+             \n\
+             [[outbounds]]\n\
+             type = \"quic\"\n\
+             tag = \"q\"\n\
+             server = \"q.example.com:443\"\n",
+        )
+        .unwrap();
+        assert!(OutboundRegistry::validate_config_refs(&config).is_ok());
+    }
+
+    /// `pq_tls` is an independent knob (NOT bound to `insecure`): absent =
+    /// false (warn-only), and both explicit values parse.
+    #[test]
+    fn pq_tls_field_parses_from_toml() {
+        let absent =
+            Config::from_string("[[outbounds]]\ntype = \"vless\"\n").unwrap();
+        let absent = &absent.outbounds[0];
+        assert!(!absent.pq_tls, "absent pq_tls defaults to warn-only");
+        assert!(!absent.insecure, "pq_tls must not drag insecure along");
+
+        let explicit = Config::from_string(
+            "[[outbounds]]\n\
+             type = \"vless\"\n\
+             insecure = true\n\
+             pq_tls = true\n",
+        )
+        .unwrap();
+        let explicit = &explicit.outbounds[0];
+        assert!(explicit.pq_tls);
+        assert!(explicit.insecure, "the two knobs stay independent");
     }
 }

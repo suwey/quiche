@@ -347,6 +347,7 @@ where
             socket: Arc::clone(&self.socket_tx),
             local_addr,
             peer_addr,
+            hook: self.config.hook.clone(),
         });
 
         conn.audit_log_stats

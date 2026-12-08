@@ -212,6 +212,7 @@ impl XhttpSession {
                             config.insecure,
                             HttpVersionPref::Http2,
                             config.trust.as_deref(),
+                            config.pq_tls,
                         )
                         .await?;
                         Ok(Self::from_send_request(config, send_req))
@@ -227,6 +228,7 @@ impl XhttpSession {
                     config.insecure,
                     http_version,
                     config.trust.as_deref(),
+                    config.pq_tls,
                 )
                 .await?;
                 Ok(Self::from_send_request(config, send_req))
@@ -250,6 +252,7 @@ impl XhttpSession {
             uplink_config.insecure,
             uplink_http_version,
             uplink_config.trust.as_deref(),
+            uplink_config.pq_tls,
         )
         .await?;
 
@@ -265,6 +268,7 @@ impl XhttpSession {
                 downlink_config.insecure,
                 downlink_http_version,
                 downlink_config.trust.as_deref(),
+                downlink_config.pq_tls,
             )
             .await?;
             Some(dl_send_req)

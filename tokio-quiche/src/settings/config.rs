@@ -33,6 +33,7 @@ use std::time::Duration;
 use qlog::writer::QlogCompression;
 
 use crate::result::QuicResult;
+use crate::quic::ConnectionHook;
 use crate::settings::CertificateKind;
 use crate::settings::ConnectionParams;
 use crate::settings::TlsCertificatePaths;
@@ -57,6 +58,9 @@ pub(crate) struct Config {
     pub handshake_timeout: Option<Duration>,
     pub has_ippktinfo: bool,
     pub has_ipv6pktinfo: bool,
+    /// Connection-level hook carried to the io worker, which invokes it on
+    /// handshake completion (see [`ConnectionHook::on_handshake_completed`]).
+    pub hook: Option<Arc<dyn ConnectionHook + Send + Sync + 'static>>,
 }
 
 impl AsMut<quiche::Config> for Config {
@@ -111,6 +115,7 @@ impl Config {
             handshake_timeout: quic_settings.handshake_timeout,
             has_ippktinfo,
             has_ipv6pktinfo,
+            hook: params.hooks.connection_hook.clone(),
         })
     }
 }

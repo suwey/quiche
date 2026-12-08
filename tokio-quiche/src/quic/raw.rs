@@ -130,6 +130,7 @@ where
         socket,
         local_addr,
         peer_addr,
+        hook: None,
     };
 
     let conn = InitialQuicConnection::new(conn_params);

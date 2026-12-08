@@ -470,6 +470,18 @@ pub struct OutboundConfig {
     /// Disable TLS certificate verification.
     #[serde(default)]
     pub insecure: bool,
+    /// Post-quantum TLS enforcement for this outbound's TLS handshakes:
+    /// `true` = the handshake must negotiate a PQ key-exchange group
+    /// (MLKEM/Kyber, see `crypto::pq`), otherwise the outbound refuses to
+    /// build the link; `false` (default) = a non-PQ negotiated group only
+    /// logs a warning (grey-period default — most public nodes do not do
+    /// ML-KEM yet, see docs/pq-tls-audit.md §5). PQ is deliberately NOT
+    /// bound to `insecure` (whose single meaning stays "skip certificate
+    /// verification"). Plaintext (no-TLS) outbounds are rejected outright
+    /// at validation — the `outbound::registry` TLS-baseline check — so
+    /// this knob only ever applies to TLS dials.
+    #[serde(default)]
+    pub pq_tls: bool,
     /// Trust-anchor certificate for outbound TLS: inline PEM (a
     /// `-----BEGIN CERTIFICATE-----` block, TOML multi-line string) or a
     /// path to a PEM file (relative paths resolve against the config file

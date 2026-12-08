@@ -239,7 +239,15 @@ impl QuicInbound {
                     private_key: &key,
                     kind: CertificateKind::X509,
                 },
-                Hooks::default(),
+                // PQ-first curve list + warn-only post-handshake PQ
+                // detection. The server has no `pq_tls` config knob (the
+                // negotiated group follows the client's offer; see
+                // docs/pq-tls-audit.md §7).
+                Hooks {
+                    connection_hook: Some(
+                        crate::fingerprint::quic_server_connection_hook(),
+                    ),
+                },
             ),
             DefaultMetrics,
         ) {

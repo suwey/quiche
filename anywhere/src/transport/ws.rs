@@ -1609,6 +1609,7 @@ impl TransportFactory for WsTransportFactory {
             tls_server: &ctx.tls_server,
             insecure: ctx.insecure,
             tls_fp: ctx.tls_fp,
+            pq_tls: ctx.pq_tls,
             fragment: ctx.fragment.as_ref(),
             ech: crate::ech::EchOffer::None,
             path: &ctx.path,

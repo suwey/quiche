@@ -88,6 +88,14 @@ pub type H2SendRequest = http2::SendRequest<ReqBody>;
 /// configured anchors and — with pins set — wraps the webpki verifier with
 /// a leaf pin check. `insecure` keeps the accept-all verifier and ignores
 /// the trust config entirely (warned at the outbound layer).
+///
+/// PQ note: the provider here is `ring`, which does not implement ML-KEM —
+/// this rustls stack can never negotiate a PQ key exchange group, so the
+/// post-handshake check in `connect` (driven by `pq_tls`) will reject every
+/// connection when `pq_tls = true`. That is the explicit cost of opting in
+/// under ring; the default `pq_tls = false` keeps existing behavior. Real
+/// PQ negotiation on this link requires switching to the aws-lc-rs provider
+/// (see docs/pq-tls-audit.md).
 fn build_tls_config(
     insecure: bool, alpn: Vec<Vec<u8>>,
     trust: Option<&crate::certpin::TrustConfig>,
@@ -178,8 +186,8 @@ impl rustls::client::danger::ServerCertVerifier for NoCertVerifier {
 
 pub async fn connect(
     addr: std::net::SocketAddr, host: &str, insecure: bool,
-    http_version: HttpVersionPref,
-    trust: Option<&crate::certpin::TrustConfig>,
+    http_version: HttpVersionPref, trust: Option<&crate::certpin::TrustConfig>,
+    pq_tls: bool,
 ) -> io::Result<HttpSendRequest> {
     // 1. TCP connect (bypasses TUN via SO_MARK / VpnService.protect)
     let tcp = crate::outbound::common::connect_tcp_bypass(addr).await?;
@@ -220,6 +228,20 @@ pub async fn connect(
 
     // Verify ALPN negotiation
     let (_, session) = tls.get_ref();
+
+    // Post-handshake PQ check: `negotiated_key_exchange_group` is only
+    // meaningful once the handshake completed, which `connect` guarantees.
+    // `NamedGroup::as_str` is `None` for unknown groups — the check treats
+    // that as non-PQ (fail-closed). Under the ring provider this always
+    // yields a classical group — see the PQ note on `build_tls_config`.
+    crate::crypto::pq::check_negotiated_group(
+        host,
+        session
+            .negotiated_key_exchange_group()
+            .and_then(|g| g.name().as_str()),
+        pq_tls,
+    )?;
+
     let negotiated = session.alpn_protocol();
     if expect_h2 && !matches!(negotiated, Some(b"h2")) {
         return Err(io::Error::new(
