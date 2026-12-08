@@ -33,7 +33,10 @@ tokio-boring = "4.22.0"
 # tokio-rustls: tokio-native TLS for the DoH client. Replaces tokio-boring
 # which had h2 frame flush issues (BoringSSL internal buffering caused h2
 # driver to never flush HEADERS frames, resulting in 30s GoAway timeout).
-tokio-rustls = { version = "0.26", features = ["ring"] }
+# aws_lc_rs is the provider (crypto::rustls_provider): rustls 0.23.48 prefers
+# X25519MLKEM768 with it, so these links negotiate post-quantum. ring is gone —
+# rustls deprecated it because it has no ML-KEM.
+tokio-rustls = { version = "0.26", features = ["aws_lc_rs"] }
 webpki-roots = "1"
 foreign-types-shared = "0.3"
 # REALITY: ForeignType/ForeignTypeRef traits for Ssl::as_ptr / SslRef::as_ptr

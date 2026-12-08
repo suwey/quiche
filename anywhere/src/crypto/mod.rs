@@ -8,6 +8,7 @@
 //! `CryptoFactory` trait is live (used by mless's `AheadXorFactory`).
 
 pub mod pq;
+pub mod rustls_provider;
 
 use async_trait::async_trait;
 use std::io;

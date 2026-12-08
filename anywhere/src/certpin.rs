@@ -322,7 +322,7 @@ impl PinningVerifier {
         // Explicit provider: builder() would consult the process-level
         // default, which is ambiguous when multiple rustls crypto features
         // are enabled.
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = crate::crypto::rustls_provider::provider();
         let inner =
             tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
                 Arc::new(roots),

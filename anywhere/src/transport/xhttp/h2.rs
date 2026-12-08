@@ -89,18 +89,17 @@ pub type H2SendRequest = http2::SendRequest<ReqBody>;
 /// a leaf pin check. `insecure` keeps the accept-all verifier and ignores
 /// the trust config entirely (warned at the outbound layer).
 ///
-/// PQ note: the provider here is `ring`, which does not implement ML-KEM —
-/// this rustls stack can never negotiate a PQ key exchange group, so the
-/// post-handshake check in `connect` (driven by `pq_tls`) will reject every
-/// connection when `pq_tls = true`. That is the explicit cost of opting in
-/// under ring; the default `pq_tls = false` keeps existing behavior. Real
-/// PQ negotiation on this link requires switching to the aws-lc-rs provider
-/// (see docs/pq-tls-audit.md).
+/// PQ note: the provider is the shared aws-lc-rs one (crypto::rustls_provider),
+/// which since rustls 0.23.48 offers `X25519MLKEM768` as its first client
+/// preference — this link negotiates a PQ group against supporting servers.
+/// `pq_tls = true` therefore enforces a real requirement here, and
+/// `pq_tls = false` (default) only warns when a server picks a classical
+/// group. See docs/pq-tls-audit.md.
 fn build_tls_config(
     insecure: bool, alpn: Vec<Vec<u8>>,
     trust: Option<&crate::certpin::TrustConfig>,
 ) -> io::Result<Arc<rustls::ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::crypto::rustls_provider::provider();
     let mut config = if insecure {
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -232,8 +231,9 @@ pub async fn connect(
     // Post-handshake PQ check: `negotiated_key_exchange_group` is only
     // meaningful once the handshake completed, which `connect` guarantees.
     // `NamedGroup::as_str` is `None` for unknown groups — the check treats
-    // that as non-PQ (fail-closed). Under the ring provider this always
-    // yields a classical group — see the PQ note on `build_tls_config`.
+    // that as non-PQ (fail-closed). The aws-lc-rs provider prefers
+    // X25519MLKEM768, so a PQ server reports PQ here; a classical-only
+    // server lands in the warn path (or the reject path with pq_tls).
     crate::crypto::pq::check_negotiated_group(
         host,
         session

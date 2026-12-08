@@ -1039,11 +1039,11 @@ impl GeoRuleSet {
         let _ = tcp.set_nodelay(true);
 
         // TLS handshake with ALPN "http/1.1".
-        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let provider = crate::crypto::rustls_provider::provider();
         let mut roots = tokio_rustls::rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut tls_config =
-            match ClientConfig::builder_with_provider(Arc::new(provider))
+            match ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
             {
                 Ok(builder) => builder

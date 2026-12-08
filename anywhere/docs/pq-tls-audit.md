@@ -171,3 +171,25 @@
     （服务端无 `pq_tls` 配置位，enforce 属逐客户端策略，暂不做）。
   - xhttp h3 传输（transport/xhttp/h3.rs）也传入 `XhttpConfig::pq_tls`
     （T2 已有字段），h3 QUIC 路径获得同款 enforce。
+
+## 7.2 rustls provider：ring → aws-lc-rs（落地）
+
+- 单一入口 `src/crypto/rustls_provider.rs::provider()`，六个调用点
+  （certpin / doh / http_client / geo / xhttp h2 / wssfront）共用；
+  `#[allow(deprecated)]` 与 ring 时代遗物全部移除。
+- `tokio-rustls` features 改为 `["aws_lc_rs"]`，ring 不再出现在 anywhere
+  的依赖图中（`cargo tree -p anywhere -i ring` 为空）。
+- rustls 0.23.48 的 aws-lc-rs 后端无条件优先 `X25519MLKEM768`（见其
+  release notes），因此 rustls 链路**真正具备 PQ 协商能力**：
+  `pq_tls = false`（默认）仅在服务器选经典组时告警，`pq_tls = true`
+  在 rustls 链路上从"必然失败"变为"真正的要求"。
+- 回归测试：`crypto::rustls_provider::tests::provider_offers_mlkem_key_exchange`
+  断言 provider 的 kx 组含 `X25519MLKEM768` 且居首。
+- 交叉编译验证：`scripts/build_on_mac.sh --all` 全绿（mac-arm64 /
+  linux-aarch64-musl / linux-x64-musl / windows-x64-gnu / android-arm64 +
+  APK）。anywhere 源码警告 0、弃用警告 0、错误 0。APK 14M → 15M
+  （aws-lc-rs 带来的体积增量）。
+- 备注：早期判断"aws-lc-rs 需要 cmake 会破坏构建"已被实测推翻——
+  aws-lc-sys 0.47 在 5 个 target 上均可编译（含 musl 交叉与 Android NDK）。
+  因此 `rustls-pure` 实验分支（§7.1）不再是唯一无 cmake 方案，其激进
+  取舍（TLS1.3-only、仅 ECDSA/Ed25519）不再需要。

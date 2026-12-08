@@ -45,13 +45,13 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 static DOH_TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
-    // rustls 0.23 requires an explicit CryptoProvider. reqwest uses ring,
-    // so we align with that to avoid pulling in aws-lc-rs (which needs
-    // a C compiler for musl cross-compilation).
-    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    // rustls 0.23 requires an explicit CryptoProvider; the shared aws-lc-rs
+    // provider (crypto::rustls_provider) is PQ-first since rustls 0.23.48 —
+    // DoH queries negotiate X25519MLKEM768 against supporting resolvers.
+    let provider = crate::crypto::rustls_provider::provider();
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
