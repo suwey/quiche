@@ -95,8 +95,19 @@ pub(crate) struct MlessStreamEntry {
     /// Set once the server has delivered data on this stream. Dials that never
     /// get a first byte are what the unanswered-dial streak counts.
     pub(crate) answered: bool,
+    /// Downlink bytes received on this stream. Hermes answers a dial with the
+    /// 2-byte VLESS response header *before* it dials upstream, so `answered`
+    /// alone cannot tell a working dial from a failed one — see
+    /// [`VLESS_RESPONSE_HEAD_LEN`].
+    pub(crate) downlink_bytes: u64,
     _permit: MlessStreamPermit,
 }
+
+/// Size of the VLESS response header hermes sends as an early answer, before
+/// it dials upstream (`[version, addon_len]`, stripped by `MlessStreamRelay`).
+/// A server CLOSE that carried nothing more than this is an upstream dial
+/// failure, not a working stream.
+const VLESS_RESPONSE_HEAD_LEN: u64 = 2;
 
 struct MlessStreamPermit {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -342,6 +353,7 @@ impl MlessMultiplexer {
                 MlessStreamEntry {
                     sender: tx,
                     answered: false,
+                    downlink_bytes: 0,
                     _permit: MlessStreamPermit {
                         _permit: permit,
                         capacity_notify: self.capacity_notify.clone(),
@@ -639,7 +651,26 @@ impl MlessMultiplexer {
             // stream's removal. `close_stream` returns early for the same
             // stream afterwards, which is what keeps this counted once.
             if let Some(entry) = entry {
-                self.note_dial_outcome(entry.answered);
+                // Hermes answers a dial with the VLESS response header before
+                // it dials upstream, so `answered` is true even when that dial
+                // then failed and the server closed the stream. Counting those
+                // as answered kept the streak at zero and left a dead tunnel in
+                // the pool forever: 2026-12-11 Windows log, 456 consecutive
+                // header-only closes over 11 minutes with no retirement and no
+                // keepalive recycle. Only a server CLOSE is judged here — a
+                // client-initiated close with nothing but the header is the
+                // client's own choice, not a tunnel failure.
+                let header_only =
+                    entry.downlink_bytes <= VLESS_RESPONSE_HEAD_LEN;
+                if header_only && was_active {
+                    log::debug!(
+                        "mless: [slot {}] stream#{} closed by server with only the VLESS response head ({}B) — upstream dial failed",
+                        self.slot,
+                        stream_id,
+                        entry.downlink_bytes,
+                    );
+                }
+                self.note_dial_outcome(entry.answered && !header_only);
             }
             return;
         }
@@ -672,6 +703,9 @@ impl MlessMultiplexer {
         if let Some(entry) = inner.streams.get_mut(&stream_id) {
             let tx = entry.sender.clone();
             entry.answered = true;
+            entry.downlink_bytes = entry
+                .downlink_bytes
+                .saturating_add(payload.len() as u64);
             inner.active_streams.insert(stream_id);
             let _ = tx.send(payload);
             self.refresh_pending_dial(&inner);
@@ -1165,6 +1199,60 @@ mod tests {
         mux.on_frame(stream_id, FLAG_CLOSE, Vec::new());
         mux.close_stream(stream_id);
         assert!(mux.dead.load(Ordering::Relaxed));
+    }
+
+    /// Hermes answers a dial with the 2-byte VLESS response header before it
+    /// dials upstream, so a server CLOSE carrying nothing more than that header
+    /// is a failed upstream dial. Counting it as answered left a dead tunnel
+    /// in the pool forever — 2026-12-11 Windows log: 456 consecutive
+    /// header-only closes over 11 minutes, no retirement, no keepalive recycle.
+    #[test]
+    fn server_close_with_only_the_response_head_counts_unanswered() {
+        let mux = multiplexer(0);
+        for _ in 0..UNANSWERED_DIAL_LIMIT - 1 {
+            let (id, _rx) = mux.try_register_stream().unwrap();
+            mux.on_frame(id, 0, vec![0, 0]); // early answer, nothing else
+            mux.on_frame(id, FLAG_CLOSE, Vec::new());
+        }
+        assert!(!mux.dead.load(Ordering::Relaxed));
+
+        let (id, _rx) = mux.try_register_stream().unwrap();
+        mux.on_frame(id, 0, vec![0, 0]);
+        mux.on_frame(id, FLAG_CLOSE, Vec::new());
+        assert!(mux.dead.load(Ordering::Relaxed));
+    }
+
+    /// A server CLOSE that carried real payload is a working dial and must
+    /// still clear the streak.
+    #[test]
+    fn server_close_with_payload_counts_answered() {
+        let mux = multiplexer(0);
+        for _ in 0..UNANSWERED_DIAL_LIMIT - 1 {
+            let (id, _rx) = mux.try_register_stream().unwrap();
+            mux.on_frame(id, 0, vec![0, 0, 1, 2, 3]);
+            mux.on_frame(id, FLAG_CLOSE, Vec::new());
+        }
+        assert!(!mux.dead.load(Ordering::Relaxed));
+    }
+
+    /// Only a *server* CLOSE is judged: a header-only stream we closed
+    /// ourselves is the client's own choice, not a tunnel failure.
+    #[test]
+    fn own_close_of_a_header_only_stream_counts_answered() {
+        let mux = multiplexer(0);
+        for _ in 0..UNANSWERED_DIAL_LIMIT - 1 {
+            let (id, _rx) = mux.try_register_stream().unwrap();
+            mux.close_stream(id);
+        }
+        let (id, _rx) = mux.try_register_stream().unwrap();
+        mux.on_frame(id, 0, vec![0, 0]);
+        mux.close_stream(id);
+
+        for _ in 0..UNANSWERED_DIAL_LIMIT - 1 {
+            let (id, _rx) = mux.try_register_stream().unwrap();
+            mux.close_stream(id);
+        }
+        assert!(!mux.dead.load(Ordering::Relaxed));
     }
 
     /// Late data on a stream that was closed unanswered corrects the streak,

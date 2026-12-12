@@ -511,43 +511,33 @@ async fn handle_tcp_packet(
         return;
     }
 
-    let nat_port = {
-        let mut guard = nat.lock().await;
-        guard.lookup(client_addr, target_addr)
-    };
-
-    // Only log connection-level events (SYN/FIN/RST), not every ACK.
-    if tcp_flags.contains('S')
-        || tcp_flags.contains('F')
-        || tcp_flags.contains('R')
-    {
-        log::debug!(
-            "TUN TCP FWD [{tcp_flags}] {src}:{sp} -> {dst}:{dp} | nat_port={nat_port}",
-            src = meta.src_ip,
-            sp = meta.src_port,
-            dst = meta.dst_ip,
-            dp = meta.dst_port,
-        );
-    }
-
     // Calculate the "next" address for the TUN interface (used as the
     // source IP in rewritten packets so the kernel routes responses back
     // through TUN). Missing for a family the tunnel doesn't carry — e.g. a
     // v6 packet arriving on a v4-only tunnel — which drops the packet.
+    //
+    // Checked before `lookup` below: a packet the tunnel cannot carry must
+    // not burn a NAT port, or a client looping its SYN retransmit ladder
+    // against the leak guard fills the port table with entries no relay will
+    // ever claim (2026-12-11 Windows log: 212 captured v6 SYNs in one
+    // minute, each allocated a port and then dropped).
     let Some(tun_next) = addrs.next_hop_for(meta.src_ip) else {
         // A v6 packet on a v4-only tunnel is the leak-guard capture case
         // (Windows/Android guard routes steer ::/1+8000::/1 into the TUN
-        // when `tun.addr6` is unset): reject with ICMPv6 no-route so the
-        // client falls back to v4 immediately instead of timing out.
+        // when `tun.addr6` is unset): reject with TCP RST so the client
+        // falls back to v4 immediately instead of timing out. RST over
+        // ICMPv6 for the same reason the v4 branch below uses it — field
+        // testing showed Windows ignoring the ICMP and running the full SYN
+        // retransmit ladder, while RST processing is mandatory.
         if addrs.v6.is_none()
             && meta.src_ip.is_ipv6()
             && !is_non_routable(meta.dst_ip)
-            && let Some(raw) = packet::build_icmpv6_unreachable_ipv6(
+            && let Some(raw) = packet::build_tcp_rst_ipv6(
                 &buf[..meta.total_len],
             )
             && let Err(e) = tun.send(&raw).await
         {
-            log::debug!("TUN write error (icmpv6 no-route): {e}");
+            log::debug!("TUN write error (tcp rst v6): {e}");
         }
         // v6-primary tunnel + v4 leak-guard capture: the symmetric reject —
         // the tunnel has no v4 data plane, so answer TCP RST instead of
@@ -574,6 +564,25 @@ async fn handle_tcp_packet(
         );
         return;
     };
+
+    let nat_port = {
+        let mut guard = nat.lock().await;
+        guard.lookup(client_addr, target_addr)
+    };
+
+    // Only log connection-level events (SYN/FIN/RST), not every ACK.
+    if tcp_flags.contains('S')
+        || tcp_flags.contains('F')
+        || tcp_flags.contains('R')
+    {
+        log::debug!(
+            "TUN TCP FWD [{tcp_flags}] {src}:{sp} -> {dst}:{dp} | nat_port={nat_port}",
+            src = meta.src_ip,
+            sp = meta.src_port,
+            dst = meta.dst_ip,
+            dp = meta.dst_port,
+        );
+    }
 
     match (tun_next, meta.src_ip, meta.dst_ip) {
         (IpAddr::V4(tun_next_v4), IpAddr::V4(_), IpAddr::V4(_)) => {

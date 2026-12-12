@@ -640,6 +640,9 @@ pub fn build_echo_reply(orig: &[u8], icmp_off: usize) -> Option<Vec<u8>> {
 /// offending packet's sequence + its footprint (SYN/FIN count as one
 /// byte), seq = the offending packet's ack number (0 for a bare SYN, whose
 /// ack field is unset — the SYN_SENT socket validates the RST by that ack).
+/// The footprint is measured from the real TCP header length (data offset):
+/// TCP options are not in sequence space, so a SYN carrying them still gets
+/// `ack = seq + 1` — anything else is not accepted by a SYN_SENT socket.
 /// `None` when `orig` is not a full IPv4+TCP packet (short/option-truncated
 /// TCP header or a non-TCP protocol).
 pub fn build_tcp_rst_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
@@ -651,6 +654,10 @@ pub fn build_tcp_rst_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
         return None; // truncated past TCP header, or not TCP
     }
     let tcp = &orig[ihl..];
+    let tcp_header_len = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header_len < 20 || orig.len() < ihl + tcp_header_len {
+        return None; // malformed data offset, or truncated past it
+    }
 
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
     let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
@@ -658,7 +665,7 @@ pub fn build_tcp_rst_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
     let is_syn = flags & 0x02 != 0;
     let is_fin = flags & 0x01 != 0;
     // Footprint of the offending packet in sequence space.
-    let payload = (orig.len() - ihl - 20) as u32;
+    let payload = (orig.len() - ihl - tcp_header_len) as u32;
     let footprint = payload + u32::from(is_syn) + u32::from(is_fin);
 
     // Reply: RST|ACK, seq = their ack (0 for a bare SYN), ack = their
@@ -694,6 +701,72 @@ pub fn build_tcp_rst_ipv4(orig: &[u8]) -> Option<Vec<u8>> {
     buf[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
     let ip_csum = internet_checksum(&buf[..20]);
     buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    Some(buf)
+}
+
+/// Build a TCP RST replying to a captured IPv6 TCP packet the tunnel cannot
+/// carry (the v6 guard's TCP rejection) — the counterpart of
+/// [`build_tcp_rst_ipv4`].
+///
+/// RST rather than ICMPv6 no-route for the same reason the v4 path switched:
+/// Windows ignored the ICMP and clients ran their complete SYN retransmit
+/// ladder, while RST processing is mandatory and aborts the connect attempt
+/// on the first reply. The 2026-12-11 Windows log shows the v6 guard still
+/// on ICMPv6: 212 captured SYNs in one minute, every one of them retried.
+///
+/// The outer source stays the original destination so the RST matches the
+/// client's connection 4-tuple — a RST from any other address is ignored by
+/// the socket. The ack number is derived from the real TCP header length
+/// (data offset), so a SYN carrying options still gets `ack = seq + 1`: TCP
+/// options are not in sequence space. `None` when `orig` is not a full
+/// IPv6+TCP packet.
+pub fn build_tcp_rst_ipv6(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 60 || orig[0] >> 4 != 6 || orig[6] != 6 {
+        return None; // truncated past TCP header, or not TCP
+    }
+    let tcp = &orig[40..];
+    let tcp_header_len = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header_len < 20 || orig.len() < 40 + tcp_header_len {
+        return None; // malformed data offset, or truncated past it
+    }
+
+    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+    let flags = tcp[13];
+    let is_syn = flags & 0x02 != 0;
+    let is_fin = flags & 0x01 != 0;
+    // Footprint of the offending packet in sequence space.
+    let payload = (orig.len() - 40 - tcp_header_len) as u32;
+    let footprint = payload + u32::from(is_syn) + u32::from(is_fin);
+
+    let rst_seq = if is_syn && flags & 0x10 == 0 { 0 } else { ack };
+    let rst_ack = seq.wrapping_add(footprint);
+
+    let mut buf = vec![0u8; 60];
+    // Outer IPv6 header: endpoints swapped from the invoking packet.
+    buf[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+    buf[4..6].copy_from_slice(&20u16.to_be_bytes()); // payload length
+    buf[6] = 6; // next header = TCP
+    buf[7] = 64; // hop limit
+    buf[8..24].copy_from_slice(&orig[24..40]); // src = original dst
+    buf[24..40].copy_from_slice(&orig[8..24]); // dst = original src
+    // TCP header: ports swapped, RST|ACK, window 0.
+    buf[40..42].copy_from_slice(&tcp[2..4]); // sport = original dport
+    buf[42..44].copy_from_slice(&tcp[0..2]); // dport = original sport
+    buf[44..48].copy_from_slice(&rst_seq.to_be_bytes());
+    buf[48..52].copy_from_slice(&rst_ack.to_be_bytes());
+    buf[52] = 5 << 4; // data offset = 5 words
+    buf[53] = 0x14; // RST|ACK
+    // TCP checksum over the v6 pseudo-header (IPv6 has no header checksum).
+    let mut acc = CsumAccum::new();
+    acc.feed(&buf[8..24]);
+    acc.feed(&buf[24..40]);
+    acc.feed(&20u32.to_be_bytes()); // TCP length
+    acc.feed(&[0, 0, 0, 6]); // zero + next header = TCP
+    acc.feed(&buf[40..60]);
+    let tcp_csum = acc.finalize();
+    buf[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
 
     Some(buf)
 }
@@ -1152,6 +1225,31 @@ mod tests {
     }
 
     #[test]
+    fn test_tcp_rst_ipv4_syn_with_options_acks_only_the_syn() {
+        // A Windows SYN carries TCP options (MSS, window scale, SACK,
+        // timestamps). Options are not in sequence space, so the RST must
+        // still ack seq+1 — not seq + options length, which a SYN_SENT
+        // socket would not accept.
+        let mut pkt = vec![0u8; 20 + 40]; // 20-byte IP + 40-byte TCP header
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&60u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]); // src (client)
+        pkt[16..20].copy_from_slice(&[23, 211, 177, 205]); // dst (server)
+        pkt[20..22].copy_from_slice(&6515u16.to_be_bytes()); // sport
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes()); // dport
+        pkt[24..28].copy_from_slice(&1000u32.to_be_bytes()); // seq
+        pkt[32] = 10 << 4; // data offset = 10 words = 40 bytes
+        pkt[33] = 0x02; // SYN
+
+        let reply = build_tcp_rst_ipv4(&pkt).unwrap();
+        assert_eq!(&reply[24..28], &0u32.to_be_bytes()); // seq = 0
+        assert_eq!(&reply[28..32], &1001u32.to_be_bytes()); // ack = seq + SYN
+        assert_eq!(reply[33], 0x14); // RST|ACK
+    }
+
+    #[test]
     fn test_tcp_rst_ipv4_rejects_malformed() {
         // Too short to hold IPv4+TCP headers.
         assert!(build_tcp_rst_ipv4(&[0u8; 30]).is_none());
@@ -1165,6 +1263,127 @@ mod tests {
         v6[0] = 0x65;
         v6[9] = 6;
         assert!(build_tcp_rst_ipv4(&v6).is_none());
+        // Data offset below the 20-byte minimum.
+        let mut short_off = vec![0u8; 40];
+        short_off[0] = 0x45;
+        short_off[9] = 6;
+        short_off[32] = 4 << 4;
+        assert!(build_tcp_rst_ipv4(&short_off).is_none());
+        // Data offset past the end of the buffer.
+        let mut past_end = vec![0u8; 40];
+        past_end[0] = 0x45;
+        past_end[9] = 6;
+        past_end[32] = 15 << 4; // 60-byte TCP header, only 20 present
+        assert!(build_tcp_rst_ipv4(&past_end).is_none());
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv6_answers_syn() {
+        // The v6 leak-guard capture shape: a SYN from the TUN's own
+        // link-local address to a global destination. The reply must be
+        // RST|ACK with ack = seq+1, seq = 0, ports swapped, and a TCP
+        // checksum that verifies over the v6 pseudo-header.
+        let mut pkt = vec![0u8; 60];
+        pkt[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+        pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+        pkt[6] = 6;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt[24..40]
+            .copy_from_slice(&[0x24, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x51]);
+        pkt[40..42].copy_from_slice(&6515u16.to_be_bytes()); // sport
+        pkt[42..44].copy_from_slice(&443u16.to_be_bytes()); // dport
+        pkt[44..48].copy_from_slice(&1000u32.to_be_bytes()); // seq
+        pkt[52] = 5 << 4; // TCP data offset = 5 words
+        pkt[53] = 0x02; // SYN
+
+        let reply = build_tcp_rst_ipv6(&pkt).unwrap();
+        assert_eq!(reply.len(), 60);
+        assert_eq!(reply[6], 6);
+        assert_eq!(&reply[8..24], &pkt[24..40]); // src = original dst
+        assert_eq!(&reply[24..40], &pkt[8..24]); // dst = original src
+        assert_eq!(&reply[40..42], &443u16.to_be_bytes()); // sport = dport
+        assert_eq!(&reply[42..44], &6515u16.to_be_bytes()); // dport = sport
+        assert_eq!(&reply[44..48], &0u32.to_be_bytes()); // seq = 0
+        assert_eq!(&reply[48..52], &1001u32.to_be_bytes()); // ack = seq + SYN
+        assert_eq!(reply[53], 0x14); // RST|ACK
+        // TCP checksum verifies to zero over the reply's pseudo-header.
+        let mut acc = CsumAccum::new();
+        acc.feed(&reply[8..24]);
+        acc.feed(&reply[24..40]);
+        acc.feed(&20u32.to_be_bytes());
+        acc.feed(&[0, 0, 0, 6]);
+        acc.feed(&reply[40..60]);
+        assert_eq!(acc.finalize(), 0);
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv6_mirrors_ack_for_data_packet() {
+        // An ACK/data packet from a half-dead flow: seq=5000, ack=9000,
+        // payload 10 bytes. The reply RST mirrors seq = their ack and
+        // ack = their seq + 10.
+        let mut pkt = vec![0u8; 70];
+        pkt[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+        pkt[6] = 6;
+        pkt[40..42].copy_from_slice(&7000u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&80u16.to_be_bytes());
+        pkt[44..48].copy_from_slice(&5000u32.to_be_bytes());
+        pkt[48..52].copy_from_slice(&9000u32.to_be_bytes());
+        pkt[52] = 5 << 4;
+        pkt[53] = 0x10; // ACK
+        let reply = build_tcp_rst_ipv6(&pkt).unwrap();
+        assert_eq!(&reply[44..48], &9000u32.to_be_bytes()); // seq = their ack
+        assert_eq!(&reply[48..52], &5010u32.to_be_bytes()); // ack = seq+10
+        assert_eq!(reply[53], 0x14); // RST|ACK
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv6_syn_with_options_acks_only_the_syn() {
+        // A Windows SYN carries TCP options (MSS, window scale, SACK,
+        // timestamps). Options are not in sequence space, so the RST must
+        // still ack seq+1 — not seq + options length.
+        let mut pkt = vec![0u8; 40 + 40]; // IPv6 header + 40-byte TCP header
+        pkt[0..4].copy_from_slice(&[0x60, 0, 0, 0]);
+        pkt[4..6].copy_from_slice(&40u16.to_be_bytes());
+        pkt[6] = 6;
+        pkt[7] = 64;
+        pkt[40..42].copy_from_slice(&6515u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&443u16.to_be_bytes());
+        pkt[44..48].copy_from_slice(&1000u32.to_be_bytes());
+        pkt[52] = 10 << 4; // data offset = 10 words = 40 bytes
+        pkt[53] = 0x02; // SYN
+
+        let reply = build_tcp_rst_ipv6(&pkt).unwrap();
+        assert_eq!(&reply[48..52], &1001u32.to_be_bytes());
+        assert_eq!(reply[53], 0x14); // RST|ACK
+    }
+
+    #[test]
+    fn test_tcp_rst_ipv6_rejects_malformed() {
+        // Too short to hold IPv6+TCP headers.
+        assert!(build_tcp_rst_ipv6(&[0u8; 50]).is_none());
+        // Wrong version nibble.
+        let mut v4 = vec![0u8; 60];
+        v4[0] = 0x45;
+        v4[9] = 6;
+        assert!(build_tcp_rst_ipv6(&v4).is_none());
+        // Not TCP (UDP).
+        let mut udp = vec![0u8; 60];
+        udp[0] = 0x60;
+        udp[6] = 17;
+        assert!(build_tcp_rst_ipv6(&udp).is_none());
+        // Data offset below the 20-byte minimum.
+        let mut short_off = vec![0u8; 60];
+        short_off[0] = 0x60;
+        short_off[6] = 6;
+        short_off[52] = 4 << 4;
+        assert!(build_tcp_rst_ipv6(&short_off).is_none());
+        // Data offset past the end of the buffer.
+        let mut past_end = vec![0u8; 60];
+        past_end[0] = 0x60;
+        past_end[6] = 6;
+        past_end[52] = 15 << 4; // 60-byte TCP header, only 20 present
+        assert!(build_tcp_rst_ipv6(&past_end).is_none());
     }
 
     #[test]
