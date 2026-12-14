@@ -187,10 +187,10 @@ impl MlessOutboundClient {
 
         // Build connection manager(s) from the nested [transport] config.
         //
-        // Hermes 老版本把隧道按 DO 分片，WS 路径带 `_hslot=<slot>` 标记；
-        // 现在隧道数据面已移出 DO（仅 sub/admin 的 KV 路径进 DO），
-        // 服务端不再读取该参数，客户端也不再附加。
-        // XHTTP 共用一个 manager（xmux 自带连接池）。
+        // Older Hermes versions split tunnels per DO, with an `_hslot=<slot>` marker in the WS path;
+        // the tunnel data plane has since moved out of DO (only sub/admin KV paths enter DO),
+        // the server no longer reads that parameter and the client no longer appends it.
+        // XHTTP shares one manager (xmux has its own connection pool).
         let transport = cfg
             .transport
             .as_ref()
@@ -261,7 +261,7 @@ impl MlessOutboundClient {
                 xhttp_config.mode =
                     crate::transport::xhttp::config::XhttpMode::StreamOne;
                 // Hermes router intercepts UUID-like paths as logout
-                // (router.ts: uuidRegex.test(访问路径) -> 302 redirect).
+                // (router.ts: uuidRegex.test(access path) -> 302 redirect).
                 // session_id is a UUID, so placing it in the path triggers
                 // a 302. Force query placement to keep the path clean.
                 xhttp_config.session_id_placement =

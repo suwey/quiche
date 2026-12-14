@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use crate::config::OutboundConfig;
 use crate::inbound::Destination;
 use crate::outbound::OutboundClient;
+use crate::outbound::common::TlsDialParams;
 use crate::outbound::common::TlsStream;
 use crate::outbound::common::connect_tcp_bypass_sync;
 use crate::outbound::common::create_tls_stream;
@@ -1092,16 +1093,15 @@ impl AnyTlsOutboundClient {
                     return;
                 },
             };
-            let mut stream = match create_tls_stream(
-                tcp,
-                &sni,
+            let mut stream = match create_tls_stream(tcp, &TlsDialParams {
+                sni: &sni,
                 fp,
                 insecure,
                 pq_tls,
-                frag.as_ref(),
-                &ech,
-                trust.as_deref(),
-            ) {
+                fragment: frag.as_ref(),
+                ech: &ech,
+                trust: trust.as_deref(),
+            }) {
                 Ok(s) => s,
                 Err(e) => {
                     log::error!("anytls tls: {e}");

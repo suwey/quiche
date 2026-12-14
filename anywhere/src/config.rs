@@ -146,9 +146,9 @@ pub struct InboundConfig {
     #[serde(default)]
     pub udp: bool,
 
-    /// Shadowsocks 2022 加密方法 (e.g. "2022-blake3-aes-256-gcm").
-    /// 用户取自顶层 `[[users]]`：每条 password 与 outbound 的 password
-    /// 同构（colon 分隔多段 base64 PSK，客户端填同样的串）。
+    /// Shadowsocks 2022 cipher method (e.g. "2022-blake3-aes-256-gcm").
+    /// Users are read from the top-level `[[users]]`: each password has the same
+    /// shape as the outbound password (colon-separated multi-segment base64 PSK; the client fills in the same string).
     pub method: Option<String>,
 
     /// Optional transport for the vless inbound — same shape as the
@@ -267,9 +267,9 @@ pub struct RealityInboundConfig {
 
     /// xray `shortIds`: accepted hex ids, at most 8 bytes each (xray
     /// zero-pads to the wire size); `""` is the all-zero id accepted by
-    /// clients configured with an empty short_id. 缺省（空列表）时只接受
-    /// 全零 short_id —— 与 sing-box 的默认行为一致（客户端不填 short_id
-    /// 即发全零）。
+    /// clients configured with an empty short_id. The default (empty list) accepts only the
+    /// all-zero short_id — matching sing-box's default behavior (a client that does not set
+    /// short_id sends all zeros).
     #[serde(default)]
     pub short_ids: Vec<String>,
 
@@ -398,7 +398,7 @@ pub struct OutboundConfig {
 
     pub password: Option<String>,
 
-    /// Shadowsocks 2022 加密方法 (e.g. "2022-blake3-aes-256-gcm").
+    /// Shadowsocks 2022 cipher method (e.g. "2022-blake3-aes-256-gcm").
     pub method: Option<String>,
 
     /// SIP003 plugin name (e.g. "obfs-local"). Shadowsocks only.
@@ -475,11 +475,7 @@ pub struct OutboundConfig {
     /// (MLKEM/Kyber, see `crypto::pq`), otherwise the outbound refuses to
     /// build the link; `false` (default) = a non-PQ negotiated group only
     /// logs a warning (grey-period default — most public nodes do not do
-    /// ML-KEM yet, see docs/pq-tls-audit.md §5). PQ is deliberately NOT
-    /// bound to `insecure` (whose single meaning stays "skip certificate
-    /// verification"). Plaintext (no-TLS) outbounds are rejected outright
-    /// at validation — the `outbound::registry` TLS-baseline check — so
-    /// this knob only ever applies to TLS dials.
+    /// ML-KEM yet).
     #[serde(default)]
     pub pq_tls: bool,
     /// Trust-anchor certificate for outbound TLS: inline PEM (a

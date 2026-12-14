@@ -1,11 +1,11 @@
-# AnyTLS 服务端最简配置。
-# 客户端侧参考 anytls-client.toml，对应的 outbound 写法：
+# Minimal AnyTLS server configuration.
+# For the client side see anytls-client.toml; the matching outbound:
 #   [[outbounds]]
 #   type = "anytls"
-#   server = "<本机地址>:8443"
+#   server = "<local address>:8443"
 #   password = "secret"
-#   sni = "localhost"        # 域名证书填证书域名，IP + insecure = true 可省
-#   insecure = true          # 自签证书时需要
+#   sni = "localhost"        # for a domain cert use its domain; IP + insecure = true can omit
+#   insecure = true          # needed with a self-signed cert
 
 [[users]]
 name = "alice"
@@ -16,7 +16,7 @@ type = "anytls"
 listen = "0.0.0.0:8443"
 cert = "cert.pem"
 key = "key.pem"
-# 可选：自定义 padding 方案（省略时使用内置默认方案）
+# Optional: custom padding scheme (built-in default when omitted)
 # padding_scheme = """
 # stop=8
 # 0=30-30

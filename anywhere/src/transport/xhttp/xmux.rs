@@ -1123,7 +1123,7 @@ mod tests {
             host: "localhost".to_string(),
             path: "/xhttp".to_string(),
             mode: crate::transport::xhttp::config::XhttpMode::StreamOne,
-            // edgetunnel 系 worker 形态：不伪装 gRPC 头，避免被分进 gRPC 处理器
+            // edgetunnel-style worker shape: do not disguise the gRPC header, to avoid being routed to the gRPC handler
             no_grpc_header: true,
             ..Default::default()
         });

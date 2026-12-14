@@ -1,8 +1,8 @@
-//! 加密层接口
+//! Crypto layer interface
 //!
-//! 位置：协议层和传输层之间
-//! 输入：协议层编码后的明文帧
-//! 输出：密文，交给传输层发送
+//! Position: between the protocol and transport layers
+//! Input: plaintext frames encoded by the protocol layer
+//! Output: ciphertext, handed to the transport layer for sending
 //!
 //! NOTE: `NoCrypto` is a design-time placeholder, never used.
 //! `CryptoFactory` trait is live (used by mless's `AheadXorFactory`).
@@ -13,26 +13,26 @@ pub mod rustls_provider;
 use async_trait::async_trait;
 use std::io;
 
-/// 加密层接口
+/// Crypto layer interface
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
 pub trait CryptoLayer: Send {
-    /// 加密上行数据
+    /// Encrypt uplink data
     async fn encrypt(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>>;
-    /// 解密下行数据
+    /// Decrypt downlink data
     async fn decrypt(&mut self, ciphertext: &[u8]) -> io::Result<Vec<u8>>;
-    /// 重置加密状态（用于重连）
+    /// Reset crypto state (for reconnection)
     fn reset(&mut self);
 }
 
-/// 加密层工厂 trait（M0 定义但不使用）
+/// Crypto layer factory trait (defined in M0 but unused)
 #[allow(dead_code)]
 pub trait CryptoFactory: Send + Sync {
     fn create(&self, secret: &str) -> Box<dyn CryptoLayer>;
     fn name(&self) -> &'static str;
 }
 
-/// 无加密透传（M0 定义但不使用）
+/// Pass-through with no encryption (defined in M0 but unused)
 #[allow(dead_code)]
 pub struct NoCrypto;
 

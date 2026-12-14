@@ -166,7 +166,9 @@ async fn spawn_xhttp_vless_server(
 
     let cert_der = pem_to_der(&std::fs::read(cert).unwrap());
     let key_der = pem_to_der(&std::fs::read(key).unwrap());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Same provider the client path uses (aws-lc-rs, PQ-first): the server
+    // half of the loopback must offer the hybrid group too.
+    let provider = anywhere::crypto::rustls_provider::provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

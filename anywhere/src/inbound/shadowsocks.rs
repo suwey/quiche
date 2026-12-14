@@ -3,29 +3,29 @@
 
 //! Shadowsocks 2022 (AEAD-2022) inbound server.
 //!
-//! 仅支持 SS2022 加密方法（与 [`crate::outbound::shadowsocks`] outbound
-//! 共享加密原语）：
+//! Only SS2022 cipher methods are supported (sharing the crypto primitives with the
+//! [`crate::outbound::shadowsocks`] outbound):
 //! - 2022-blake3-aes-128-gcm
 //! - 2022-blake3-aes-256-gcm
 //! - 2022-blake3-chacha20-poly1305
 //!
-//! 协议细节对齐 sing-box 所用 `sing-shadowsocks` `shadowaead_2022` 服务端
-//! (`service.go` / `service_multi.go` / `protocol.go`)：
+//! Protocol details align with the `sing-shadowsocks` `shadowaead_2022` server used by sing-box
+//! (`service.go` / `service_multi.go` / `protocol.go`):
 //!
-//! - **TCP**：读取 salt（60s 回放过滤）+ 加密定长请求头
-//!   (type=0 / timestamp / 变长头长度)，再解密变长头
-//!   (SOCKS 地址 + padding + early data)，之后按 shadowio 分块
-//!   (`2B 长度 || 载荷`，各自 AEAD) 双向转发。响应在首次 `write` 时惰性发出：
-//!   `salt || enc(type=1 + timestamp + 请求 salt 回显 + 首块长度) || enc(载荷分块)`。
-//! - **UDP**：AES 方法为 `ECB(sessionId||packetId) || AEAD(type/timestamp/…)`，
-//!   chacha 方法为 `nonce24 || XChaCha(sessionId||packetId||type/…)`；
-//!   按来源地址维护会话（滑动窗口防回放，双窗口处理客户端 sessionId 轮换），
-//!   响应附带服务器自己的 sessionId / 包号与客户端 sessionId 回显。
-//! - **用户**：与 anytls / vless 等 inbound 一致，从顶层 `[[users]]` 读取。
-//!   每个用户的 `password` 与 outbound 的 password 同构——colon 分隔的
-//!   多段 base64 PSK（单段即单用户；多段时末段派生会话密钥、前面各段为
-//!   EIH 身份链，客户端 password 填同样的串）。服务端逐个用户条目尝试
-//!   （校验 EIH 链 + 解密定长头）完成识别。
+//! - **TCP**: read the salt (60s replay filter) + the encrypted fixed-length request header
+//!   (type=0 / timestamp / variable header length), then decrypt the variable header
+//!   (SOCKS address + padding + early data), then relay bidirectionally in shadowio chunks
+//!   (`2B length || payload`, each AEAD). The response is emitted lazily on the first `write`:
+//!   `salt || enc(type=1 + timestamp + request-salt echo + first-chunk length) || enc(payload chunk)`.
+//! - **UDP**: the AES method uses `ECB(sessionId||packetId) || AEAD(type/timestamp/…)`,
+//!   the chacha method uses `nonce24 || XChaCha(sessionId||packetId||type/…)`;
+//!   sessions are keyed by source address (sliding-window replay defense, dual windows handle client
+//!   sessionId rotation), and responses carry the server's own sessionId / packet number plus the client sessionId echo.
+//! - **Users**: consistent with the anytls / vless inbounds, read from the top-level `[[users]]`.
+//!   Each user's `password` has the same shape as the outbound password — colon-separated
+//!   multi-segment base64 PSK (one segment = single user; with multiple segments the last derives the
+//!   session key and the preceding ones form the EIH identity chain; the client fills in the same string). The
+//!   server tries each user entry (validating the EIH chain + decrypting the fixed header) to identify the user.
 
 use std::collections::HashMap;
 use std::io;
@@ -74,29 +74,29 @@ use crate::outbound::shadowsocks::packet::compute_padding_len;
 use crate::outbound::shadowsocks::socks::deserialize_socks_addr;
 use crate::outbound::shadowsocks::socks::serialize_socks_addr;
 
-/// sing `PacketMinimalHeaderSize`: UDP 包长度的廉价预检下限（完整性由
-/// AEAD 校验兜底）。
+/// sing `PacketMinimalHeaderSize`: cheap lower-bound precheck for UDP packet length (integrity is
+/// ultimately guaranteed by the AEAD check).
 const PACKET_MINIMAL_HEADER_SIZE: usize = 30;
 
-/// TCP salt 回放过滤窗口（sing `replay.NewSimple(60s)`）。
+/// TCP salt replay filter window (mirrors sing `replay.NewSimple(60s)`).
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// UDP 会话空闲扫描间隔与阈值。runner 侧转发在 ~2min 空闲后关闭，
-/// 会话条目多保留一段时间以维持回放窗口。
+/// UDP session idle scan interval and threshold. The runner side closes forwarding after ~2min idle,
+/// session entries are kept a bit longer to maintain the replay window.
 const UDP_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const UDP_IDLE_AFTER: Duration = Duration::from_secs(300);
 
-/// 每个 UDP 会话的包队列容量；满则丢包（UDP 语义）。
+/// Packet queue capacity per UDP session; packets are dropped when full (UDP semantics).
 const UDP_QUEUE_CAPACITY: usize = 64;
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-/// 用系统 CSPRNG 填充随机字节（与 outbound 相同约定：失败即 panic）。
+/// Fill random bytes with the system CSPRNG (same convention as the outbound: panic on failure).
 fn fill_random(buf: &mut [u8]) {
     getrandom::fill(buf).expect("getrandom: system CSPRNG failed");
 }
 
-/// 当前 Unix 时间戳（秒）。
+/// Current Unix timestamp (seconds).
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,7 +108,7 @@ fn bad_request(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// 校验请求/响应时间戳偏差（±30s，sing `ErrBadTimestamp`）。
+/// Validate the request/response timestamp skew (±30s, sing `ErrBadTimestamp`).
 fn check_timestamp(epoch: u64) -> io::Result<()> {
     let diff = (now_secs() as i64 - epoch as i64).abs();
     if diff > TIMESTAMP_TOLERANCE_SECS {
@@ -121,8 +121,8 @@ fn check_timestamp(epoch: u64) -> io::Result<()> {
 
 // ─── ReplayFilter ───────────────────────────────────────────────────────────
 
-/// TCP 请求 salt 回放过滤器，镜像 sing `replay.SimpleFilter`：
-/// 窗口期内出现过的 salt 拒绝，定期清理过期条目。
+/// TCP request salt replay filter, mirroring sing `replay.SimpleFilter`:
+/// salts seen within the window are rejected; expired entries are cleaned up periodically.
 struct ReplayFilter {
     pool: HashMap<Vec<u8>, Instant>,
     last_clean: Instant,
@@ -136,7 +136,7 @@ impl ReplayFilter {
         }
     }
 
-    /// `true` = 窗口期内首次出现（记录并放行）。
+    /// `true` = first occurrence within the window (recorded and allowed).
     fn check_at(&mut self, salt: &[u8], now: Instant) -> bool {
         if now.duration_since(self.last_clean) > REPLAY_TIMEOUT {
             self.pool
@@ -158,25 +158,25 @@ impl ReplayFilter {
 
 // ─── SsService ──────────────────────────────────────────────────────────────
 
-/// 用户条目：password 与 outbound 同构（colon 分隔的多段 base64 PSK）。
-/// 末段派生会话密钥；前面各段为 EIH 身份链（仅 AES 方法，客户端对多段
-/// password 会逐段写入 EIH 块）。
+/// User entry: password has the same shape as the outbound (colon-separated multi-segment base64 PSK).
+/// The last segment derives the session key; preceding segments form the EIH identity chain (AES method only;
+/// the client writes one EIH block per extra segment).
 struct SsUser {
     psks: Vec<Vec<u8>>,
 }
 
 impl SsUser {
-    /// 该用户请求头中 EIH 块的总字节数（(段数 - 1) * 16）。
+    /// Total byte count of EIH blocks in this user's request header ((segment count - 1) * 16).
     fn eih_len(&self) -> usize {
         16 * (self.psks.len() - 1)
     }
 
-    /// 尝试用该用户识别 TCP 请求头。
+    /// Try to identify the TCP request header with this user.
     ///
-    /// `rest` 为 salt 之后的部分：`[EIH 块...] || enc(定长头 11B)`。多段时
-    /// 逐段校验 EIH 链（block_i = AES(ik(psk_i, salt), blake3(psk_{i+1})[:16])），
-    /// 再用末段派生的会话 AEAD 解密定长头。命中返回
-    /// `(会话 PSK, 读 AEAD, 定长头明文)`。
+    /// `rest` is everything after the salt: `[EIH blocks...] || enc(fixed header 11B)`. For multiple
+    /// segments, validate the EIH chain block by block (block_i = AES(ik(psk_i, salt), blake3(psk_{i+1})[:16])),
+    /// then decrypt the fixed header with the session AEAD derived from the last segment. On a hit, return
+    /// `(session PSK, read AEAD, fixed header plaintext)`.
     fn try_handshake(
         &self, kind: MethodKind, ksl: usize, salt: &[u8], rest: &[u8],
     ) -> Option<(Vec<u8>, SsAead, Vec<u8>)> {
@@ -201,22 +201,22 @@ impl SsUser {
         Some((session_psk, aead, fixed))
     }
 
-    /// 尝试用该用户识别 AES UDP 请求包。命中返回
-    /// `(会话 PSK, sessionId, packetId, 请求体明文)`。
+    /// Try to identify an AES UDP request packet with this user. On a hit, return
+    /// `(session PSK, sessionId, packetId, request body plaintext)`.
     ///
-    /// anywhere outbound 的多段 UDP 包不写 EIH 块（包头 ECB 用首段，请求体
-    /// AEAD 用末段，体从 16 偏移开始）；sing 客户端则会在包头后写 EIH 块。
-    /// 两种布局都接受：先试 16 偏移，失败且存在 EIH 段时校验 EIH 链后
-    /// 再试 16 + eih_len 偏移。
+    /// The anywhere outbound's multi-segment UDP packets write no EIH block (header ECB uses the first
+    /// segment, body AEAD uses the last, body starts at offset 16); sing clients write an EIH block after
+    /// the header. Both layouts are accepted: try offset 16 first, and if that fails and EIH segments exist,
+    /// validate the EIH chain then try offset 16 + eih_len.
     fn try_udp_packet_aes(
         &self, kind: MethodKind, ksl: usize, packet: &[u8],
     ) -> Option<(Vec<u8>, u64, u64, Vec<u8>)> {
         let eih_len = self.eih_len();
-        // 包头(16) + AEAD tag 下限。
+        // header (16) + AEAD tag lower bound.
         if packet.len() < 16 + OVERHEAD {
             return None;
         }
-        // 包头：sessionId(8) || packetId(8)，AES-ECB 加密（密钥 = 首段 PSK）。
+        // header: sessionId(8) || packetId(8), AES-ECB encrypted (key = first PSK segment).
         let mut hdr = [0u8; 16];
         hdr.copy_from_slice(&packet[..16]);
         AesEcb::new(&self.psks[0]).decrypt_block(&mut hdr);
@@ -225,7 +225,7 @@ impl SsUser {
         let key = session_subkey(session_psk, &hdr[0..8], ksl);
         let aead = SsAead::new(kind, &key).ok()?;
 
-        // anywhere 布局：无 EIH，体从 16 偏移开始。
+        // anywhere layout: no EIH, body starts at offset 16.
         if let Ok(body) = aead.open(&hdr[4..16], &packet[16..]) {
             return Some((
                 session_psk.clone(),
@@ -235,8 +235,8 @@ impl SsUser {
             ));
         }
 
-        // sing 布局：EIH 链 block_i = AES(psk_i, blake3(psk_{i+1})[:16] ⊕ 原始包头)，
-        // 体从 16 + eih_len 偏移开始。
+        // sing layout: EIH chain block_i = AES(psk_i, blake3(psk_{i+1})[:16] ^ raw header),
+        // body starts at offset 16 + eih_len.
         if eih_len > 0
             && packet.len() >= 16 + eih_len + OVERHEAD
             && (0..self.psks.len() - 1).all(|i| {
@@ -263,19 +263,19 @@ impl SsUser {
     }
 }
 
-/// SS2022 服务端共享状态（TCP / UDP 共用）。
+/// Shared server state for SS2022 (used by both TCP and UDP).
 struct SsService {
     kind: MethodKind,
     ksl: usize,
-    /// 用户列表（来自顶层 `[[users]]`，password 与 outbound 同构）。
+    /// User list (from the top-level `[[users]]`, passwords have the same shape as the outbound).
     users: Vec<SsUser>,
     replay: StdMutex<ReplayFilter>,
 }
 
 impl SsService {
-    /// 解析 method + 用户 password 列表（来自顶层 `[[users]]`）。
-    /// 每条 password 用 outbound 的 [`CipherMethod::new`] 解析（同构格式：
-    /// colon 分隔多段 PSK；chacha 仅支持单段）。
+    /// Parse the method + user password list (from the top-level `[[users]]`).
+    /// Each password is parsed with the outbound's [`CipherMethod::new`] (same-format input:
+    /// colon-separated multi-segment PSK; chacha supports only a single segment).
     fn from_parts(
         method: &str, user_passwords: &[impl AsRef<str>],
     ) -> Result<Self, String> {
@@ -305,7 +305,7 @@ impl SsService {
         })
     }
 
-    /// TCP salt 回放检查（`true` = 首次出现，放行）。
+    /// TCP salt replay check (`true` = first occurrence, allowed).
     fn check_salt(&self, salt: &[u8]) -> bool {
         self.replay.lock().expect("replay filter lock").check(salt)
     }
@@ -313,17 +313,17 @@ impl SsService {
 
 // ─── ShadowsocksInbound ─────────────────────────────────────────────────────
 
-/// 服务端 Shadowsocks 2022 inbound：一个监听地址同时服务 TCP 与 UDP。
+/// Server-side Shadowsocks 2022 inbound: one listen address serves both TCP and UDP.
 pub struct ShadowsocksInbound {
     conn_rx: mpsc::Receiver<InboundConn>,
 }
 
 impl ShadowsocksInbound {
-    /// 从配置创建 inbound：`listen` / `method`，用户 PSK 取自顶层
-    /// `[[users]]`（`passwords`，与其他 inbound 相同——每个用户的 password
-    /// 即其 base64 PSK，客户端 password 也只是单个 PSK）。非 PSK 形状的
-    /// 用户密码跳过（vless 约定）；一个可用 PSK 都没有则不启动。
-    /// TCP 监听与 UDP 会话分发各自以后台任务运行；`None` 表示配置不可用。
+    /// Create an inbound from the config: `listen` / `method`, user PSKs from the top-level
+    /// `[[users]]` (`passwords`, same as other inbounds — each user's password is their base64 PSK,
+    /// and the client password is just a single PSK). User passwords not in PSK shape are skipped
+    /// (vless convention); if not a single usable PSK remains, do not start.
+    /// The TCP listener and UDP session dispatch each run as background tasks; `None` means config unusable.
     pub fn from_config(
         config: &InboundConfig, passwords: Vec<String>,
     ) -> Option<Self> {
@@ -447,43 +447,43 @@ async fn handle_tcp_conn(
     }
 }
 
-/// 响应方向状态（首次 `write` 时建立）。
+/// Response-direction state (established on the first `write`).
 struct WriteState {
     aead: SsAead,
     nonce: [u8; NONCE_SIZE],
 }
 
-/// 服务端 SS2022 TCP 流。请求头在 [`SsServerStream::accept`] 中解密，
-/// 之后按 shadowio 分块双向转发（relay 循环以 `select!` 驱动，read/write
-/// 不会并发调用）。
+/// Server-side SS2022 TCP stream. The request header is decrypted in [`SsServerStream::accept`],
+/// then relayed bidirectionally in shadowio chunks (the relay loop is driven by `select!`, so read/write
+/// are never called concurrently).
 struct SsServerStream {
     conn: TcpStream,
     kind: MethodKind,
-    /// 本会话密钥派生所用 PSK（单用户 = 服务端 PSK；多用户 = 匹配的用户 PSK）。
+    /// PSK used for this session's key derivation (single user = server PSK; multi-user = matched user PSK).
     session_psk: Vec<u8>,
-    /// 客户端请求 salt，响应头需原样回显。
+    /// Client request salt, echoed verbatim in the response header.
     request_salt: Vec<u8>,
-    // ── read（客户端 → 服务端）──
+    // ── read (client -> server) ──
     read_aead: SsAead,
     read_nonce: [u8; NONCE_SIZE],
-    /// 已解密未消费的载荷（含请求变长头中的 early data）。
+    /// Decrypted but unconsumed payload (including early data from the variable request header).
     read_buf: Vec<u8>,
     read_buf_pos: usize,
-    // ── write（服务端 → 客户端）──
+    // ── write (server -> client) ──
     write_state: Option<WriteState>,
 }
 
 impl SsServerStream {
-    /// 请求头握手：读取 salt（回放过滤）→ 定长请求头（nonce 0）→
-    /// 变长头（nonce 1，含目标地址 / padding / early data）。
-    /// 返回就绪的流与目标地址。
+    /// Request-header handshake: read the salt (replay filter) -> fixed request header (nonce 0) ->
+    /// variable header (nonce 1, containing target address / padding / early data).
+    /// Returns the ready stream and the target address.
     async fn accept(
         mut conn: TcpStream, svc: &SsService,
     ) -> io::Result<(Self, Destination)> {
         let ksl = svc.ksl;
-        // 先读最小头：salt + 加密定长头（11B 明文 + tag）。多段用户的请求
-        // 在两者之间还会插 EIH 块——识别失败且存在更长条目时按 16 字节
-        // 步进补读再试（命中的条目恰好消费整个缓冲，无需回吐）。
+        // First read the minimal header: salt + encrypted fixed header (11B plaintext + tag). For
+        // multi-segment users an EIH block sits between them — if identification fails and a longer
+        // entry exists, read more in 16-byte steps and retry (a hit consumes the whole buffer, no give-back).
         let mut header = vec![0u8; ksl + REQUEST_HEADER_FIXED_CHUNK_LENGTH + OVERHEAD];
         conn.read_exact(&mut header).await?;
 
@@ -492,9 +492,9 @@ impl SsServerStream {
             return Err(bad_request("salt not unique"));
         }
 
-        // 定长请求头（nonce 0）：type(1) || timestamp(8) || varLen(2)。
-        // 逐用户条目尝试（EIH 链校验 + 定长头解密），命中即确定会话用户，
-        // 后续密钥均取该用户 password 的末段 PSK。
+        // Fixed request header (nonce 0): type(1) || timestamp(8) || varLen(2).
+        // Try each user entry (EIH chain validation + fixed header decryption); a hit fixes the session
+        // user, and all subsequent keys use that user's last-PSK segment.
         let (session_psk, read_aead, fixed) = loop {
             let mut min_unmet: Option<usize> = None;
             let mut matched = None;
@@ -544,7 +544,7 @@ impl SsServerStream {
         check_timestamp(epoch)?;
         let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
 
-        // 变长头（nonce 1）：socksaddr || paddingLen(2) || padding || earlyData。
+        // Variable header (nonce 1): socksaddr || paddingLen(2) || padding || earlyData.
         let mut enc_var = vec![0u8; var_len + OVERHEAD];
         conn.read_exact(&mut enc_var).await?;
         let var = read_aead
@@ -565,7 +565,7 @@ impl SsServerStream {
         }
         let early_data = &after_addr[padding_len..];
         if padding_len == 0 && early_data.is_empty() {
-            // sing `ErrNoPadding`：变长头必须带 padding 或载荷之一。
+            // sing `ErrNoPadding`: the variable header must carry padding or a payload.
             return Err(bad_request("bad request: missing payload or padding"));
         }
 
@@ -586,8 +586,8 @@ impl SsServerStream {
         ))
     }
 
-    /// 读取一个 shadowio 数据分块并解密。空块被跳过（sing shadowio 语义）。
-    /// `None` = 连接关闭（EOF）。
+    /// Read and decrypt one shadowio data chunk. Empty chunks are skipped (sing shadowio semantics).
+    /// `None` = connection closed (EOF).
     async fn read_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             let mut enc_len = [0u8; 2 + OVERHEAD];
@@ -625,10 +625,10 @@ impl SsServerStream {
         }
     }
 
-    /// 首次写出：响应头 + 首批载荷。
+    /// First write out: response header + first payload batch.
     ///
-    /// 布局：`salt || enc(type=1 + ts + 请求salt回显 + 首块长度) || enc(首块载荷)`。
-    /// 首块长度取载荷与单块上限的较小值；剩余载荷按普通数据分块继续。
+    /// Layout: `salt || enc(type=1 + ts + request-salt echo + first-chunk length) || enc(first-chunk payload)`.
+    /// First-chunk length is the smaller of the payload and the single-chunk cap; remaining payload continues as ordinary chunks.
     async fn write_response(&mut self, payload: &[u8]) -> io::Result<()> {
         let ksl = self.request_salt.len();
         let mut salt = vec![0u8; ksl];
@@ -665,7 +665,7 @@ impl SsServerStream {
         Ok(())
     }
 
-    /// 按 shadowio 分块写出 `buf`（每块消耗两个 nonce：长度块、载荷块）。
+    /// Write `buf` in shadowio chunks (each consumes two nonces: length chunk, payload chunk).
     async fn write_data_chunks(&mut self, mut buf: &[u8]) -> io::Result<()> {
         let state = self.write_state.as_mut().expect("write state");
         while !buf.is_empty() {
@@ -690,7 +690,7 @@ impl SsServerStream {
 impl crate::relay::StreamRelay for SsServerStream {
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            // 先消费已解密的缓冲（early data 或上一分块剩余）。
+            // first consume the already-decrypted buffer (early data or leftovers from a previous chunk).
             if self.read_buf_pos < self.read_buf.len() {
                 let avail = self.read_buf.len() - self.read_buf_pos;
                 let n = avail.min(buf.len());
@@ -733,7 +733,7 @@ impl crate::relay::StreamRelay for SsServerStream {
 
 // ─── UDP ────────────────────────────────────────────────────────────────────
 
-/// 按方法解析 UDP 请求包（无会话状态参与；回放检查在会话 accept 阶段）。
+/// Parse a UDP request packet by method (no session state involved; the replay check happens at session accept).
 fn parse_udp_request(svc: &SsService, packet: &[u8]) -> io::Result<UdpRequest> {
     match svc.kind {
         MethodKind::ChaCha20Poly1305 => parse_udp_request_chacha(svc, packet),
@@ -741,19 +741,19 @@ fn parse_udp_request(svc: &SsService, packet: &[u8]) -> io::Result<UdpRequest> {
     }
 }
 
-/// 解析后的 UDP 请求：包头字段 + AEAD 解密后的请求体 + 识别出的用户 PSK。
+/// Parsed UDP request: header fields + AEAD-decrypted body + identified user PSK.
 struct UdpRequest {
-    /// 客户端会话 id。
+    /// Client session id.
     session_id: u64,
     packet_id: u64,
-    /// 请求体明文：type(1) || timestamp(8) || paddingLen(2) || padding || socksaddr || payload。
+    /// Request body plaintext: type(1) || timestamp(8) || paddingLen(2) || padding || socksaddr || payload.
     body: Vec<u8>,
-    /// 识别出的用户 PSK（响应方向密钥派生用）。
+    /// Identified user PSK (for deriving response-direction keys).
     psk: Vec<u8>,
 }
 
-/// AES 方法请求：`ECB(sessionId||packetId) || [EIH 块...] || AEAD(请求体)`。
-/// 逐用户条目尝试（包头 ECB + EIH 链 + 请求体 AEAD），命中即识别用户。
+/// AES method request: `ECB(sessionId||packetId) || [EIH blocks...] || AEAD(body)`.
+/// Try each user entry (header ECB + EIH chain + body AEAD); a hit identifies the user.
 fn parse_udp_request_aes(
     svc: &SsService, packet: &[u8],
 ) -> io::Result<UdpRequest> {
@@ -776,8 +776,8 @@ fn parse_udp_request_aes(
     Err(bad_request("invalid request: no user key matches"))
 }
 
-/// chacha 方法请求：`nonce24 || XChaCha(sessionId||packetId||请求体)`，
-/// PSK 直接作密钥。逐用户 PSK 尝试解密，命中即识别用户。
+/// chacha method request: `nonce24 || XChaCha(sessionId||packetId||body)`,
+/// with the PSK used directly as the key. Try each user PSK; a hit identifies the user.
 fn parse_udp_request_chacha(
     svc: &SsService, packet: &[u8],
 ) -> io::Result<UdpRequest> {
@@ -787,7 +787,7 @@ fn parse_udp_request_chacha(
     let n: Nonce<XChaCha20Poly1305> = packet[..PACKET_NONCE_SIZE]
         .try_into()
         .expect("nonce must be 24 bytes");
-    // chacha 不支持 EIH，用户条目恒为单段 PSK。
+    // chacha does not support EIH; user entries are always a single PSK segment.
     for user in &svc.users {
         let psk = &user.psks[0];
         let cipher = XChaCha20Poly1305::new_from_slice(psk)
@@ -812,7 +812,7 @@ fn parse_udp_request_chacha(
     Err(bad_request("invalid request: no user key matches"))
 }
 
-/// 请求体：type(1) || timestamp(8) || paddingLen(2) || padding || socksaddr || payload。
+/// Request body: type(1) || timestamp(8) || paddingLen(2) || padding || socksaddr || payload.
 fn parse_udp_body(body: &[u8]) -> io::Result<(Vec<u8>, Destination)> {
     if body.len() < 1 + 8 + 2 {
         return Err(bad_request("packet body too short"));
@@ -835,22 +835,22 @@ fn parse_udp_body(body: &[u8]) -> io::Result<(Vec<u8>, Destination)> {
     Ok((body[offset + addr_len..].to_vec(), dest))
 }
 
-/// 单个客户端来源的 UDP 会话核心状态：解密方向的回放窗口 +
-/// 响应方向的服务器 sessionId / 包号 / 密钥。
+/// Core state of a UDP session for one client source: replay window on the decrypt side +
+/// server sessionId / packet number / keys on the response side.
 struct UdpSessionCore {
     kind: MethodKind,
-    /// 响应所用 PSK（= 最近识别的用户 PSK；单用户 = 服务端 PSK）。
+    /// PSK for responses (= most recently identified user PSK; single user = server PSK).
     psk: Vec<u8>,
-    // ── 客户端 → 服务端 ──
+    // ── client -> server ──
     session_id: u64,
     window: SlidingWindow,
-    /// 上一客户端会话（sessionId 轮换后退位，保留其回放窗口）。
+    /// Previous client session (demoted on sessionId rotation, keeping its replay window).
     last_session_id: u64,
     last_window: SlidingWindow,
-    // ── 服务端 → 客户端 ──
+    // ── server -> client ──
     server_session_id: u64,
     server_packet_id: u64,
-    /// 最近活动时间（空闲扫描用）。
+    /// Last activity time (for the idle scan).
     last_activity: Instant,
 }
 
@@ -871,8 +871,8 @@ impl UdpSessionCore {
         }
     }
 
-    /// 窗口检查 → 解析请求体 → 窗口标记；客户端 sessionId 变化时轮换会话
-    /// （新窗口 + 重建服务端会话；旧窗口退位保留，抑制跨会话回放）。
+    /// Window check -> parse body -> mark window; rotate the session when the client sessionId changes
+    /// (new window + rebuild server session; the old window is demoted but kept to suppress cross-session replay).
     fn accept(&mut self, req: UdpRequest) -> io::Result<(Vec<u8>, Destination)> {
         let is_current = req.session_id == self.session_id;
         let is_previous = !is_current && req.session_id == self.last_session_id;
@@ -888,8 +888,8 @@ impl UdpSessionCore {
             self.psk = req.psk;
         }
 
-        // sing 顺序：check → AEAD 解密 → add → 解析字段；解密已在
-        // parse_udp_request 完成，此处只差解析。
+        // sing order: check -> AEAD decrypt -> add -> parse fields; decryption is already done in
+        // parse_udp_request, only parsing remains here.
         if is_current {
             if !self.window.check(req.packet_id) {
                 return Err(bad_request("packet id not unique"));
@@ -900,7 +900,7 @@ impl UdpSessionCore {
 
         let parsed = parse_udp_body(&req.body);
 
-        // 解密成功即计数（解析失败同样标记，与 sing 一致）。
+        // count on successful decryption (marked even if parsing fails, consistent with sing).
         if is_previous {
             self.last_window.add(req.packet_id);
         } else {
@@ -911,11 +911,11 @@ impl UdpSessionCore {
         parsed
     }
 
-    /// 构建服务端响应包并推进包号（sing `serverPacketWriter.WritePacket`）。
+    /// Build the server response packet and advance the packet number (sing `serverPacketWriter.WritePacket`).
     ///
-    /// AES：`ECB(服务器sessionId||包号) || AEAD(type=1+ts+客户端sessionId+padding+addr+载荷)`，
-    /// AEAD key = `SessionKey(psk, 服务器 sessionId 字节)`，nonce = 未加密包头[4..16]。
-    /// chacha：`nonce24 || XChaCha(上述全部字段)`，PSK 直接作密钥。
+    /// AES: `ECB(server sessionId||packet number) || AEAD(type=1+ts+client sessionId+padding+addr+payload)`,
+    /// AEAD key = `SessionKey(psk, server sessionId bytes)`, nonce = unencrypted header[4..16].
+    /// chacha: `nonce24 || XChaCha(all the fields above)`, with the PSK used directly as the key.
     fn build_response(&mut self, payload: &[u8], dest: &Destination) -> Vec<u8> {
         let packet_id = self.server_packet_id;
         self.server_packet_id = packet_id.wrapping_add(1);
@@ -933,7 +933,7 @@ impl UdpSessionCore {
                 plain.extend_from_slice(&packet_id.to_be_bytes());
                 plain.push(HEADER_TYPE_SERVER);
                 plain.extend_from_slice(&now_secs().to_be_bytes());
-                // 客户端 sessionId 回显（sing `remoteSessionId`）。
+                // client sessionId echo (sing `remoteSessionId`).
                 plain.extend_from_slice(&self.session_id.to_be_bytes());
                 plain.extend_from_slice(&(padding_len as u16).to_be_bytes());
                 plain.extend_from_slice(&vec![0u8; padding_len]);
@@ -961,7 +961,7 @@ impl UdpSessionCore {
                 );
                 body.push(HEADER_TYPE_SERVER);
                 body.extend_from_slice(&now_secs().to_be_bytes());
-                // 客户端 sessionId 回显。
+                // client sessionId echo.
                 body.extend_from_slice(&self.session_id.to_be_bytes());
                 body.extend_from_slice(&(padding_len as u16).to_be_bytes());
                 body.extend_from_slice(&vec![0u8; padding_len]);
@@ -973,7 +973,7 @@ impl UdpSessionCore {
                     .expect("session subkey length");
                 let sealed = aead.seal(&hdr[4..16], &body);
 
-                // 包头最后 ECB 加密（AEAD nonce 必须取未加密包头）。
+                // ECB-encrypt the header last (the AEAD nonce must use the unencrypted header).
                 AesEcb::new(&self.psk).encrypt_block(&mut hdr);
                 let mut out = Vec::with_capacity(16 + sealed.len());
                 out.extend_from_slice(&hdr);
@@ -984,15 +984,15 @@ impl UdpSessionCore {
     }
 }
 
-/// dispatcher 持有的会话句柄：共享核心状态 + 发往 relay 的包队列。
+/// Session handle held by the dispatcher: shared core state + a packet queue toward the relay.
 #[derive(Clone)]
 struct UdpSessionHandle {
     core: Arc<StdMutex<UdpSessionCore>>,
     queue_tx: mpsc::Sender<(Vec<u8>, Destination)>,
 }
 
-/// UDP 会话分发：从监听 socket 收包，按来源地址路由到会话；
-/// 新来源首次成功解密时向 runner 提交一个 [`InboundConn::Udp`]。
+/// UDP session dispatch: receive packets from the listening socket, route to sessions by source address;
+/// on first successful decryption from a new source, submit an [`InboundConn::Udp`] to the runner.
 async fn run_udp_dispatcher(
     listen: String, service: Arc<SsService>, conn_tx: mpsc::Sender<InboundConn>,
 ) {
@@ -1052,8 +1052,8 @@ async fn run_udp_dispatcher(
     }
 }
 
-/// 处理一个 UDP 包：解析 → 会话窗口检查 → 入队（新来源先建立会话并提交
-/// `InboundConn::Udp`）。解析失败仅丢弃该包，不影响会话。
+/// Handle one UDP packet: parse -> session window check -> enqueue (a new source first establishes a
+/// session and submits `InboundConn::Udp`). A parse failure just drops that packet, leaving the session intact.
 async fn handle_udp_packet(
     socket: &Arc<UdpSocket>, service: &SsService,
     sessions: &mut HashMap<SocketAddr, UdpSessionHandle>, packet: &[u8],
@@ -1117,8 +1117,8 @@ async fn handle_udp_packet(
     Ok(())
 }
 
-/// 服务端 UDP 会话的 [`PacketRelay`]：解密后的客户端包来自 dispatcher
-/// 队列；响应包用会话核心状态加密后发回客户端地址。
+/// [`PacketRelay`] for a server-side UDP session: decrypted client packets come from the dispatcher
+/// queue; response packets are encrypted with the session core state and sent back to the client address.
 struct SsServerPacketRelay {
     socket: Arc<UdpSocket>,
     source: SocketAddr,
@@ -1146,7 +1146,7 @@ impl crate::relay::PacketRelay for SsServerPacketRelay {
                 log::trace!("shadowsocks inbound: udp relay read {} bytes for {dest}", n);
                 Ok((n, dest))
             },
-            // 队列关闭 = 会话已被清理（空闲扫描），会话结束。
+            // a closed queue means the session has been cleaned up (idle scan); the session ends.
             None => {
                 log::trace!("shadowsocks inbound: udp relay queue closed");
                 Ok((0, self.initial_dest.clone()))
@@ -1215,8 +1215,8 @@ mod tests {
         (client, server)
     }
 
-    /// 手工构造客户端 TCP 请求（镜像 outbound `SsTcpStream::do_handshake_write`，
-    /// 单 PSK 请求格式）：`salt || enc(fixed) || enc(varHeader)`。
+    /// Manually construct a client TCP request (mirroring the outbound `SsTcpStream::do_handshake_write`,
+    /// single-PSK request format): `salt || enc(fixed) || enc(varHeader)`.
     fn build_client_request(
         kind: MethodKind, psk: &[u8], salt: &[u8], ts: u64, dest: &Destination,
         padding_len: usize, early_data: &[u8],
@@ -1249,7 +1249,7 @@ mod tests {
         out
     }
 
-    /// 手工构造单用户 AES UDP 请求包：`ECB(hdr) || AEAD(body)`。
+    /// Manually construct a single-user AES UDP request packet: `ECB(hdr) || AEAD(body)`.
     fn build_udp_request_aes(
         kind: MethodKind, psk: &[u8], session_id: u64, packet_id: u64,
         dest: &Destination, payload: &[u8], padding_len: usize,
@@ -1278,7 +1278,7 @@ mod tests {
         out
     }
 
-    /// 构造一段合法的 UDP 请求体明文（供直接测试 accept/parse 路径）。
+    /// Construct a valid UDP request body plaintext (for directly testing the accept/parse path).
     fn udp_body_for(dest: &Destination, payload: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.push(HEADER_TYPE_CLIENT);
@@ -1304,9 +1304,9 @@ mod tests {
         let mut f = ReplayFilter::new();
         let now = Instant::now();
         assert!(f.check_at(b"salt", now));
-        // 窗口内重放拒绝。
+        // replay within the window is rejected.
         assert!(!f.check_at(b"salt", now + Duration::from_secs(30)));
-        // 超过窗口后同一 salt 再次放行（并触发清理）。
+        // past the window the same salt is allowed again (and triggers cleanup).
         assert!(f.check_at(b"salt", now + Duration::from_secs(61)));
         assert!(!f.check_at(b"salt", now + Duration::from_secs(62)));
     }
@@ -1315,7 +1315,7 @@ mod tests {
 
     #[test]
     fn service_parses_valid_configs() {
-        // 单段 password = 单 PSK 用户。
+        // single-segment password = single-PSK user.
         let svc =
             SsService::from_parts("2022-blake3-aes-128-gcm", &[psk_of_len(16, 1)])
                 .unwrap();
@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(svc.users[0].psks.len(), 1);
         assert_eq!(svc.users[0].eih_len(), 0);
 
-        // 多个用户条目（各单段）。
+        // multiple user entries (each single-segment).
         let svc = SsService::from_parts(
             "2022-blake3-aes-256-gcm",
             &[psk_of_len(32, 1), psk_of_len(32, 2), psk_of_len(32, 3)],
@@ -1332,7 +1332,7 @@ mod tests {
         .unwrap();
         assert_eq!(svc.users.len(), 3);
 
-        // 与 outbound 同构：colon 多段 password（iPSK:用户PSK），EIH 链 1 块。
+        // same shape as the outbound: colon multi-segment password (iPSK:userPSK), one EIH block.
         let two = format!("{}:{}", psk_of_len(32, 1), psk_of_len(32, 2));
         let svc =
             SsService::from_parts("2022-blake3-aes-256-gcm", &[two]).unwrap();
@@ -1342,33 +1342,33 @@ mod tests {
 
     #[test]
     fn service_rejects_bad_configs() {
-        // 未知方法
+        // unknown method
         assert!(SsService::from_parts("aes-256-cfb", &[psk_of_len(32, 1)]).is_err());
-        // 空 PSK 列表
+        // empty PSK list
         assert!(
             SsService::from_parts("2022-blake3-aes-256-gcm", &[] as &[String])
                 .is_err()
         );
-        // 空 PSK
+        // empty PSK
         assert!(SsService::from_parts("2022-blake3-aes-256-gcm", &["".to_string()])
             .is_err());
-        // PSK 长度不符
+        // wrong PSK length
         assert!(SsService::from_parts(
             "2022-blake3-aes-256-gcm",
             &[psk_of_len(16, 1)]
         )
         .is_err());
-        // colon 多段中某段长度不符
+        // one segment of a colon multi-segment password has the wrong length
         let bad_chain = format!("{}:{}", psk_of_len(32, 1), psk_of_len(16, 2));
         assert!(SsService::from_parts("2022-blake3-aes-256-gcm", &[bad_chain])
             .is_err());
-        // chacha 不支持多段（与 outbound 一致）
+        // chacha does not support multi-segment (same as the outbound)
         let two = format!("{}:{}", psk_of_len(32, 1), psk_of_len(32, 2));
         assert!(SsService::from_parts("2022-blake3-chacha20-poly1305", &[two])
             .is_err());
     }
 
-    // ── TCP 握手 ───────────────────────────────────────────────────────────
+    // ── TCP handshake ─────────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn tcp_accept_parses_request_and_early_data() {
@@ -1393,12 +1393,12 @@ mod tests {
         let (mut stream, dest) = {
             use tokio::io::AsyncWriteExt;
             client.write_all(&request).await.unwrap();
-            drop(client); // 写端关闭（FIN），请求字节已缓冲
+            drop(client); // write side closed (FIN), request bytes already buffered
             SsServerStream::accept(server, &svc).await.unwrap()
         };
         assert_eq!(dest, test_dest());
 
-        // early data 立即可读。
+        // early data is immediately readable.
         let mut buf = vec![0u8; 128];
         let n = stream.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], &early[..]);
@@ -1427,7 +1427,7 @@ mod tests {
         let (_stream, _dest) =
             SsServerStream::accept(server, &svc).await.unwrap();
 
-        // 同一 salt 的第二个连接被拒绝。
+        // a second connection with the same salt is rejected.
         let (mut client2, server2) = make_pair().await;
         {
             use tokio::io::AsyncWriteExt;
@@ -1481,7 +1481,7 @@ mod tests {
             kind,
             &psk_bytes,
             &[1u8; 32],
-            now_secs() - 120, // 超过 30s 容差
+            now_secs() - 120, // exceeds the 30s tolerance
             &test_dest(),
             16,
             b"hi",
@@ -1509,7 +1509,7 @@ mod tests {
                 .unwrap();
         let psk_bytes =
             base64::engine::general_purpose::STANDARD.decode(&psk).unwrap();
-        // padding = 0 且无 early data → sing ErrNoPadding。
+        // padding = 0 and no early data -> sing ErrNoPadding.
         let request = build_client_request(
             kind, &psk_bytes, &[2u8; 32], now_secs(), &test_dest(), 0, b"",
         );
@@ -1530,7 +1530,7 @@ mod tests {
         );
     }
 
-    /// 多用户：每个用户的 PSK 都能独立完成握手（逐 PSK 尝试识别）。
+    /// multi-user: each user's PSK can independently complete the handshake (tried PSK by PSK).
     #[tokio::test]
     async fn tcp_accept_each_user_psk() {
         let kind = MethodKind::Aes256Gcm;
@@ -1571,7 +1571,7 @@ mod tests {
         }
     }
 
-    // ── TCP 全链路（真实 outbound 客户端流）────────────────────────────────
+    // ── TCP full round trip (real outbound client stream) ─────────────────────
 
     async fn tcp_loopback(method_name: &str) {
         let ksl = if method_name == "2022-blake3-aes-128-gcm" { 16 } else { 32 };
@@ -1579,8 +1579,8 @@ mod tests {
         tcp_loopback_with(method_name, &psk, &psk).await;
     }
 
-    /// `server_user_password` 与 `client_password` 同串（镜像设计）：
-    /// 单段 = 单 PSK；colon 多段 = iPSK:用户PSK（EIH 链 + 末段会话密钥）。
+    /// `server_user_password` and `client_password` are the same string (mirrored design):
+    /// single segment = single PSK; colon multi-segment = iPSK:userPSK (EIH chain + last-segment session key).
     async fn tcp_loopback_with(
         method_name: &str, server_user_password: &str, client_password: &str,
     ) {
@@ -1593,11 +1593,11 @@ mod tests {
         let (client_conn, server_conn) = make_pair().await;
 
         let payload1 = b"hello early".to_vec();
-        let payload2 = vec![0x5Bu8; 40000]; // 超过请求缓冲 → early + 分块
+        let payload2 = vec![0x5Bu8; 40000]; // exceeds the request buffer -> early + chunked
         let mut expected = payload1.clone();
         expected.extend_from_slice(&payload2);
         let response1: &[u8] = b"HTTP/1.1 200 OK";
-        let response2: &[u8] = &vec![0x77u8; 17000]; // 首块 + 后续分块
+        let response2: &[u8] = &vec![0x77u8; 17000]; // first chunk + subsequent chunks
 
         let client_task = tokio::spawn(async move {
             let mut s = SsTcpStream::new(client_conn, method, dest);
@@ -1620,7 +1620,7 @@ mod tests {
             SsServerStream::accept(server_conn, &svc).await.unwrap();
         assert_eq!(parsed_dest, test_dest());
 
-        // 读到 EOF（客户端 shutdown），校验请求载荷。
+        // read to EOF (client shutdown), validate the request payload.
         let mut received = Vec::new();
         let mut buf = vec![0u8; 8192];
         loop {
@@ -1632,10 +1632,10 @@ mod tests {
         }
         assert_eq!(received, expected);
 
-        // 响应：首次写（响应头 + 首块）+ 后续写（数据分块）。
+        // response: first write (response header + first chunk) + subsequent writes (data chunks).
         server.write(response1).await.unwrap();
         server.write(response2).await.unwrap();
-        drop(server); // 客户端读到 EOF
+        drop(server); // client reads EOF
 
         let got = client_task.await.unwrap();
         let mut expected_resp = response1.to_vec();
@@ -1660,13 +1660,13 @@ mod tests {
 
     // ── UDP ────────────────────────────────────────────────────────────────
 
-    /// 单用户 UDP 双向往返：真实 `SsUdpRelay` 作为客户端。
+    /// single-user UDP bidirectional round trip: a real `SsUdpRelay` as the client.
     async fn udp_loopback(method_name: &str) {
         let psk = psk_of_len(32, 0x77);
         udp_loopback_with(method_name, &psk, &psk).await;
     }
 
-    /// UDP 双向往返（server 用户条目与 client password 同串，支持多段）。
+    /// UDP bidirectional round trip (server user entry and client password are the same string, multi-segment supported).
     async fn udp_loopback_with(
         method_name: &str, server_user_password: &str, client_password: &str,
     ) {
@@ -1684,7 +1684,7 @@ mod tests {
         let dest = Destination::new(Address::Ipv4([8, 8, 8, 8]), 53);
         let payload = b"hello ss2022 udp";
 
-        // 客户端 → 服务端。
+        // client -> server.
         relay.write_packet(payload, &dest).await.unwrap();
         let mut buf = vec![0u8; 65535];
         let (n, from) = server_sock.recv_from(&mut buf).await.unwrap();
@@ -1696,7 +1696,7 @@ mod tests {
         assert_eq!(&got, payload);
         assert_eq!(got_dest, dest);
 
-        // 服务端 → 客户端（响应头含客户端 sessionId 回显）。
+        // server -> client (response header carries the client sessionId echo).
         let reply = b"pong from server";
         let packet = core.build_response(reply, &dest);
         server_sock.send_to(&packet, from).await.unwrap();
@@ -1705,13 +1705,13 @@ mod tests {
         assert_eq!(&rbuf[..rn], reply);
         assert_eq!(rdest, dest);
 
-        // 同会话第二个包正常。
+        // second packet in the same session works normally.
         relay.write_packet(b"second", &dest).await.unwrap();
         let (n, _) = server_sock.recv_from(&mut buf).await.unwrap();
         let req = parse_udp_request(&svc, &buf[..n]).unwrap();
         core.accept(req).unwrap();
 
-        // 重放第一个包 → 回放拒绝。
+        // replay the first packet -> replay rejected.
         let req = parse_udp_request(&svc, &first_packet).unwrap();
         let err = core.accept(req).expect_err("accept should fail");
         assert!(err.to_string().contains("packet id not unique"), "{err}");
@@ -1727,7 +1727,7 @@ mod tests {
         udp_loopback("2022-blake3-chacha20-poly1305").await;
     }
 
-    /// 多用户 UDP：每个用户的 PSK 都能解析各自的包，未知 PSK 拒绝。
+    /// multi-user UDP: each user's PSK parses their own packets, unknown PSK rejected.
     #[tokio::test]
     async fn udp_multi_user_requests() {
         let kind = MethodKind::Aes256Gcm;
@@ -1752,7 +1752,7 @@ mod tests {
                 0,
             );
             let req = parse_udp_request(&svc, &packet).unwrap();
-            assert_eq!(req.psk, psk_bytes, "须识别为发起用户的 PSK");
+            assert_eq!(req.psk, psk_bytes, "must identify the initiating user's PSK");
             let mut core =
                 UdpSessionCore::new(svc.kind, req.psk.clone(), req.session_id);
             let (payload, got_dest) = core.accept(req).unwrap();
@@ -1760,7 +1760,7 @@ mod tests {
             assert_eq!(payload, format!("packet from user {i}").as_bytes());
         }
 
-        // 未知 PSK → 拒绝。
+        // unknown PSK -> rejected.
         let packet = build_udp_request_aes(
             kind,
             &[0x99u8; 32],
@@ -1783,7 +1783,7 @@ mod tests {
         let dest = Destination::new(Address::Domain("dns.google".to_string()), 53);
 
         let mut core = UdpSessionCore::new(kind, psk_bytes.to_vec(), 100);
-        // 会话 100, packetId 0。
+        // session 100, packetId 0.
         let req = UdpRequest {
             session_id: 100,
             packet_id: 0,
@@ -1791,7 +1791,7 @@ mod tests {
             psk: psk_bytes.to_vec(),
         };
         core.accept(req).unwrap();
-        // 会话 100, packetId 1。
+        // session 100, packetId 1.
         let req = UdpRequest {
             session_id: 100,
             packet_id: 1,
@@ -1800,7 +1800,7 @@ mod tests {
         };
         core.accept(req).unwrap();
 
-        // 轮换到会话 200（新窗口）。
+        // rotate to session 200 (new window).
         let req = UdpRequest {
             session_id: 200,
             packet_id: 0,
@@ -1811,7 +1811,7 @@ mod tests {
         assert_eq!(core.session_id, 200);
         assert_eq!(core.last_session_id, 100);
 
-        // 会话 100 的包仍按其旧窗口校验（重放被拒）。
+        // a packet from session 100 is still validated against its old window (replay rejected).
         let req = UdpRequest {
             session_id: 100,
             packet_id: 0,
@@ -1821,7 +1821,7 @@ mod tests {
         let err = core.accept(req).expect_err("accept should fail");
         assert!(err.to_string().contains("packet id not unique"), "{err}");
 
-        // 会话 100 的新 packetId 可用（旧窗口）。
+        // a new packetId from session 100 works (old window).
         let req = UdpRequest {
             session_id: 100,
             packet_id: 2,
@@ -1839,30 +1839,30 @@ mod tests {
         assert_eq!(payload, b"payload");
         assert_eq!(parsed, dest);
 
-        // 带 padding。
+        // with padding.
         let mut padded = udp_body_for(&dest, b"p");
         padded[9..11].copy_from_slice(&24u16.to_be_bytes());
         padded.splice(11..11, vec![0u8; 24]);
         let (payload, _) = parse_udp_body(&padded).unwrap();
         assert_eq!(payload, b"p");
 
-        // 坏 header type。
+        // bad header type.
         let mut bad = udp_body_for(&dest, b"x");
         bad[0] = HEADER_TYPE_SERVER;
         assert!(parse_udp_body(&bad).is_err());
 
-        // 坏时间戳。
+        // bad timestamp.
         let mut bad = udp_body_for(&dest, b"x");
         let old = (now_secs() - 3600).to_be_bytes();
         bad[1..9].copy_from_slice(&old);
         assert!(parse_udp_body(&bad).is_err());
 
-        // padding 越界。
+        // padding out of bounds.
         let mut bad = udp_body_for(&dest, b"x");
         bad[9..11].copy_from_slice(&900u16.to_be_bytes());
         assert!(parse_udp_body(&bad).is_err());
 
-        // 体长不足。
+        // body too short.
         assert!(parse_udp_body(&[0u8; 5]).is_err());
     }
 
@@ -1887,10 +1887,10 @@ mod tests {
         assert!(err.to_string().contains("packet too short"), "{err}");
     }
 
-    // ── 多段 password（outbound 同构）─────────────────────────────────────
+    // ── multi-segment password (same shape as outbound) ───────────────────────
 
-    /// 服务端用户条目与客户端 password 同为 "iPSK:用户PSK"：真实 outbound
-    /// 生成 EIH 链，服务端校验链并用末段派生会话密钥，双向通。
+    /// The server user entry and the client password are both "iPSK:userPSK": a real outbound
+    /// generates the EIH chain, the server validates the chain and derives the session key from the last
     #[tokio::test]
     async fn tcp_loopback_multi_segment_password() {
         let ipsk = psk_of_len(32, 0x11);
@@ -1899,7 +1899,7 @@ mod tests {
         tcp_loopback_with("2022-blake3-aes-256-gcm", &password, &password).await;
     }
 
-    /// 多段 password 的 UDP 双向往返（EIH 块 + 末段会话密钥）。
+    /// UDP bidirectional round trip with a multi-segment password (EIH block + last-segment session key).
     #[tokio::test]
     async fn udp_loopback_multi_segment_password() {
         let ipsk = psk_of_len(32, 0x11);
@@ -1908,7 +1908,7 @@ mod tests {
         udp_loopback_with("2022-blake3-aes-256-gcm", &password, &password).await;
     }
 
-    /// 三段 password（iPSK:u1:u2，两条 EIH + 末段会话密钥）。
+    /// three-segment password (iPSK:u1:u2, two EIH + last-segment session key).
     #[tokio::test]
     async fn tcp_loopback_three_segment_password() {
         let password = format!(
@@ -1920,13 +1920,13 @@ mod tests {
         tcp_loopback_with("2022-blake3-aes-256-gcm", &password, &password).await;
     }
 
-    /// iPSK 不匹配的多段客户端被拒绝（EIH 链校验失败 → no user key matches）。
+    /// a multi-segment client with a mismatched iPSK is rejected (EIH chain validation fails -> no user key matches).
     #[tokio::test]
     async fn tcp_rejects_wrong_identity_psk() {
         let user_psk = psk_of_len(32, 0x22);
         let server_password = format!("{}:{}", psk_of_len(32, 0x11), user_psk);
         let client_password =
-            format!("{}:{}", psk_of_len(32, 0x99), user_psk); // iPSK 不同
+            format!("{}:{}", psk_of_len(32, 0x99), user_psk); // different iPSK
         let svc =
             SsService::from_parts("2022-blake3-aes-256-gcm", &[server_password])
                 .unwrap();
@@ -1948,11 +1948,11 @@ mod tests {
             .err()
             .expect("accept should fail");
         assert!(err.to_string().contains("no user key matches"), "{err}");
-        // 客户端读响应失败（服务端已断开）。
+        // client fails to read the response (server has disconnected).
         assert!(client_task.await.unwrap().is_err());
     }
 
-    // ── 常量一致性 ─────────────────────────────────────────────────────────
+    // ── constant consistency ───────────────────────────────────────────────────
 
     #[test]
     fn constants_match_sing() {

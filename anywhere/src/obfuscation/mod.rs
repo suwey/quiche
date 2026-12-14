@@ -1,6 +1,6 @@
-//! 混淆层接口
+//! Obfuscation layer interface
 //!
-//! 混淆层不修改数据内容，只修改数据的外在特征（大小、时序、头部）
+//! The obfuscation layer does not change data content, only its external
 
 use async_trait::async_trait;
 use std::io;
@@ -12,68 +12,68 @@ pub mod padding;
 pub mod range;
 pub mod vision;
 
-/// 混淆层接口
+/// Obfuscation layer interface
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
 pub trait ObfuscationLayer: Send {
-    /// 在上行数据发送前调用
+    /// Called before uplink data is sent
     async fn pre_send(
         &mut self, data: &[u8], ctx: &ObfContext<'_>,
     ) -> io::Result<Vec<u8>>;
-    /// 在下行数据接收后调用
+    /// Called after downlink data is received
     async fn post_recv(
         &mut self, data: &[u8], ctx: &ObfContext<'_>,
     ) -> io::Result<Vec<u8>>;
-    /// 此混淆层是否需要 HTTP 请求上下文
+    /// Whether this obfuscation layer needs HTTP request context
     fn needs_http_ctx(&self) -> bool {
         false
     }
     fn name(&self) -> &'static str;
 }
 
-/// 混淆上下文：传递跨层信息
+/// Obfuscation context: carries cross-layer information
 pub struct ObfContext<'a> {
-    /// 当前 HTTP 请求的 URL（XPadding 用）
+    /// URL of the current HTTP request (used by XPadding)
     pub request_url: Option<&'a str>,
-    /// 当前是首包还是后续包
+    /// Whether the current packet is the first or a subsequent one
     pub is_first: bool,
-    /// 当前包序号（packet-up 模式）
+    /// Current packet sequence number (packet-up mode)
     pub seq: Option<u64>,
-    /// HTTP 响应头（下行 padding 校验用）
+    /// HTTP response headers (for downlink padding validation)
     pub response_headers: Option<&'a http::HeaderMap>,
 }
 
-/// 混淆链：按顺序串联多个混淆层。
+/// Obfuscation chain: chains multiple obfuscation layers in order.
 ///
-/// `pre_send` 按添加顺序正向执行，`post_recv` 按相反顺序执行，
-/// 保证数据经过对称的混淆/解混淆处理。
+/// `pre_send` runs forward in insertion order, `post_recv` runs in reverse,
+/// ensuring data goes through symmetric obfuscation/de-obfuscation.
 pub struct ObfuscationChain {
     layers: Vec<Box<dyn ObfuscationLayer>>,
 }
 
 impl ObfuscationChain {
-    /// 创建空的混淆链。
+    /// Create an empty obfuscation chain.
     pub fn new() -> Self {
         Self { layers: Vec::new() }
     }
 
-    /// 追加一个混淆层，返回 `self` 以支持链式调用。
+    /// Append an obfuscation layer, returning `self` for chaining.
     pub fn with_layer(mut self, layer: Box<dyn ObfuscationLayer>) -> Self {
         self.layers.push(layer);
         self
     }
 
-    /// 是否没有任何混淆层。
+    /// Whether there are no obfuscation layers.
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
 
-    /// 混淆层数量。
+    /// Number of obfuscation layers.
     pub fn len(&self) -> usize {
         self.layers.len()
     }
 
-    /// 上行发送前：按添加顺序正向依次执行各层的 `pre_send`。
+    /// Before uplink send: run each layer's `pre_send` in insertion order.
     pub async fn pre_send(
         &mut self, data: &[u8], ctx: &ObfContext<'_>,
     ) -> io::Result<Vec<u8>> {
@@ -84,7 +84,7 @@ impl ObfuscationChain {
         Ok(buf)
     }
 
-    /// 下行接收后：按添加顺序逆序依次执行各层的 `post_recv`。
+    /// After downlink receive: run each layer's `post_recv` in reverse order.
     pub async fn post_recv(
         &mut self, data: &[u8], ctx: &ObfContext<'_>,
     ) -> io::Result<Vec<u8>> {
@@ -106,7 +106,7 @@ impl Default for ObfuscationChain {
 mod chain_tests {
     use super::*;
 
-    /// 记录调用顺序的测试混淆层
+    /// Test obfuscation layer that records call order
     struct OrderLayer {
         name: &'static str,
         calls: Arc<Mutex<Vec<String>>>,
@@ -127,7 +127,7 @@ mod chain_tests {
                 .lock()
                 .unwrap()
                 .push(format!("pre_send:{}", self.name));
-            // 前缀数据以标识经过的层
+            // prefix data to identify the layer it passed through
             let mut out = format!("[{}]", self.name).into_bytes();
             out.extend_from_slice(data);
             Ok(out)
@@ -140,7 +140,7 @@ mod chain_tests {
                 .lock()
                 .unwrap()
                 .push(format!("post_recv:{}", self.name));
-            // 移除前缀以还原数据
+            // remove the prefix to restore the data
             let prefix = format!("[{}]", self.name).into_bytes();
             if data.starts_with(&prefix) {
                 Ok(data[prefix.len()..].to_vec())
@@ -209,7 +209,7 @@ mod chain_tests {
 
         let ctx = make_ctx();
         let sent = chain.pre_send(b"data", &ctx).await.unwrap();
-        // L1 先执行 → [L1]data，L2 → [L2][L1]data，L3 → [L3][L2][L1]data
+        // L1 first -> [L1]data, L2 -> [L2][L1]data, L3 -> [L3][L2][L1]data
         assert_eq!(sent, b"[L3][L2][L1]data");
 
         let recorded = calls.lock().unwrap().clone();
@@ -225,7 +225,7 @@ mod chain_tests {
             .with_layer(Box::new(OrderLayer::new("L3", calls.clone())));
 
         let ctx = make_ctx();
-        // 模拟 pre_send 后的数据: [L3][L2][L1]data
+        // simulated data after pre_send: [L3][L2][L1]data
         let sent = b"[L3][L2][L1]data";
         let recv = chain.post_recv(sent, &ctx).await.unwrap();
         assert_eq!(recv, b"data");

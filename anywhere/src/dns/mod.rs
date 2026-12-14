@@ -281,7 +281,7 @@ fn strategy_suppresses_aaaa(strategy: DomainStrategy, qtype: u16) -> bool {
 /// empty NOERROR — a fake v6 would send clients after a destination the
 /// tunnel cannot carry, while the empty answer makes Happy Eyeballs fall
 /// back to the A answer immediately (sing-box/clash convention,
-/// docs/ipv6.md 现状一览). Pure so tests can pin the wire shapes.
+/// see the overview in docs/ipv6.md). Pure so tests can pin the wire shapes.
 fn fakeip_aaaa_response(
     query: &[u8], pair: FakeIpPair, v6_plane: bool,
 ) -> Option<Vec<u8>> {

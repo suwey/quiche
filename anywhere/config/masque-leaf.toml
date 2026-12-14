@@ -1,28 +1,28 @@
-# anywhere MASQUE leaf（RFC 9298 CONNECT-UDP）示例配置。
-# 协议走读见 docs/masque.md；UoT（既有 UDP 隧道）对照见 docs/anytls/uot.md。
+# anywhere MASQUE leaf (RFC 9298 CONNECT-UDP) example configuration.
+# Protocol walkthrough: docs/masque.md; comparison with the existing UDP tunnel (UoT): docs/anytls/uot.md.
 #
-# MASQUE = UDP 也骑标准化的 HTTP/3 extended CONNECT（:protocol: connect-udp）
-# + RFC 9297 capsule 封装：对中间观察者与普通 H3 请求无异（可被 CDN 前置），
-# 且对任何第三方 RFC 9298 服务器通用。自托管场景服务器端就是一个 quic
-# inbound（udp = true）——两侧对齐的字段见下方注释段；TCP 仍走普通 H3
-# CONNECT，同一 QUIC 连接复用。
+# MASQUE = UDP rides a standardized HTTP/3 extended CONNECT (:protocol: connect-udp)
+# + RFC 9297 capsule framing: indistinguishable from an ordinary H3 request to an observer
+# (can be fronted by a CDN), and interoperable with any third-party RFC 9298 server. In
+# self-hosted setups the server side is simply an anywhere quic inbound (udp = true) —
+# the fields that must line up on both sides are noted below; TCP still uses ordinary H3
 
 [dns]
 # fakeip = "198.18.0.0/15"
-# 透明代理（TUN）才需要 fake-ip；socks 场景注释掉即可。
+# fake-ip is only needed for transparent proxying (TUN); comment it out for socks usage.
 
 [[inbounds]]
 type = "socks5"
 listen = "127.0.0.1:1080"
 
-# 回退出站：MASQUE 服务器不可达时的直连兜底（无占位值，开箱即用）。
+# fallback outbound: direct escape hatch when the MASQUE server is unreachable (real values, works out of the box).
 [[outbounds]]
 type = "direct"
 tag = "direct"
 
-# MASQUE 出站：自托管——服务器端是 anywhere 的 quic inbound。下面整段
-# （[[users]] + [[inbounds]]）放到运行 anywhere 服务的机器上，两侧的
-# password 必须是同一条：
+# MASQUE outbound: self-hosted — the server is an anywhere quic inbound. Put the whole block
+# below ([[users]] + [[inbounds]]) on the machine running the anywhere service; the password
+# must be identical on both sides:
 # ------------------------------------------------------------------
 # [[users]]
 # name = "leaf"
@@ -33,38 +33,38 @@ tag = "direct"
 # listen = "[::]:4433"
 # cert = "cert.pem"
 # key = "key.pem"
-# udp = true                # 缺省 false；true 才接受 CONNECT-UDP，
-#                           # false 时一律 400 拒绝
+# udp = true                # default false; only true accepts CONNECT-UDP,
+#                           # false rejects everything with 400
 # ------------------------------------------------------------------
-# 自签证书一行生成（叶子端配 certificate 信任它，或临时 insecure = true）：
+# one-liner self-signed cert (leaf trusts it via certificate, or temporarily insecure = true):
 #   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 #     -keyout key.pem -out cert.pem -days 3650 -nodes -subj "/CN=anywhere-masque"
 [[outbounds]]
 type = "masque"
 tag = "masque"
-server = "203.0.113.10:4433"   # 占位：quic inbound 的 listen 地址
-# 服务器端 [[users]] 里某一条 password（anywhere-auth）。第三方 MASQUE
-# 服务器不认识这个头——省略 password 即可（见下方注释变体）。
+server = "203.0.113.10:4433"   # placeholder: quic inbound listen address
+# a password entry from the server [[users]] (anywhere-auth). A third-party MASQUE
+# server does not recognize that header — just omit password (see commented variant below).
 password = "change-me-masque-password"
-# CONNECT-UDP :path 模板。缺省值 = 下一行注释里的字面量（即 RFC 9298 的
-# 示例形状；anywhere 服务器端只解析这个形状）。自定义模板只用于第三方
-# 服务器，缺 {target_host}/{target_port} 任一占位符 =
-# masque_udp_path_template_invalid 校验错误。
+# CONNECT-UDP :path template. Default = the literal in the next comment (the RFC 9298
+# example shape; the anywhere server only parses that shape). Custom templates are only for
+# third-party servers; missing either {target_host}/{target_port} placeholder =
+# masque_udp_path_template_invalid validation error.
 # udp_path_template = "/.well-known/masque/udp/{target_host}/{target_port}/"
 
-# —— QUIC 握手 TLS 旋钮（与 quic 出站同构）——
-# 自签服务器证书：推荐配 certificate 信任锚（内联 PEM 或路径），或固定
-# 叶子证书指纹；临时将就可 insecure = true（证书校验整体关闭）。
+# --- QUIC handshake TLS knobs (same shape as the quic outbound) ---
+# self-signed server cert: prefer a certificate trust anchor (inline PEM or path), or pin the
+# leaf fingerprint; as a stopgap use insecure = true (disables all cert validation).
 # certificate = "/path/to/masque-cert.pem"
 # certificate_pin = "<sha256-hex>"   # openssl x509 -fingerprint -sha256
 # insecure = true
-# 继承的出站级默认：fp 缺省 true（chrome TLS 指纹）；ech 缺省 false；
-# insecure 缺省 false；tls_fragment 缺省 true（QUIC over UDP 不走 TCP
-# 分片，对本出站无实际作用）。
+# inherited outbound-level defaults: fp defaults true (chrome TLS fingerprint); ech defaults false;
+# insecure defaults false; tls_fragment defaults true (QUIC over UDP does not go through TCP
+# fragmentation, so it has no practical effect for this outbound).
 
-# 第三方 RFC 9298 服务器变体（WARP 除外——注册 token 自动化未实现，见
-# docs/masque.md 部署节）：对方不认识 anywhere-auth，省略 password；证书
-# 按对方的来——通常配 sni 对齐其域名 + certificate_pin 固定其叶子证书。
+# third-party RFC 9298 server variant (except WARP — registration token automation is not
+# implemented, see the deployment section of docs/masque.md): they do not know anywhere-auth,
+# so omit password; follow their cert setup — typically sni aligned to their domain plus
 # [[outbounds]]
 # type = "masque"
 # tag = "third-party"
@@ -73,10 +73,10 @@ password = "change-me-masque-password"
 # certificate_pin = "<sha256-hex-of-their-leaf-cert>"
 
 [[rules]]
-# LAN/私有网段直连（在家里连 NAS 等）。
+# LAN/private subnet direct (connecting to a NAS at home, etc.).
 geo_url = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs"
 outbound = "direct"
 
-# 默认走 MASQUE：TCP = H3 CONNECT、UDP = CONNECT-UDP capsule 会话。
+# MASQUE by default: TCP = H3 CONNECT, UDP = CONNECT-UDP capsule session.
 [[rules]]
 outbound = "masque"

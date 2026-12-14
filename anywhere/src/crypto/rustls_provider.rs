@@ -1,26 +1,26 @@
-//! rustls 的 CryptoProvider 选择（进程级唯一入口）。
+//! Selection of the rustls CryptoProvider (the single process-wide entry point).
 //!
-//! 统一走 aws-lc-rs：它是 rustls 0.23 的默认后端，自 0.23.48 起**无条件**
-//! 把 `X25519MLKEM768` 放在客户端密钥交换首位（不再依赖
-//! `prefer-post-quantum` feature），因此 rustls 承载的 DoH、订阅拉取、
-//! broker ticket、xhttp 链路能真正协商出抗量子组 —— boring 与 quiche 两条
-//! 栈的 PQ 能力之外，rustls 链路不再是非 PQ 短板。详见
-//! `docs/pq-tls-audit.md`。
+//! Everything goes through aws-lc-rs: it is the default backend for rustls 0.23, and since 0.23.48 it
+//! **unconditionally** puts `X25519MLKEM768` first in the client key exchange (no longer depending on
+//! the `prefer-post-quantum` feature), so DoH, subscription pulls, broker tickets and xhttp links
+//! carried by rustls can genuinely negotiate a post-quantum group — beyond the PQ capabilities of the
+//! boring and quiche stacks, the rustls chain is no longer the non-PQ weak link. See
+//! `docs/pq-tls-audit.md`.
 //!
-//! 为什么不是 ring：rustls 0.23.48 已弃用其 provider，原因是 ring 没有
-//! ML-KEM —— 与本项目的 pq_tls 目标直接冲突。
-//! 为什么不是 rustls-pure：纯 Rust、无 cmake，但 TLS 1.3-only 且只能验证
-//! ECDSA/Ed25519 证书（RSA 证书服务器直接握手失败），实验分支结论见
-//! `docs/pq-tls-audit.md` §7.1。
+//! Why not ring: rustls 0.23.48 deprecated its provider because ring has no
+//! ML-KEM — a direct conflict with this project's pq_tls goal.
+//! Why not rustls-pure: pure Rust and no cmake, but TLS 1.3-only and it can only verify
+//! ECDSA/Ed25519 certs (a server with an RSA cert fails the handshake outright); see the experimental
+//! branch conclusions in `docs/pq-tls-audit.md` §7.1.
 
 use std::sync::Arc;
 
 use tokio_rustls::rustls::crypto::CryptoProvider;
 
-/// rustls 链路统一的 CryptoProvider（aws-lc-rs，PQ-first）。
+/// Unified CryptoProvider for the rustls chain (aws-lc-rs, PQ-first).
 ///
-/// 六个调用点（certpin / doh / http_client / geo / xhttp h2 / wssfront）
-/// 共用此处：provider 只在这一处决定，不会出现某条链路漏配后端的情况。
+/// Six call sites (certpin / doh / http_client / geo / xhttp h2 / wssfront)
+/// share this one: the provider is decided here only, so no chain can miss the backend configuration.
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
 }

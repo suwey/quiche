@@ -3,10 +3,10 @@
 
 //! End-to-end loopback test: shadowsocks (2022) outbound → inbound → echo.
 //!
-//! Boots a real [`ShadowsocksInbound`] (TCP 握手 + UDP 会话分发) and drives it
+//! Boots a real [`ShadowsocksInbound`] (TCP handshake + UDP session dispatch) and drives it
 //! with a real [`ShadowsocksOutboundClient`], covering all three 2022 methods,
-//! the early-data split, top-level `[[users]]` credential sharing (含非 PSK
-//! 密码跳过与逐 PSK 多用户识别) and wrong-PSK rejection.
+//! the early-data split, top-level `[[users]]` credential sharing (including non-PSK
+//! password skipping and per-PSK multi-user identification) and wrong-PSK rejection.
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -120,8 +120,8 @@ async fn run_relay_loop(mut inbound: ShadowsocksInbound) {
                         let _ = packet.close().await;
                         return;
                     };
-                    // 不 connect：UdpRelay 走 send_to（已连接 socket 上
-                    // send_to 会报 EISCONN）。
+                    // do not connect: UdpRelay uses send_to (on a connected socket
+                    // send_to returns EISCONN).
                     let _ = &initial_destination;
                     let mut up = UdpRelay::new(sock);
                     bidirectional_packet_relay(
@@ -149,9 +149,9 @@ async fn wait_listening(port: u16) {
     panic!("listener on {port} never came up");
 }
 
-/// Boot an SS2022 inbound + outbound pair. 用户凭据走顶层 `[[users]]`
-/// （`users_toml` 为其原始 TOML 片段，可含非 PSK 密码）；`client_password`
-/// 是 outbound 侧使用的单个 PSK。
+/// Boot an SS2022 inbound + outbound pair. User credentials use the top-level `[[users]]`
+/// (`users_toml` is its raw TOML fragment, which may contain non-PSK passwords); `client_password`
+/// is the single PSK used by the outbound side.
 async fn setup(
     method: &str, users_toml: &str, client_password: &str,
 ) -> ShadowsocksOutboundClient {
@@ -221,7 +221,7 @@ async fn tcp_roundtrip_all_methods() {
                 "[[users]]\nname = \"alice\"\npassword = \"{psk}\"\n"
             );
             let client = setup(method, &users_toml, &psk).await;
-            // 64B：单块；40KB：超过请求缓冲 → early data + 数据分块。
+            // 64B: single chunk; 40KB: exceeds the request buffer -> early data + data chunks.
             for size in [64usize, 40 * 1024] {
                 let mut relay = client.dial(&dest).await.expect("dial");
                 let payload: Vec<u8> =
@@ -250,7 +250,7 @@ async fn udp_roundtrip() {
             );
             let client = setup(method, &users_toml, &psk).await;
 
-            // UDP dispatcher 异步绑定，重试 dial_udp。
+            // UDP dispatcher binds asynchronously; retry dial_udp.
             let mut relay = None;
             for _ in 0..50 {
                 match client.dial_udp(&dest).await {
@@ -281,8 +281,8 @@ async fn udp_roundtrip() {
     guard.await.expect("udp_roundtrip timed out");
 }
 
-/// 与 outbound 同构的多段 password：用户条目 "iPSK:用户PSK"，客户端
-/// password 填同样的串（EIH 链识别 + 末段会话密钥）。
+/// Multi-segment password with the same shape as the outbound: user entry "iPSK:userPSK", client
+/// password fills in the same string (EIH-chain identification + last-segment session key).
 #[tokio::test(flavor = "multi_thread")]
 async fn multi_segment_password_works() {
     let guard = tokio::time::timeout(Duration::from_secs(60), async {
@@ -302,7 +302,7 @@ async fn multi_segment_password_works() {
         let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
         tcp_roundtrip(relay.as_mut(), payload).await;
 
-        // UDP 同样按末段 PSK 会话往返。
+        // UDP also round-trips using the last PSK segment.
         let udp_port = spawn_udp_echo_server().await;
         let udp_dest =
             Destination::from_str(&format!("127.0.0.1:{udp_port}")).unwrap();
@@ -330,7 +330,7 @@ async fn multi_segment_password_works() {
     guard.await.expect("multi_segment_password_works timed out");
 }
 
-/// 与其他 inbound 共用顶层 users：非 PSK 密码被跳过，PSK 用户不受影响。
+/// Shares the top-level users with other inbounds: non-PSK passwords are skipped, PSK users are unaffected.
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_users_skip_non_psk_passwords() {
     let guard = tokio::time::timeout(Duration::from_secs(60), async {
@@ -353,7 +353,7 @@ async fn mixed_users_skip_non_psk_passwords() {
     guard.await.expect("mixed_users_skip_non_psk_passwords timed out");
 }
 
-/// 错误 PSK：客户端握手写出后，服务端拒绝并关闭，客户端首读失败。
+/// Wrong PSK: after the client writes the handshake, the server rejects and closes, and the client's first read fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_psk_rejected() {
     let guard = tokio::time::timeout(Duration::from_secs(60), async {
@@ -380,7 +380,7 @@ async fn wrong_psk_rejected() {
     guard.await.expect("wrong_psk_rejected timed out");
 }
 
-/// 顶层 users 里一个可用 PSK 都没有 → inbound 不启动。
+/// No usable PSK at all in the top-level users -> the inbound does not start.
 #[tokio::test]
 async fn no_valid_psk_inbound_not_started() {
     let config: Config = toml::from_str(

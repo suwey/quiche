@@ -1,27 +1,33 @@
-# 自环测试用服务端 inbound 池 —— 与 outbounds.toml（客户端节点池）对偶。
+# Server-side inbound pool for the self-loopback test — the counterpart of
+# outbounds.toml (the client node pool).
 #
-# harness 依次取一个块替换 server.toml 里的 ##test inbound## 占位符启动
-# 服务端，并自动生成配对的 client outbound（tag = "self:<type>"）替换
-# config.toml 的 ##test node##，逐协议跑 G/Y/X 探测。
+# The harness takes one block at a time, replaces the ##test inbound##
+# placeholder in server.toml to start the server, and auto-generates a paired
+# client outbound (tag = "self:<type>") to replace config.toml's ##test node##,
+# then runs G/Y/X probes protocol by protocol.
 #
-# 装配时 harness 改写/注入：
-#   - server.toml 的 [[users]] password → 每轮随机 UUID（两侧同值）
-#   - reality private_key → 每轮 openssl 现生成 x25519，
-#     client 侧 public_key 自动配对注入
-#   - cert.pem / key.pem → 每轮现生成自签证书推到部署目录，
-#     client 侧 insecure = true（sni = localhost）
-# listen 端口即真相（全部 127.0.0.1 高位，避开常用端口）。
-# 不要 socks5/tun —— 自环只测代理协议的 server 侧。
+# What the harness rewrites/injects at assembly time:
+#   - server.toml [[users]] password -> a random UUID each round (same on both
+#     sides)
+#   - reality private_key -> x25519 generated on the fly with openssl each
+#     round, with the matching public_key injected on the client side
+#   - cert.pem / key.pem -> a freshly generated self-signed cert pushed to the
+#     deploy dir each round, with insecure = true on the client (sni = localhost)
+# The listen port is the source of truth (all high 127.0.0.1 ports, avoiding
+# well-known ports).
+# No socks5/tun here — the self-loop only tests the server side of proxy
+# protocols.
 
-# --- anytls：TLS + users 认证 ---
+# --- anytls: TLS + users authentication ---
 [[inbounds]]
 type = "anytls"
 listen = "127.0.0.1:21001"
 cert = "cert.pem"
 key = "key.pem"
 
-# --- vless：裸 TCP + TLS（无 transport）---
-# ws 变体（与 outbounds.toml 里 vl 节点对齐）可整段换成：
+# --- vless: raw TCP + TLS (no transport) ---
+# The ws variant (aligned with the vl node in outbounds.toml) can replace this
+# whole block with:
 #   [inbounds.transport] type = "ws" + [inbounds.transport.ws] path = "/ws"
 [[inbounds]]
 type = "vless"
@@ -29,7 +35,7 @@ listen = "127.0.0.1:21002"
 cert = "cert.pem"
 key = "key.pem"
 
-# --- mless：VLESS over 复用 ws + per-frame XOR 混淆 ---
+# --- mless: VLESS over multiplexed ws + per-frame XOR obfuscation ---
 [[inbounds]]
 type = "mless"
 listen = "127.0.0.1:21003"
@@ -42,9 +48,12 @@ type = "ws"
 [inbounds.transport.ws]
 path = "/ws"
 
-# --- vless + reality：裸 TCP（reality 与 cert/key、transport 互斥）---
-# 未认证连接透明转发到 dest 伪装站；client 必须 flow = "xtls-rprx-vision"，
-# sni 必须命中 server_names 之一，public_key 与 private_key 配对（装配时注入）。
+# --- vless + reality: raw TCP (reality is mutually exclusive with cert/key
+# and transport) ---
+# Unauthenticated connections are transparently forwarded to the dest decoy
+# site; the client must use flow = "xtls-rprx-vision", sni must match one of
+# server_names, and public_key must pair with private_key (injected at
+# assembly time).
 [[inbounds]]
 type = "vless"
 listen = "127.0.0.1:21004"
@@ -52,19 +61,22 @@ listen = "127.0.0.1:21004"
 [inbounds.reality]
 dest = "www.example.com:443"
 server_names = ["www.example.com"]
-# 占位：装配时改写为每轮 openssl 生成的 x25519 私钥（base64url）
+# Placeholder: replaced at assembly with an openssl-generated x25519 private
+# key (base64url) each round
 private_key = ""
 short_ids = ["0123abcd"]
 max_time_diff_ms = 60000
 
-# --- shadowsocks 2022：无 TLS 证书（自带 AEAD）；密码走顶部 [[users]]，
-# 装配时生成 "iPSK:用户PSK" 复合值（两侧同值，与 outbound password 写法一致）
+# --- shadowsocks 2022: no TLS cert (built-in AEAD); password uses the top
+# [[users]] entry, and at assembly an "iPSK:userPSK" composite is generated
+# (same value on both sides, same spelling as the outbound password)
 [[inbounds]]
 type = "shadowsocks"
 listen = "127.0.0.1:21005"
 method = "2022-blake3-aes-128-gcm"
 
-# --- quic：UDP 传输，inbound 已实现，client outbound 字段待对齐 ---
+# --- quic: UDP transport, inbound implemented, client outbound fields still
+# need to be aligned ---
 # [[inbounds]]
 # type = "quic"
 # listen = "127.0.0.1:21006"

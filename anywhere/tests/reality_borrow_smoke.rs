@@ -2,8 +2,8 @@
 // Copyright © The anywhere project contributors.
 
 //! Network smoke test: REALITY ServerHello borrowing against a real target
-//! site (cloudflare.com:8443 — 本机网络在 443 端口上有拒绝 TLS 1.3 的中间盒,
-//! 8443 不受影响). Requires outbound network access; not part of the
+//! site (cloudflare.com:8443 — the local network has a middlebox on port 443 that rejects TLS 1.3,
+//! port 8443 is unaffected). Requires outbound network access; not part of the
 //! default offline suite.
 
 use std::str::FromStr;
@@ -114,7 +114,7 @@ short_id = ""
             .await
             .expect("reality outbound");
 
-        // 回环：client → reality 隧道 → 本地 echo。
+        // loopback: client -> reality tunnel -> local echo.
         let dest =
             Destination::from_str(&format!("127.0.0.1:{echo_port}")).unwrap();
         let mut relay = client.dial(&dest).await.expect("dial");

@@ -1,12 +1,12 @@
-# VLESS 服务端最简配置（ws 传输模式）。
+# Minimal VLESS server configuration (ws transport).
 #
-# 客户端侧参考 vless-client.toml，对应的 outbound 写法：
+# For the client side see vless-client.toml; the matching outbound:
 #   [[outbounds]]
 #   type = "vless"
-#   server = "<本机地址>:8443"
-#   password = "b831381d-6324-4d53-ad4f-8cda48b30811"   # password 即 VLESS UUID
-#   sni = "localhost"        # 域名证书填证书域名，IP + insecure = true 可省
-#   insecure = true          # 自签证书时需要
+#   server = "<local address>:8443"
+#   password = "b831381d-6324-4d53-ad4f-8cda48b30811"   # password is the VLESS UUID
+#   sni = "localhost"        # for a domain cert use its domain; IP + insecure = true can omit
+#   insecure = true          # needed with a self-signed cert
 #   [outbounds.transport]
 #   type = "ws"
 #   [outbounds.transport.ws]
@@ -14,7 +14,7 @@
 
 [[users]]
 name = "alice"
-# password 直接作为 VLESS UUID（与 outbound 的解析一致）。
+# password is used directly as the VLESS UUID (same parsing as the outbound).
 password = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 [[inbounds]]
@@ -28,12 +28,12 @@ type = "ws"
 
 [inbounds.transport.ws]
 path = "/ws"
-# 可选：校验客户端请求的 Host 头（与 outbound 的 Host/SNI 一致）；
-# 不配置则接受任意 Host（CDN 回源改写 Host 的场景）。
+# Optional: validate the client's Host header (matching the outbound Host/SNI);
+# when unset, any Host is accepted (CDN origin pulls may rewrite Host).
 # headers = { Host = "localhost" }
 
-# --- 明文 ws 变体（CDN 已终止 TLS、回源为 http 时使用）---
-# 用它替换上面的 [[inbounds]] / [inbounds.transport] 段（去掉 cert/key）：
+# --- plaintext ws variant (for when TLS is already terminated at the CDN and origin is http) ---
+# Use it to replace the [[inBounds]] / [inbounds.transport] section above (drop cert/key):
 # [[inbounds]]
 # type = "vless"
 # listen = "0.0.0.0:8080"
@@ -44,7 +44,7 @@ path = "/ws"
 # [inbounds.transport.ws]
 # path = "/ws"
 
-# 不配置 [inbounds.transport] 时为裸 VLESS-over-TCP（仍受 cert/key TLS 保护）。
+# Without [inbounds.transport] it is raw VLESS-over-TCP (still protected by cert/key TLS).
 
 [[outbounds]]
 type = "direct"

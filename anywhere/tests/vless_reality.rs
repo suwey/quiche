@@ -766,18 +766,18 @@ short_id = "{SHORT_ID}"
     guard.await.expect("wrong reality key test timed out");
 }
 
-/// ServerHello 借用（xtls/reality 的"借用目标站点握手"）：dest 是一个真实
-/// 回答 TLS 1.3 ServerHello 的本地站点（marker 套件 AES_256_GCM_SHA384），
-/// 认证成功后 inbound 采用该 ServerHello 的 key-share 组与套件完成与
-/// 客户端的握手（boring 补丁注入），数据照常双向转发。
+/// ServerHello borrowing (xtls/reality's "borrow the target site's handshake"): dest is a local site
+/// that answers with a real TLS 1.3 ServerHello (marker cipher AES_256_GCM_SHA384);
+/// after successful authentication the inbound adopts that ServerHello's key-share group and cipher
+/// to complete the handshake with the client (injected via the boring patch), and data flows both ways as usual.
 #[tokio::test(flavor = "multi_thread")]
 async fn borrowed_server_hello_roundtrip() {
     let _ = env_logger::try_init();
     let guard = tokio::time::timeout(Duration::from_secs(60), async {
         const MARKER_CIPHER: u16 = 0x1302; // AES_256_GCM_SHA384
 
-        // 伪造目标站点：读掉客户端字节，回写带 marker 套件的
-        // ServerHello 记录（TLS 1.3 + x25519 key share）。
+        // fake target site: consume the client bytes, write back a ServerHello record
+        // with the marker cipher (TLS 1.3 + x25519 key share).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap();
@@ -797,13 +797,13 @@ async fn borrowed_server_hello_roundtrip() {
         ext.extend_from_slice(&0x001du16.to_be_bytes());
         ext.extend_from_slice(&32u16.to_be_bytes());
         ext.extend_from_slice(&[9u8; 32]);
-        // supported_versions(1.3)：SH 为单个 selected_version
+        // supported_versions(1.3): SH is a single selected_version
         ext.extend_from_slice(&43u16.to_be_bytes());
         ext.extend_from_slice(&2u16.to_be_bytes());
         ext.extend_from_slice(&[0x03, 0x04]);
         payload.extend_from_slice(&(ext.len() as u16).to_be_bytes());
         payload.extend_from_slice(&ext);
-        // 握手消息 = type(1) + length(3) + payload
+        // handshake message = type(1) + length(3) + payload
         let mut hs = Vec::new();
         hs.push(0x02); // server_hello
         let plen = payload.len();
@@ -826,8 +826,8 @@ async fn borrowed_server_hello_roundtrip() {
                     let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
                         .await;
                     let _ = sock.write_all(&sh_record).await;
-                    // 服务端取到 ServerHello 后即关闭 dest；这里先短暂
-                    // 半开等待读取完成。
+                    // the server closes dest as soon as it has the ServerHello; here we briefly
+                    // keep it half-open waiting for the read to finish.
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 });
             }
@@ -857,7 +857,7 @@ async fn borrowed_server_hello_roundtrip() {
         assert_eq!(received, payload);
         relay.shutdown().await.expect("shutdown");
 
-        // 借用生效：本连接的握手注入了目标站点的套件。
+        // borrowing took effect: this connection's handshake was injected with the target site's cipher.
         assert_eq!(
             anywhere::transport::reality_server::LAST_APPLIED_BORROW.load(
                 std::sync::atomic::Ordering::Relaxed

@@ -1,40 +1,40 @@
-# VLESS + REALITY 服务端配置（Vision flow，仿 xray REALITY 服务器）。
+# VLESS + REALITY server configuration (Vision flow, mimicking an xray REALITY server).
 #
-# REALITY 服务器不需要任何证书文件：每个连接动态签发一次性 Ed25519 证书
-# （签名值 = HMAC-SHA512(AuthKey, 公钥)），未通过认证的连接透明转发到
-# dest 伪装站，探测者看到的是真网站。客户端必须带 flow = "xtls-rprx-vision"。
+# A REALITY server needs no cert files: each connection gets a dynamically issued one-shot Ed25519
+# cert (signature = HMAC-SHA512(AuthKey, public key)); unauthenticated connections are forwarded
+# transparently to the dest decoy site so probes see a real website. The client must set flow = "xtls-rprx-vision".
 #
-# ServerHello 借用（对齐 xtls/reality）：认证通过的连接会把镜像的
-# ClientHello 发给 dest，借用真实站点 ServerHello 的 key-share 组与密码
-# 套件来完成握手——可见握手参数与伪装站一致。dest 必须是支持 TLS 1.3
-# 的站点；不可达/行为异常时自动降级为本地握手，服务不中断（每个连接
-# 会因此多一次到 dest 的拨号，与 xray/utls 相同）。
+# ServerHello borrowing (aligned with xtls/reality): an authenticated connection replays the mirrored
+# ClientHello to dest and borrows the real site's ServerHello key-share group and cipher suite to
+# complete the handshake — the visible handshake parameters match the decoy site. dest must support
+# TLS 1.3; if unreachable or misbehaving it falls back to a local handshake without interrupting
+# service (at the cost of one extra dial to dest per connection, same as xray/utls).
 #
-# 密钥生成（x25519 私钥/公钥对；有 xray 时直接 `xray x25519` 即可，其输出
-# 的 "Private key"/"Public key" 就是下面两个字段要的 base64url 值）。
-# openssl 等价写法：
+# Key generation (x25519 private/public pair; with xray just run `xray x25519` — its output
+# "Private key"/"Public key" are exactly the base64url values needed below).
+# openssl equivalent:
 #   openssl genpkey -algorithm X25519 -out reality.key
 #   openssl pkey -in reality.key -pubout -out reality.pub
 #   PRIVATE_B64=$(openssl pkey -in reality.key -outform DER | tail -c 32 \
-#     | base64 | tr '+/' '-_' | tr -d '=')     # PKCS#8 DER 尾部 32B 即原始私钥
+#     | base64 | tr '+/' '-_' | tr -d '=')     # last 32B of PKCS#8 DER is the raw private key
 #   PUBLIC_B64=$(openssl pkey -pubin -in reality.pub -outform DER | tail -c 32 \
-#     | base64 | tr '+/' '-_' | tr -d '=')     # SPKI DER 尾部 32B 即原始公钥
-# private_key 填 PRIVATE_B64；客户端 publicKey 填 PUBLIC_B64。
-# short_ids 为任意偶数位 hex（每条 ≤ 8 字节），"" 表示全零 id。
+#     | base64 | tr '+/' '-_' | tr -d '=')     # last 32B of SPKI DER is the raw public key
+# put PRIVATE_B64 in private_key and PUBLIC_B64 in the client publicKey.
+# short_ids are any even-length hex (each <= 8 bytes); "" means an all-zero id.
 #
-# --- 客户端对接写法一：anywhere outbound ---
+# --- client side option 1: anywhere outbound ---
 #   [[outbounds]]
 #   type = "vless"
-#   server = "<本机地址>:443"
-#   password = "b831381d-6324-4d53-ad4f-8cda48b30811"   # password 即 VLESS UUID
-#   sni = "www.example.com"        # 必须命中 server_names 之一
-#   flow = "xtls-rprx-vision"      # REALITY 下必须声明 Vision flow
+#   server = "<local address>:443"
+#   password = "b831381d-6324-4d53-ad4f-8cda48b30811"   # password is the VLESS UUID
+#   sni = "www.example.com"        # must match one of server_names
+#   flow = "xtls-rprx-vision"      # Vision flow is mandatory under REALITY
 #   tls_fragment = false
 #   [outbounds.reality]
 #   public_key = "<PUBLIC_B64>"
 #   short_id = "0123abcd"
 #
-# --- 客户端对接写法二：xray 客户端 ---
+# --- client side option 2: xray client ---
 #   "streamSettings": {
 #     "network": "tcp",
 #     "security": "reality",
@@ -48,12 +48,12 @@
 #     }
 #   }
 #
-# 注意：[inbounds.reality] 与 cert/key、[inbounds.transport]（ws）互斥；
-# REALITY 必须跑在裸 TCP 上（Vision 的 Direct 直传需要原始 socket）。
+# Note: [inbounds.reality] is mutually exclusive with cert/key and [inbounds.transport] (ws);
+# REALITY must run over raw TCP (Vision's Direct passthrough needs the raw socket).
 
 [[users]]
 name = "alice"
-# password 直接作为 VLESS UUID（与 outbound 的解析一致）。
+# password is used directly as the VLESS UUID (same parsing as the outbound).
 password = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 [[inbounds]]
@@ -61,21 +61,21 @@ type = "vless"
 listen = "0.0.0.0:443"
 
 [inbounds.reality]
-# 伪装站（xray dest/target）：未认证连接逐字节透明转发到这里。
+# decoy site (xray dest/target): unauthenticated connections are forwarded here byte for byte.
 dest = "www.example.com:443"
-# 允许的 SNI（xray serverNames，精确匹配）；客户端 serverName 必须命中其一。
+# allowed SNIs (xray serverNames, exact match); the client serverName must match one.
 server_names = ["www.example.com"]
-# X25519 私钥，base64url（xray privateKey；生成方式见文件头注释）。
+# X25519 private key, base64url (xray privateKey; generation shown in the header comment).
 private_key = ""
-# 允许的 short_id（xray shortIds，hex，每条 ≤ 8 字节；"" 为全零 id）。
-# 可整体省略：缺省 = 只接受全零 short_id（sing-box 行为，客户端不填
-# short_id 时发的就是全零）。
+# allowed short_ids (xray shortIds, hex, each <= 8 bytes; "" is an all-zero id).
+# The whole field can be omitted: default = accept only the all-zero short_id (sing-box behavior;
+# a client that does not set short_id sends all zeros).
 short_ids = ["", "0123abcd"]
-# session_id 时间窗（毫秒）；0/缺省 = 不校验（xray 默认）。建议 60000。
+# session_id time window (milliseconds); 0/default = no check (xray default). 60000 recommended.
 max_time_diff_ms = 60000
-# 可选：客户端版本下限/上限（"x.y.z"）。min_client_ver 缺省 = 不限制（与 xray
-# 不同：xray 默认下限 [26, 3, 27] 会拒绝上报自家版本 1.8.1 的 sing-box 客户端；
-# 如需对齐 xray 默认行为可显式设 "26.3.27"）。max_client_ver 缺省 = 不设上限。
+# Optional: client version lower/upper bounds ("x.y.z"). min_client_ver default = no limit
+# (unlike xray: its default lower bound [26, 3, 27] would reject sing-box clients reporting their
+# own version 1.8.1; set "26.3.27" explicitly to match xray). max_client_ver default = no upper bound.
 # min_client_ver = "26.3.27"
 # max_client_ver = ""
 

@@ -883,8 +883,8 @@ impl ObfuscationLayer for FragmentConfig {
     async fn pre_send(
         &mut self, data: &[u8], _ctx: &ObfContext<'_>,
     ) -> io::Result<Vec<u8>> {
-        // FragmentConfig 作用于 TCP 层（TLS ClientHello 分片），
-        // 不在数据层修改 payload，直接透传
+        // FragmentConfig acts at the TCP layer (TLS ClientHello fragmentation),
+        // it does not modify the payload at the data layer, just passes it through
         Ok(data.to_vec())
     }
 
@@ -919,6 +919,6 @@ mod obfuscation_trait_tests {
         };
         let data = b"test data";
         let out = frag.pre_send(data, &ctx).await.unwrap();
-        assert_eq!(out, data); // FragmentConfig 透传数据
+        assert_eq!(out, data); // FragmentConfig passes data through unchanged
     }
 }

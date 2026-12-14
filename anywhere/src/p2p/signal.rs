@@ -67,7 +67,7 @@ pub struct SignalCandidate {
     pub kind: String,
 }
 
-/// Body of `POST punch/register` (mirrors the worker's `注册请求体`).
+/// Body of `POST punch/register` (mirrors the worker's registration request body).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterBody {
     pub device: String,

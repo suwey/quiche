@@ -1,17 +1,17 @@
-# anywhere P2P hub（家中 koolshare / 桌面机）示例配置。
-# 手机叶子端配套配置见 p2p-leaf.toml；信令 worker 部署见 deploy/hermes/
-# 与 docs/p2p.md。
+# anywhere P2P hub (at home: koolshare / desktop) example configuration.
+# The phone leaf counterpart is in p2p-leaf.toml; signaling worker deployment: deploy/hermes/
+# and docs/p2p.md.
 #
-# hub = 被打洞的一方：一个 quic inbound 同时承担三件事——
-#   1. 普通 QUIC/H3 CONNECT 服务（中转路径的落点，回退时仍可用）；
-#   2. [inbounds.p2p_hub] 打洞引擎 hub 侧（phase A：发布候选 + 探测叶子，
-#      在叶子 QUIC Initial 到达前把 NAT/防火墙路径打开）；
-#   3. 打洞成功后，同一 socket 上跑被打穿的 QUIC 数据面。
-# phase A 失败（信令挂了/窗口到期）只是警告，socket 照常交给 listener——
-# 普通 QUIC 客户端不受影响。
+# hub = the side being punched through: one quic inbound handles three things —
+#   1. ordinary QUIC/H3 CONNECT service (the relay path endpoint, still usable on fallback);
+#   2. the hub side of the [inbounds.p2p_hub] punch engine (phase A: publish candidates + probe
+#      the leaf, opening the NAT/firewall path before the leaf QUIC Initial arrives);
+#   3. after a successful punch, the punched QUIC data plane runs on the same socket.
+# A phase A failure (signaling down / window expired) is only a warning; the socket is still
+# handed to the listener — ordinary QUIC clients are unaffected.
 
-# anywhere-auth 密码表（quic inbound 的 CONNECT 鉴权；叶子端 outbound 的
-# password 填这里某一条）。
+# anywhere-auth password table (CONNECT auth for the quic inbound; the leaf outbound password
+# uses one of these entries).
 [[users]]
 name = "phone"
 password = "change-me-hub-password"
@@ -20,67 +20,67 @@ password = "change-me-hub-password"
 type = "quic"
 tag = "p2p-hub"
 listen = "[::]:4433"
-# [::] 是单个 UDP socket：Linux/macOS 默认双栈，v4 以 v4-mapped 形式从
-# 同一端口进出；Windows 默认 V6ONLY，v4 侧需把 listen 改成 "0.0.0.0:4433"
-# （quic inbound 只取配置里第一个 quic 段，不能叠两段）。
+# [::] is a single UDP socket: Linux/macOS are dual-stack by default and v4 comes in/out on
+# the same port as a v4-mapped address; Windows defaults to V6ONLY, so for v4 change listen to
+# "0.0.0.0:4433" (the quic inbound only takes the first quic section in the config; cannot stack two).
 cert = "cert.pem"
 key = "key.pem"
-# 自签证书一行生成（leaf 端配 certificate 信任它，或临时 insecure = true）：
+# one-liner self-signed cert (leaf trusts it via certificate, or temporarily insecure = true):
 #   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 #     -keyout key.pem -out cert.pem -days 3650 -nodes -subj "/CN=anywhere-hub"
-# 防火墙：v4 需放行入站 UDP 4433（有公网映射/端口转发的家用路由就是这一步）；
-# v6 无需针孔，有状态防火墙由下面的 p2p_hub 探测打开。
-# bypass = true 让监听 socket 走 bind_udp_bypass 绑定（逃出自家 TUN 的
-# 防 DDoS 机制）。当前 runner 在配置 TUN inbound 时会跳过一切 quic
-# inbound（互斥），hub 侧平时用不到它——保持 false（缺省 false，写出
-# 来只为显式）；macOS 上无物理网卡时 bypass bind 会致命失败，listener
-# 不启动。
+# firewall: v4 needs inbound UDP 4433 allowed (on a home router with a public mapping / port
+# forward this is that step); v6 needs no pinhole — the stateful firewall is opened by the p2p_hub probe below.
+# bypass = true makes the listening socket bind via bind_udp_bypass (escaping one's own TUN
+# anti-DDoS mechanism). The current runner skips all quic inbounds when a TUN inbound is
+# configured (mutually exclusive), so the hub rarely needs it — keep false (the default;
+# written out only to be explicit); on macOS with no physical NIC a bypass bind fails fatally and
+# the listener does not start.
 bypass = false
 
 [inbounds.p2p_hub]
-# 打洞信令 worker（hermes）地址；有本段 = 启用 hub 打洞引擎。
+# punch signaling worker (hermes) address; having this section enables the hub punch engine.
 signal_url = "https://hermes.example.com"
-# 共享 punch token（hermes 的 Bearer 鉴权；wrangler.toml 的 PUNCH_TOKENS
-# 引导 / admin/punch/tokens 管理，见 docs/p2p.md 部署节）。
+# shared punch token (hermes Bearer auth; bootstrap via wrangler.toml PUNCH_TOKENS /
+# admin/punch/tokens management, see the deployment section of docs/p2p.md).
 punch_token = "change-me-punch-token"
-# 我方设备 id（信令里的注册键；叶子端 peer_device 要对上）。
+# our device id (registration key in signaling; the leaf peer_device must match).
 device = "home"
-# 叶子设备 id（hub 侧仅信息展示用——hub 接受 token 下任何 peer）。
+# leaf device id (informational on the hub side only — the hub accepts any peer under the token).
 peer_device = "phone"
-# STUN 服务器（v4 反射地址发现；v6 直连不需要）。缺省 = 空——仅本地候选。
-# 每条支持 stun://host:port / stun:host:port / 裸 host:port，端口缺省
-# 3478（RFC 8489）；主机名经系统解析，解析失败逐条跳过不致命。
+# STUN servers (v4 reflexive address discovery; not needed for v6 direct). Default = empty — local
+# candidates only. Each entry accepts stun://host:port / stun:host:port / bare host:port, port
+# defaults to 3478 (RFC 8489); hostnames resolve via the system, and resolution failures skip that
 stun_servers = ["stun://stun.miwifi.com:3478", "stun://stun.cloudflare.com:3478"]
-# 手动 DNAT 后填 DDNS 主机名或公网 IP（v6 用户可直接写 "[v6]:port"）：
-# 路由器做了 WAN UDP 4433 → 本机 4433 的端口转发时，把保证可达的外部
-# 地址告诉 leaf（kind = v4_external，探测优先级仅次于 v6 直连；同地址
-# 去重时静态条目优先）。DDNS 主机名每个 keepalive 周期重新解析。
-# 注意：必须配 signal_url（候选经信令发布；没信令 = 没消费者，
-# p2p_hub_candidates_require_signal_url）。
+# After manual DNAT, set a DDNS hostname or public IP (v6 users can write "[v6]:port" directly):
+# when the router forwards WAN UDP 4433 -> local 4433, tell the leaf the externally reachable
+# address (kind = v4_external, probed just after v6 direct; static entries win dedup when the
+# address is the same). DDNS hostnames are re-resolved each keepalive cycle.
+# Note: signal_url is mandatory (candidates are published via signaling; no signaling = no
+# consumer, rejected as p2p_hub_candidates_require_signal_url).
 # candidates = ["home.example.com:4433"]
-# 排除的接口名：本机若同时跑 TUN，必须把 TUN 接口名（默认 tun0）加进来，
-# 否则会把指向自家 TUN 的地址当成候选（bypass 机制要防的自 DDoS 形态）。
+# excluded interface names: if this host also runs TUN, add the TUN interface name (default
+# tun0), otherwise addresses pointing at our own TUN become candidates (the self-DDoS shape
 # exclude_ifaces = ["tun0"]
-# UPnP/NAT-PMP 自动映射（可选，见 docs/p2p.md 3.5）：hub 向家用路由器
-# 请求 UDP 端口映射并把分配的外部地址发布为 v4_external 候选——免手动
-# DNAT；随机外部端口 + 短租约 + 关闭时删除。必须信令模式（upnp = true
-# 而无 signal_url 会被 p2p_hub_upnp_require_signal_url 拒绝）。
-# upnp = true            # 缺省 false（opt-in）
-# upnp_lease_secs = 300  # 缺省 300（秒；到期前按租期一半自动续租，
-#                        # 失败三振后自动摘除候选；关闭时删除映射）
+# UPnP/NAT-PMP auto mapping (optional, see docs/p2p.md 3.5): the hub asks the home router for a
+# UDP port mapping and publishes the assigned external address as a v4_external candidate — no
+# manual DNAT; random external port + short lease + deletion on shutdown. Signaling mode is
+# mandatory (upnp = true without signal_url is rejected as p2p_hub_upnp_require_signal_url).
+# upnp = true            # default false (opt-in)
+# upnp_lease_secs = 300  # default 300 (seconds; auto-renew at half the lease before expiry,
+#                        # candidate removed after three failed renewals; mapping deleted on shutdown)
 
-# 本机自用 socks（可选）；手机流量走的是上面的 quic inbound。
+# local socks for this machine (optional); phone traffic goes through the quic inbound above.
 [[inbounds]]
 type = "socks5"
 listen = "127.0.0.1:1080"
 
-# hub 的出口：手机流量经打洞路径进来后从这里出去（家庭 LAN 直连）。
+# hub egress: phone traffic arriving over the punched path exits here (direct to the home LAN).
 [[outbounds]]
 type = "direct"
 tag = "direct"
 
 [[rules]]
-# LAN/私有网段直连（geoip 私有库；没有 geo 需求时可删掉，默认规则兜底）。
+# LAN/private subnet direct (geoip private database; can be removed if no geo need, default rules cover it).
 geo_url = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/private.srs"
 outbound = "direct"
 

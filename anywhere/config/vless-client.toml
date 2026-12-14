@@ -1,19 +1,19 @@
 [dns]
 fakeip = "198.18.0.0/15"
-# fake-ip 表持久化到 cache.db（默认 true）：同域名跨重启拿到同一 fake-ip，
-# 客户端 DNS 缓存里的旧 fake-ip 不会错配到别的域名；池 CIDR 变更时旧条目自动丢弃。
+# fake-ip table persisted to cache.db (default true): the same domain gets the same
+# fake-ip across restarts; stale fake-ips in the client DNS cache are not mapped to a
 # fakeip_persist = true
-# fake-ip v6 池（AAAA 应答来源，默认 fdfe:dcba:9876::/64）：
+# fake-ip v6 pool (source of AAAA answers, default fdfe:dcba:9876::/64):
 # fakeip_inet6_range = "fdfe:dcba:9876::/64"
-# AAAA/真解析策略：prefer_ipv4（默认，AAAA 照常应答）| prefer_ipv6 | ipv4_only（AAAA 一律空应答）
+# AAAA / real-resolve strategy: prefer_ipv4 (default, AAAA answered normally) | prefer_ipv6 | ipv4_only (AAAA always empty)
 # domain_strategy = "ipv4_only"
 
 [[inbounds]]
 type = "tun"
 tag = "tun-in"
 # addr defaults to "10.0.0.1/24"
-# 双栈隧道：配置 addr6 后 TUN 额外获得 v6 地址并接管 ::/1 + 8000::/1；
-# 不配（默认）则保持 v4-only，泄漏防护自动生效。
+# dual-stack tunnel: with addr6 set, TUN also gets a v6 address and takes over ::/1 + 8000::/1;
+# when unset (default) it stays v4-only and leak protection activates automatically.
 # addr6 = "fdfe:dcba:9876::1/64"
 # Linux desktop: set local_direct=false so systemd-resolved/Firefox DNS gets fake-ip.
 # Router default is true.
@@ -36,37 +36,37 @@ type = "ws"
 [outbounds.transport.ws]
 path = "/"
 headers = { Host = "k.p.d" }
-# WS early-data（xray max-early-data 扩展；edgetunnel 系 worker 均支持）：
-# 连接首写（vless 请求头+首包）base64url 后随握手头发出，每个新连接省 1 RTT。
-# 首写超过 cap 时整体回退普通路径（不做分割）。注意 edgetunnel 系 worker
-# 上限 8KB，超限会被服务端直接关闭连接——cap 保持 ≤ 8192。服务端不需要配置；
-# early_data_header_name 缺省即 Sec-WebSocket-Protocol（xray 服务端只认这个名字）。
+# WS early-data (xray max-early-data extension; supported by all edgetunnel-style workers):
+# the first write (vless request header + first packet) is base64url-encoded and sent with the
+# handshake headers, saving 1 RTT per new connection. When the first write exceeds the cap the
+# whole thing falls back to the normal path (no split). Note edgetunnel workers cap at 8KB and
+# the server closes the connection outright over the limit — keep the cap <= 8192. No server-side
 # max_early_data = 2048
 # early_data_header_name = "Sec-WebSocket-Protocol"
 
-# —— XHTTP 传输（替代上面的 [outbounds.transport]，二选一）——
-# 线格式对齐 xray splithttp：mode = "auto"（默认，解析为 packet-up）|
-# "stream-one"（单 POST 单响应，CF worker 类服务端用这个）| "stream-up"。
-# packet-up 只能走 h2（http_version = "h3" 时仅 stream-one/stream-up 可用）。
-# TLS 走 rustls：指纹/ECH/分片旋钮在此传输下不生效；host 缺省回填为
-# server 的 SNI、port 缺省回填为 server 端口。
+# --- XHTTP transport (alternative to [outbounds.transport] above, pick one) ---
+# wire format aligned with xray splithttp: mode = "auto" (default, resolves to packet-up) |
+# "stream-one" (single POST/response, for CF worker-style servers) | "stream-up".
+# packet-up only works over h2 (with http_version = "h3" only stream-one/stream-up are usable).
+# TLS is handled by rustls: fingerprint/ECH/fragment knobs have no effect under this transport;
+# host defaults to the server SNI and port defaults to the server port.
 # [outbounds.transport]
 # type = "xhttp"
 #
 # [outbounds.transport.xhttp]
-# host = "k.p.d"          # 缺省回填为 sni
-# port = 2096             # 缺省回填为 server 端口
+# host = "k.p.d"          # defaults to sni
+# port = 2096             # defaults to the server port
 # path = "/xhttp"
 # mode = "stream-one"
-# # 证书固定（可选，见下）：
-# # certificate = "/path/to/ca.pem"          # 内联 PEM 或文件路径
+# # certificate pinning (optional, see below):
+# # certificate = "/path/to/ca.pem"          # inline PEM or file path
 # # certificate_pin = ["<sha256-hex>"]       # openssl x509 -fingerprint -sha256
 
-# —— 证书固定 / 自定义信任锚（对所有 TLS 出站生效：vless-ws/mless-ws/anytls/xhttp-h2）——
-# certificate：信任锚证书，追加到系统根之上（内联 PEM 或路径，相对路径按
-#   配置文件目录解析）；与 reality 互斥，insecure=true 时忽略。
-# certificate_pin：叶子证书 DER 的 SHA-256（hex 或 base64）。设置后握手要求
-#   链校验通过 且 叶子命中任一 pin——pin 不绕过链校验。
+# --- Certificate pinning / custom trust anchor (applies to all TLS outbounds: vless-ws/mless-ws/anytls/xhttp-h2) ---
+# certificate: trust anchor appended on top of system roots (inline PEM or path; relative paths
+#   resolve against the config file directory); mutually exclusive with reality, ignored when insecure=true.
+# certificate_pin: SHA-256 of the leaf cert DER (hex or base64). Once set the handshake requires
+#   both chain validation to pass and the leaf to match a pin — pins do not bypass chain validation.
 # certificate = "certs/openrung-ca.pem"
 # certificate_pin = "40:e0:6c:4a:87:27:22:e4:31:21:f4:b4:df:aa:ba:64:2a:33:de:16:87:0d:41:de:0c:00:bc:6c:97:ae:45:4e"
 

@@ -1168,6 +1168,34 @@ pub fn resolve_sni(
 /// passes all writes through unchanged.
 pub type TlsStream = SslStream<FragmentTcpStream<std::net::TcpStream>>;
 
+/// One outbound TLS dial's settings, shared by the sync and async builders.
+///
+/// The seven knobs are independent (SNI, browser fingerprint, verification,
+/// PQ enforcement, ClientHello fragmentation, ECH, certificate pinning), so
+/// passing them positionally made both entry points unreadable and pushed
+/// them past clippy's argument limit. Named fields keep each call site
+/// self-documenting: `insecure: false, pq_tls: true` says what it means in a
+/// way that `false, true` never did.
+#[derive(Clone, Copy)]
+pub struct TlsDialParams<'a> {
+    /// SNI, also the hostname-verification target. Empty means "no SNI".
+    pub sni: &'a str,
+    /// Apply the browser TLS fingerprint (cipher/curve/extension order).
+    pub fp: bool,
+    /// Skip certificate verification — this also disables
+    /// `certificate`/`certificate_pin`, with a warning.
+    pub insecure: bool,
+    /// `true` fails the dial unless the negotiated group is PQ (ML-KEM
+    /// hybrid); `false` only warns.
+    pub pq_tls: bool,
+    /// ClientHello fragmentation; `None` sends it in one segment.
+    pub fragment: Option<&'a FragmentConfig>,
+    /// ECH offer — `EchOffer::None` sends no ECH config.
+    pub ech: &'a crate::ech::EchOffer<'a>,
+    /// Certificate anchors/pins for this dial.
+    pub trust: Option<&'a crate::certpin::TrustConfig>,
+}
+
 /// Build a TLS connection: SSL context → fingerprint → verify → SNI →
 /// connect. Shared by anytls, vless, and any future outbound that needs TLS.
 ///
@@ -1187,10 +1215,17 @@ pub type TlsStream = SslStream<FragmentTcpStream<std::net::TcpStream>>;
 /// `io::Error`; `false` only emits a `log::warn!` and keeps the link
 /// usable (the rollout/grey-period default).
 pub fn create_tls_stream(
-    tcp: std::net::TcpStream, sni: &str, fp: bool, insecure: bool, pq_tls: bool,
-    fragment: Option<&FragmentConfig>, ech: &crate::ech::EchOffer<'_>,
-    trust: Option<&crate::certpin::TrustConfig>,
+    tcp: std::net::TcpStream, p: &TlsDialParams<'_>,
 ) -> io::Result<TlsStream> {
+    let TlsDialParams {
+        sni,
+        fp,
+        insecure,
+        pq_tls,
+        fragment,
+        ech,
+        trust,
+    } = *p;
     let mut builder =
         SslContextBuilder::new(SslMethod::tls()).map_err(io::Error::other)?;
     if fp {
@@ -1307,10 +1342,17 @@ pub type AsyncTlsStream = tokio_boring::SslStream<
 /// `io::Error`; `false` only emits a `log::warn!` and keeps the link
 /// usable (the rollout/grey-period default).
 pub async fn create_tls_stream_async(
-    tcp: tokio::net::TcpStream, sni: &str, fp: bool, insecure: bool,
-    pq_tls: bool, fragment: Option<&FragmentConfig>,
-    ech: &crate::ech::EchOffer<'_>, trust: Option<&crate::certpin::TrustConfig>,
+    tcp: tokio::net::TcpStream, p: &TlsDialParams<'_>,
 ) -> io::Result<AsyncTlsStream> {
+    let TlsDialParams {
+        sni,
+        fp,
+        insecure,
+        pq_tls,
+        fragment,
+        ech,
+        trust,
+    } = *p;
     use crate::obfuscation::fragment::AsyncFragmentStream;
     use boring::ssl::SslConnector;
     // SslConnector::builder hands back an SslContextBuilder, so the
@@ -1831,16 +1873,15 @@ mod ech_offer_tests {
     async fn grease_offer_handshakes_with_non_ech_server() {
         let addr = spawn_non_ech_tls_server().await;
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let stream = create_tls_stream_async(
-            tcp,
-            "localhost",
-            false,
-            true,
-            false,
-            None,
-            &EchOffer::Grease,
-            None,
-        )
+        let stream = create_tls_stream_async(tcp, &TlsDialParams {
+            sni: "localhost",
+            fp: false,
+            insecure: true,
+            pq_tls: false,
+            fragment: None,
+            ech: &EchOffer::Grease,
+            trust: None,
+        })
         .await
         .expect("grease offer must not break an ordinary TLS server");
         // Grease offers are meant to be rejected: the check is informational.
@@ -1855,16 +1896,15 @@ mod ech_offer_tests {
             crate::ech::OPENRUNG_CLOUDFLARE_ECH_CONFIG_LIST,
         ));
         assert!(
-            create_tls_stream_async(
-                tcp,
-                "localhost",
-                false,
-                true,
-                false,
-                None,
-                &offer,
-                None,
-            )
+            create_tls_stream_async(tcp, &TlsDialParams {
+                sni: "localhost",
+                fp: false,
+                insecure: true,
+                pq_tls: false,
+                fragment: None,
+                ech: &offer,
+                trust: None,
+            })
             .await
             .is_err(),
             "a real ECH offer against a non-ECH server must fail closed"

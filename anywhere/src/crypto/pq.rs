@@ -1,31 +1,31 @@
-//! TLS 抗量子（PQ）协商结果检测（boring 链路助手）。
+//! TLS post-quantum (PQ) negotiation result detection (boring-chain helper).
 //!
-//! 链路是否抗量子取决于**密钥交换组**（named group），而不是对称套件：
-//! AES-256 / ChaCha20 对 Grover 只降一半有效强度，不构成判据。boring-sys
-//! 的 pq-experimental 补丁提供 `X25519MLKEM768` 等混合组，因此判据是
-//! 协商组名含 `MLKEM` / `Kyber`（完整组清单与链路盘点见
-//! `docs/pq-tls-audit.md`）。
+//! Whether a link is post-quantum depends on the **key exchange group** (named group), not the symmetric cipher:
+//! AES-256 / ChaCha20 only halve their effective strength against Grover, so they are not a criterion. boring-sys
+//! pq-experimental patch provides hybrid groups such as `X25519MLKEM768`, so the criterion is that the
+//! negotiated group name contains `MLKEM` / `Kyber` (full group list and link inventory in
+//! `docs/pq-tls-audit.md`).
 //!
-//! PQ 与否只能握手后才知道（`SslRef::curve_name()`），所以"强制 PQ"
-//! 表现为建链失败（enforce），"不强制"表现为 `log::warn!` 的灰度观察 —
-//! 见 audit 文档第 5 节的语义变更提案。
+//! PQ status is only known after the handshake (`SslRef::curve_name()`), so "forcing PQ"
+//! surfaces as a connection failure (enforce) while "not forcing" is a `log::warn!` observation —
+//! see the semantic-change proposal in section 5 of the audit doc.
 
-/// 组名含 `MLKEM` / `Kyber` 即 PQ。
+/// A group name containing `MLKEM` / `Kyber` means PQ.
 ///
-/// `None`（握手未完成、查询不受支持等导致拿不到组名）一律按非 PQ
-/// 处理：检测必须 fail-closed，不能把"未知"当作安全。
+/// `None` (handshake incomplete, query unsupported, or otherwise no group name available) is always
+/// treated as non-PQ: detection must fail closed, never treat "unknown" as safe.
 pub fn is_pq_group(name: Option<&str>) -> bool {
     let Some(name) = name else { return false };
     name.contains("MLKEM") || name.contains("Kyber")
 }
 
-/// 统一的检测+报告入口：握手完成后（ECH 校验之后）调用。
+/// Unified detect-and-report entry point: called after the handshake completes (after ECH validation).
 ///
-/// - `pq_tls = true`（enforce）：非 PQ（含组名未知）→ `Err`，让调用方 以
-///   `io::Error` 终止建链；错误信息携带 host 与实际协商到的组名。
-/// - `pq_tls = false`（warn-only）：非 PQ 仅 `log::warn!`（含 host、组名
-///   与"该链接非抗量子"提示），链接保持可用 —— 这是强制开关铺开前的 灰度形态。
-/// - 协商到 PQ 组：`log::info!` 记录组名，便于确认 PQ-first 生效。
+/// - `pq_tls = true` (enforce): non-PQ (including unknown group) -> `Err`, so the caller aborts
+///   the connection with an `io::Error`; the error carries the host and the actually negotiated group.
+/// - `pq_tls = false` (warn-only): non-PQ only triggers `log::warn!` (with host, group,
+///   and a "this link is not post-quantum" note); the link stays usable — the ramp-up shape before the
+///   enforced switch is rolled out.
 pub fn check_negotiated_group(
     host: &str, group: Option<&str>, pq_tls: bool,
 ) -> std::io::Result<()> {
@@ -56,7 +56,7 @@ pub fn check_negotiated_group(
 mod tests {
     use super::*;
 
-    /// boring-sys pq-experimental 补丁提供的全部 PQ 组名都必须命中。
+    /// All PQ group names provided by the boring-sys pq-experimental patch must match.
     #[test]
     fn pq_group_names_are_detected() {
         for name in [
@@ -69,7 +69,7 @@ mod tests {
         }
     }
 
-    /// 经典组与对称套件名不是判据；拿不到组名（None）按非 PQ。
+    /// Classical groups and symmetric cipher names are not criteria; no group name (None) is non-PQ.
     #[test]
     fn classical_groups_and_unknown_are_not_pq() {
         for name in ["X25519", "P-256", "P-384", "P-521"] {
@@ -79,8 +79,8 @@ mod tests {
         assert!(!is_pq_group(None));
     }
 
-    /// enforce 模式：非 PQ（含组名未知）必须报错，且错误信息带 host
-    /// 与组名，供逐节点灰度排查。
+    /// enforce mode: non-PQ (including unknown group) must error, with the error carrying host
+    /// and group name for per-node ramp-up troubleshooting.
     #[test]
     fn enforce_fails_on_non_pq_with_host_and_group() {
         let err =
@@ -98,7 +98,7 @@ mod tests {
         assert!(err.to_string().contains("node.example:443"));
     }
 
-    /// warn-only 模式：非 PQ 与组名未知都不阻断建链，仅告警。
+    /// warn-only mode: neither non-PQ nor unknown group blocks the connection; only a warning.
     #[test]
     fn warn_only_keeps_non_pq_links_alive() {
         check_negotiated_group("node.example:443", Some("X25519"), false)
@@ -107,7 +107,7 @@ mod tests {
             .expect("warn-only must not fail the dial");
     }
 
-    /// PQ 组在两种模式下都放行。
+    /// PQ groups are allowed in both modes.
     #[test]
     fn pq_group_passes_in_both_modes() {
         check_negotiated_group("cf.example", Some("X25519MLKEM768"), true)

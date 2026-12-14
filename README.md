@@ -84,6 +84,8 @@ plugin_opts = "obfs=http;obfs-host=os.i.a.com"
 
 12. Add `--sub` to convert clash subscription  to `sub.toml`, copy what you need to [config.toml](./anywhere/deploy/koolshare/config.toml) and start to use, `--sub-openrung` to get [openrung](https://github.com/openrung/openrung) nodes to `openrung.toml`.
 
+13. Add `pq_tls = true` to the outbound config to ensure that TLS uses post-quantum cryptography.
+
 ## Deploy to arm64 router running koolshare with jffs enabled
 Tun inbound only support linux now and need ip & iptables commands (as root), other platform will just ignore it, config is very simple and most are setted, linux desktop can use too, see [config.toml](./anywhere/deploy/koolshare/config.toml), build for arm64 router:
 ```
@@ -94,9 +96,9 @@ cargo zigbuild -p anywhere --target aarch64-unknown-linux-musl --release
 ```
 mkdir -p /jffs/anywhere/ui
 ```
-2. Download [MetaCudeXD](https://github.com/MetaCubeX/metacubexd/releases/) and extract (or my version), anywhere release and files in deploy, change your settings in config.toml.
+2. Download anywhere releases and files in [deploy/koolshare](./anywhere/deploy/koolshare/), change your settings in config.toml.
 ```
-scp -O -r compressed-dist/* 192.168.1.1:/jffs/anywhere/ui/
+scp -O -r ui/* 192.168.1.1:/jffs/anywhere/ui/
 scp -O anywhere 192.168.1.1:/jffs/anywhere/
 scp -O anywhere.sh 192.168.1.1:/jffs/anywhere/
 scp -O config.toml 192.168.1.1:/jffs/anywhere/

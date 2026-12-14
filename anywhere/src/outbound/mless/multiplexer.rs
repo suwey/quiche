@@ -433,8 +433,8 @@ impl MlessMultiplexer {
         let (entry, active) = {
             let mut inner = self.inner.lock();
             let entry = inner.streams.remove(&stream_id);
-            // active_streams 也必须清理：残留条目会让迟到的服务端 CLOSE
-            // 走 was_active 分支（伪装成"活跃流正常关闭"）而不是 echo 分支。
+            // active_streams must also be cleaned up: stale entries would route a late server CLOSE
+            // through the was_active branch (disguised as "active stream closed normally") instead of the echo branch.
             inner.active_streams.remove(&stream_id);
             let active = inner.streams.len();
             self.refresh_pending_dial(&inner);
@@ -747,7 +747,7 @@ impl MlessMultiplexer {
 
 /// Period between mless keepalive frames.
 ///
-/// Hermes tears a tunnel down after 120 s without traffic (`空闲超时ms` in
+/// Hermes tears a tunnel down after 120 s without traffic (`idle_timeout_ms` in
 /// `deploy/hermes/src/transport-ws.ts`), and the client never originates
 /// traffic on an idle tunnel — the next dial then lands on a half-open
 /// connection and reads as an unanswered dial. The keepalive frame is an
@@ -1039,7 +1039,7 @@ struct CreditTracker {
 
 impl CreditTracker {
     /// Credit granularity. Must stay BELOW the server's send window (hermes
-    /// 发送窗口字节 = 192 KiB, 2026-11-19): the client grants credit only for
+    /// send window bytes = 192 KiB, 2026-11-19): the client grants credit only for
     /// CONSUMED bytes, and a chunk larger than the window deadlocks the
     /// pipeline — the window fills, the client never accumulates a full
     /// chunk (nothing more is in flight to consume), the pump waits forever.

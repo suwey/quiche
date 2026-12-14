@@ -603,7 +603,7 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
             // The data planes follow the tun address families. Without a
             // family's plane the DNS layer answers that family's fake-ip
             // with empty NOERROR so clients never chase a destination the
-            // tunnel cannot carry (docs/ipv6.md 现状一览).
+            // tunnel cannot carry (see the overview in docs/ipv6.md).
             let v4_plane_enabled = tun_config.addr.is_ipv4();
             let v6_plane_enabled = tun_config.v6_addr.is_some();
             let dns_cfg_for_builder = dns_cfg.clone();

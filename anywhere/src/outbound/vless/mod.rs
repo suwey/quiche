@@ -2103,7 +2103,16 @@ pub(crate) async fn build_ws_async(
     // TLS fragment is now supported via AsyncFragmentStream in
     // create_tls_stream_async.
     let ssl_stream = crate::outbound::common::create_tls_stream_async(
-        tcp, host, tls_fp, insecure, pq_tls, fragment, &ech, trust,
+        tcp,
+        &crate::outbound::common::TlsDialParams {
+            sni: host,
+            fp: tls_fp,
+            insecure,
+            pq_tls,
+            fragment,
+            ech: &ech,
+            trust,
+        },
     )
     .await?;
     let ws = WsConnAsync::upgrade(ssl_stream, path, host, &hdrs).await?;

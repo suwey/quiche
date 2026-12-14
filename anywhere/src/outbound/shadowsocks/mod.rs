@@ -3,12 +3,12 @@
 
 //! Shadowsocks 2022 (AEAD-2022) outbound.
 //!
-//! 仅支持 SS2022 加密方法：
+//! Only SS2022 cipher methods are supported:
 //! - 2022-blake3-aes-128-gcm
 //! - 2022-blake3-aes-256-gcm
 //! - 2022-blake3-chacha20-poly1305
 //!
-//! 可选 SIP003 插件：obfs-local (http/tls 混淆)。
+//! Optional SIP003 plugin: obfs-local (http/tls obfuscation).
 
 use std::io;
 use std::net::SocketAddr;
@@ -34,7 +34,7 @@ pub mod stream;
 
 use cipher::CipherMethod;
 
-/// 统一连接类型：裸 TCP 或 obfs 包装。
+/// Unified connection type: raw TCP or obfs-wrapped.
 enum SsConn {
     Plain(TcpStream),
     Obfs(plugin::ObfsConn),
@@ -82,13 +82,13 @@ impl AsyncWrite for SsConn {
 
 /// Shadowsocks 2022 outbound client.
 ///
-/// 连接远端 SS2022 服务器，通过 `SsTcpStream` (TCP) 和 `SsUdpRelay` (UDP)
-/// 提供代理。加密握手延迟到首次 read/write 时执行（early conn 模式）。
-/// 可选 SIP003 插件 (obfs-local) 在 TCP 连接上做额外混淆。
+/// Connect to a remote SS2022 server and provide proxying via `SsTcpStream` (TCP) and `SsUdpRelay` (UDP).
+/// The crypto handshake is deferred to the first read/write (early conn mode).
+/// An optional SIP003 plugin (obfs-local) adds extra obfuscation on the TCP connection.
 pub struct ShadowsocksOutboundClient {
     method: CipherMethod,
     server_addr: SocketAddr,
-    /// 可选 SIP003 插件配置。
+    /// Optional SIP003 plugin configuration.
     obfs_plugin: Option<plugin::ObfsPlugin>,
     /// Tunnel UDP over the SS TCP stream (for servers without UDP relay).
     uot: bool,

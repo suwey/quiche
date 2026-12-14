@@ -821,14 +821,14 @@ impl RealityServer {
         Ok(())
     }
 
-    /// ServerHello 借用尝试（xtls/reality 的"借用目标站点握手"）。
+    /// ServerHello borrowing attempt (xtls/reality's "borrow the target site's handshake").
     ///
-    /// 认证成功后调用：把镜像的 ClientHello 回放给真实站点，读取其
-    /// ServerHello 并校验（TLS 1.3 + x25519/MLKEM768 key share + 套件在
-    /// 客户端提供列表内）。返回 [`Some`] 时调用方通过
-    /// [`RealityServer::new_ssl`] 把 group/套件注入本连接的握手——可见
-    /// 握手参数与真实站点一致；返回 [`None`]（目标不可达/行为异常/超时）
-    /// 时退回本地握手（既有行为），服务不中断。
+    /// Called after successful authentication: replay the mirrored ClientHello to the real site, read its
+    /// ServerHello and validate it (TLS 1.3 + x25519/MLKEM768 key share + cipher in the
+    /// client-provided list). When [`Some`] is returned the caller injects the group/cipher into this
+    /// connection's handshake via [`RealityServer::new_ssl`] — the visible handshake parameters then
+    /// match the real site; when [`None`] is returned (target unreachable / misbehaving / timeout) it
+    /// falls back to the local handshake (existing behavior) without interrupting service.
     pub async fn borrow_server_hello(
         &self, prefix: &[u8], ctx: &BorrowContext,
     ) -> Option<BorrowedServerHello> {
@@ -884,8 +884,8 @@ impl RealityServer {
                 return None;
             },
         };
-        // 校验：套件必须是本 boring 支持的 TLS 1.3 套件且客户端有提供；
-        // key-share 组必须客户端有提供。
+        // Validation: the cipher must be a TLS 1.3 cipher supported by this boring build and offered
+        // by the client; the key-share group must also have been offered by the client.
         if !BORING_TLS13_SUITES.contains(&sh.cipher_id)
             || !ctx.cipher_suites.contains(&sh.cipher_id)
         {
@@ -1034,8 +1034,8 @@ async fn read_target_server_hello(
     let mut header = [0u8; 5];
     dest.read_exact(&mut header).await?;
     if header[0] != 0x16 || header[1] != 0x03 || header[2] != 0x03 {
-        // 常见情形：目标是 TLS alert（type 0x15，体 2 字节）——把描述读出
-        // 来便于诊断（如 handshake_failure）。
+        // Common case: the target replies with a TLS alert (type 0x15, 2-byte body) — read out the
+        // description for diagnostics (e.g. handshake_failure).
         if header[0] == 0x15 {
             let alen = u16::from_be_bytes([header[3], header[4]]) as usize;
             let mut alert = vec![0u8; alen.min(2)];
@@ -1068,8 +1068,8 @@ async fn read_target_server_hello(
             body[1]
         );
     }
-    // 握手消息：type(1) + length(3) + 载荷(legacy_version 2B + random 32B
-    // + session_id + cipher_suite + compression + extensions)。
+        // handshake message: type(1) + length(3) + payload (legacy_version 2B + random 32B
+        // + session_id + cipher_suite + compression + extensions).
     if body[0] != 0x02 || body[4] != 0x03 || body[5] != 0x03 {
         log::debug!(
             "reality borrow: first handshake message is not a ServerHello \
@@ -1105,8 +1105,8 @@ async fn read_target_server_hello(
             "reality borrow: target SH ext type={etype} len={elen}"
         );
         match etype {
-            // supported_versions：ServerHello 携带单个 selected_version
-            //（2 字节，RFC 8446 §4.1.3，与 ClientHello 的列表格式不同）。
+        // supported_versions: ServerHello carries a single selected_version
+        // (2 bytes, RFC 8446 §4.1.3, unlike the ClientHello list format).
             43 if ds + 2 <= de => {
                 if body[ds] == 0x03 && body[ds + 1] == 0x04 {
                     tls13 = true;
@@ -1553,21 +1553,21 @@ mod tests {
             .unwrap();
     }
 
-    /// 缺省 short_ids（空列表）= 只接受全零 short_id（sing-box 行为）：
-    /// 全零客户端通过，非零 short_id 仍被拒绝。
+    /// Default short_ids (empty list) = accept only the all-zero short_id (sing-box behavior):
+    /// all-zero clients pass, non-zero short_ids are still rejected.
     #[test]
     fn short_ids_default_accepts_zero_only() {
         let mut cfg = server_config(&SERVER_PRIV);
         cfg.short_ids = vec![];
         let server = RealityServer::from_config(&cfg).unwrap();
 
-        // 全零 short_id（客户端未配置 short_id 时发送的值）→ 通过。
+        // all-zero short_id (the value a client sends when short_id is not configured) -> allowed.
         let hello = parse(&good_hello(NOW, &[0u8; 8]));
         server
             .authenticate_hello_at(&hello, i64::from(NOW) * 1000)
             .unwrap();
 
-        // 非零 short_id 不在（空的显式）列表里 → 拒绝。
+        // a non-zero short_id not in the (explicitly empty) list -> rejected.
         let hello = parse(&good_hello(NOW, &[0x01, 0x23, 0xab, 0xcd, 0, 0, 0, 0]));
         let err = server
             .authenticate_hello_at(&hello, i64::from(NOW) * 1000)
@@ -1575,10 +1575,10 @@ mod tests {
         assert!(err.contains("short_id"), "{err}");
     }
 
-    /// fallback dest 连不上（拒连）时快速返回，不挂起拼接。
+    /// If the fallback dest cannot be reached (connection refused), return quickly instead of hanging the splice.
     #[tokio::test]
     async fn splice_fallback_returns_on_dial_failure() {
-        // 占住一个端口再释放：连接它的行为是确定性的拒连。
+        // occupy a port then release it: connecting to it deterministically yields connection refused.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap();
@@ -1587,7 +1587,7 @@ mod tests {
 
         let server = test_server();
         let dest_addr = server.dest().to_string();
-        // 用拒连端口作为 dest。
+        // use the refusing port as dest.
         let mut cfg = server_config(&SERVER_PRIV);
         cfg.dest = addr.to_string();
         drop(dest_addr);
@@ -1848,8 +1848,8 @@ mod tests {
             .unwrap_err()
             .contains("server_names"));
 
-        // 空 short_ids 现在是合法的（缺省 = 只接受全零 short_id，
-        // 与 sing-box 一致；行为覆盖见 short_ids_default_accepts_zero_only）。
+        // empty short_ids is now valid (default = accept only the all-zero short_id,
+        // consistent with sing-box; behavior covered by short_ids_default_accepts_zero_only).
 
         let mut cfg = server_config(&SERVER_PRIV);
         cfg.short_ids = vec!["00112233445566778899".into()];
@@ -1961,10 +1961,10 @@ mod tests {
         }
     }
 
-    // -- ServerHello borrow (xtls/reality 目标站点借用) ----------------------
+    // -- ServerHello borrow (borrowing a target site's ServerHello) ----------------------
 
-    /// 构造一个可借用的目标站点 ServerHello 记录（TLS 1.3 + x25519 share +
-    /// 指定套件）。
+    /// Construct a borrowable target-site ServerHello record (TLS 1.3 + x25519 share +
+    /// specified cipher).
     fn fake_target_sh(cipher_id: u16) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.extend_from_slice(&TLS1_2_VERSION_BYTES);
@@ -1982,13 +1982,13 @@ mod tests {
         ext.extend_from_slice(&32u16.to_be_bytes());
         ext.extend_from_slice(&[9u8; 32]);
         ext.extend_from_slice(&43u16.to_be_bytes());
-        // ServerHello 的 selected_version = 2 字节，无列表长度。
+        // ServerHello's selected_version = 2 bytes, with no list length.
         ext.extend_from_slice(&2u16.to_be_bytes());
         ext.extend_from_slice(&[0x03, 0x04]);
         payload.extend_from_slice(&(ext.len() as u16).to_be_bytes());
         payload.extend_from_slice(&ext);
 
-        // 握手消息 = type(1) + length(3) + payload。
+        // handshake message = type(1) + length(3) + payload.
         let mut hs = Vec::new();
         hs.push(0x02);
         let plen = payload.len();
@@ -2005,8 +2005,8 @@ mod tests {
         rec
     }
 
-    /// 派生 dest：接受连接、读取（丢弃）客户端字节、回写伪造的目标
-    /// ServerHello 记录。
+    /// Derive the dest: accept the connection, read (discard) client bytes, and write back a forged target
+    /// ServerHello record.
     async fn spawn_fake_dest(cipher_id: u16) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2022,7 +2022,7 @@ mod tests {
                     let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
                         .await;
                     let _ = sock.write_all(&sh).await;
-                    // 保持半开片刻，等待服务端读取 SH。
+                    // stay half-open briefly, waiting for the server to read the SH.
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 });
             }
@@ -2030,7 +2030,7 @@ mod tests {
         port
     }
 
-    /// read_target_server_hello 解析伪造的目标 ServerHello 并提取套件/组。
+    /// read_target_server_hello parses the forged target ServerHello and extracts the cipher/group.
     #[tokio::test]
     async fn borrow_parses_target_server_hello() {
         let port = spawn_fake_dest(0x1302).await;
@@ -2047,7 +2047,7 @@ mod tests {
         assert_eq!(sh.group_id, GROUP_X25519_WIRE);
     }
 
-    /// 非借用形态：目标回了 TLS 1.2 记录 → None（降级到本地握手）。
+    /// non-borrowed shape: the target replies with a TLS 1.2 record -> None (fall back to the local handshake).
     #[tokio::test]
     async fn borrow_rejects_non_tls13_target() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2056,8 +2056,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
-                // TLS 1.2 风格的 ServerHello（legacy_version 0x0303 但
-                // supported_versions 不含 1.3）。
+                // TLS 1.2-style ServerHello (legacy_version 0x0303 but
+                // supported_versions does not contain 1.3).
                 let mut hs = Vec::new();
                 hs.push(0x02);
                 hs.extend_from_slice(&TLS1_2_VERSION_BYTES);
@@ -2081,7 +2081,7 @@ mod tests {
         assert!(read_target_server_hello(&mut dest).await.unwrap().is_none());
     }
 
-    /// borrow_server_hello 编排：dial → 回放 → 读取 → 校验（marker 套件）。
+    /// borrow_server_hello orchestration: dial -> replay -> read -> validate (marker cipher).
     #[tokio::test]
     async fn borrow_server_hello_end_to_end() {
         let marker = 0x1302;
@@ -2091,7 +2091,7 @@ mod tests {
         let server = RealityServer::from_config(&cfg).unwrap();
 
         let ctx = BorrowContext {
-            // 客户端必须提供 marker 套件与 x25519 组。
+            // the client must offer the marker cipher and the x25519 group.
             cipher_suites: vec![0x1301, marker],
             groups: vec![GROUP_X25519_WIRE],
         };
@@ -2103,7 +2103,7 @@ mod tests {
         assert_eq!(borrowed.cipher_id, marker);
         assert_eq!(borrowed.group_id, GROUP_X25519_WIRE);
 
-        // 不在客户端提供列表内的套件不可借用。
+        // a cipher not in the client's offered list cannot be borrowed.
         let ctx = BorrowContext {
             cipher_suites: vec![0x1301],
             groups: vec![GROUP_X25519_WIRE],

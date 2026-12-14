@@ -1266,7 +1266,7 @@ mod tests {
             .contains("63 bytes, want 64"));
     }
 
-    // -- fixture对拍: real production body + real signature header ----------
+    // -- fixture diff: real production body + real signature header ----------
 
     #[test]
     fn test_production_fixture_verifies_and_decodes() {

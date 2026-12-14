@@ -1,10 +1,13 @@
-# 节点池示例 —— 已脱敏！真实 server/password/sni 等不要提交进仓库。
-# 用法：把本文件复制到你的私有测试目录（仓库外），填入真实节点值。
-# 结构约定：
-#   - 每个被测节点一个 [[outbounds]]，建议带 tag（报告里用 tag 做行名）；
-#   - 可测节点 type ∈ {anytls, vless, mless, shadowsocks, ssh, quic}；
-#   - urltest/direct 会被自动跳过；
-#   - harness 测试时会把选中节点的 tag 强制改成 "test"（模板的 urltest 组引用它）。
+# Example node pool — SANITIZED! Never commit real server/password/sni values.
+# Usage: copy this file to your private test directory (outside the repo) and
+# fill in real node values.
+# Structure contract:
+#   - one [[outbounds]] per tested node; give it a tag (used as the report row
+#     name);
+#   - testable node types: {anytls, vless, mless, shadowsocks, ssh, quic};
+#   - urltest/direct are skipped automatically;
+#   - the harness forces the selected node's tag to "test" during the run
+#     (the template's urltest group references that tag).
 
 [[outbounds]]
 type = "anytls"

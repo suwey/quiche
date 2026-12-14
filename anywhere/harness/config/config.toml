@@ -1,13 +1,16 @@
-# anywhere conformance 测试的公共模板。
-# `##test node##` 是节点注入占位符（conformance 会把 outbounds.toml 里的节点
-# 逐个以 tag = "test" 注入进来），测哪个协议取决于节点池里有什么。
-# tun 不放进模板：矩阵测试全部走 socks5，tun 需要管理员权限且会劫持测试通道。
+# Common client template for the anywhere conformance harness.
+# `##test node##` is the node-injection placeholder (conformance injects each
+# node from outbounds.toml with tag = "test"); which protocol gets tested
+# depends on what the node pool contains.
+# tun is not put in the template: the matrix runs entirely over socks5, while
+# tun needs admin privileges and would hijack the test channel.
 
 [ui]
 listen = "0.0.0.0:9090"
 secret = "admin"
-# ssh 平台部署时会被 harness 自动改写为 <remote_dir>/ui；
-# mac 本机测试时这里需要指向真实存在的 UI 静态目录（不影响 client 起停）。
+# On ssh platforms the harness rewrites this to <remote_dir>/ui at deploy time;
+# for local mac tests it must point to an existing UI static dir (does not
+# affect client start/stop).
 serve_path = "/path/to/ui"
 
 [common]

@@ -1315,20 +1315,25 @@ async fn connect_front_tls(
     } else {
         crate::outbound::common::create_tls_stream_async(
             tcp,
-            host,
-            false,
-            false,
-            // pq_tls stays warn-only: fronts are signed-descriptor CDN
-            // endpoints (WssFrontConfig carries no pq_tls knob — the
-            // outbound's pq_tls governs the REALITY leg, not the front),
-            // and this dial is metadata/broker-level (ticket requests),
-            // not the user-configured main tunnel.
-            false,
-            None,
-            &crate::ech::EchOffer::None,
-            // WSS fronts are CDN endpoints, not the pinned relay origin —
-            // the outbound's certificate/certificate_pin never applies here.
-            None,
+            &crate::outbound::common::TlsDialParams {
+                sni: host,
+                // No browser fingerprint on the front leg: it dials the CDN
+                // with boring's own ClientHello.
+                fp: false,
+                insecure: false,
+                // pq_tls stays warn-only: fronts are signed-descriptor CDN
+                // endpoints (WssFrontConfig carries no pq_tls knob — the
+                // outbound's pq_tls governs the REALITY leg, not the front),
+                // and this dial is metadata/broker-level (ticket requests),
+                // not the user-configured main tunnel.
+                pq_tls: false,
+                fragment: None,
+                ech: &crate::ech::EchOffer::None,
+                // WSS fronts are CDN endpoints, not the pinned relay
+                // origin — the outbound's certificate/certificate_pin never
+                // applies here.
+                trust: None,
+            },
         )
         .await
         .map(FrontTlsStream::Fragmented)

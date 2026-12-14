@@ -187,9 +187,9 @@ impl SsUdpRelay {
     /// Build an encrypted AES UDP packet (client → server).
     ///
     /// Wire layout (mirrors sing-shadowsocks2 `clientPacketConn`):
-    /// `ECB(sessionId||packetId) || [EIH 块...] || AEAD(请求体)`。多段
-    /// password 时包头后插入 EIH 块（sing 多用户服务器识别用户用）；
-    /// 单段密码无 EIH，与旧布局字节一致。
+    /// `ECB(sessionId||packetId) || [EIH blocks...] || AEAD(body)`. For multi-segment
+    /// passwords an EIH block is inserted after the header (for sing multi-user servers to identify users);
+    /// single-segment passwords have no EIH and are byte-identical to the old layout.
     fn encrypt_packet_aes(&self, payload: &[u8], dest: &Destination) -> Vec<u8> {
         // 1. Packet header: sessionId(8 BE) || packetId(8 BE)
         let mut hdr = [0u8; 16];
@@ -811,8 +811,8 @@ mod tests {
         assert_eq!(parsed_payload, payload);
     }
 
-    /// 多段 password（iPSK:用户PSK）的加密包：包头后带 EIH 块，请求体用
-    /// 末段 PSK 派生密钥（sing 多用户服务器布局）。
+    /// Encrypted packet for a multi-segment password ("iPSK:userPSK"): EIH block after the header, body encrypted with
+    /// the last PSK segment (sing multi-user server layout).
     #[tokio::test]
     async fn test_aes_multi_psk_encrypt_round_trip() {
         use base64::Engine;
@@ -835,7 +835,7 @@ mod tests {
 
         let packet = relay.encrypt_packet_aes(payload, &dest);
 
-        // 1. ECB 解包头（首段 PSK 加密，udp_block_encryptor 同钥）。
+        // 1. ECB-decrypt the header (encrypted with the first PSK segment, same key as udp_block_encryptor).
         let mut hdr = [0u8; 16];
         hdr.copy_from_slice(&packet[..16]);
         method.udp_block_encryptor().decrypt_block(&mut hdr);
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(session_id, expected_session_id);
         assert_eq!(packet_id, 0);
 
-        // 2. EIH 块校验：AES_dec(psk_0, block) ⊕ hdr == blake3(psk_1)[:16]。
+        // 2. EIH block check: AES_dec(psk_0, block) ^ hdr == blake3(psk_1)[:16].
         let mut block = [0u8; 16];
         block.copy_from_slice(&packet[16..32]);
         let ecb = crate::outbound::shadowsocks::cipher::AesEcb::new(&ipsk);
@@ -862,7 +862,7 @@ mod tests {
         };
         assert_eq!(block, expected_hash, "UDP EIH block mismatch");
 
-        // 3. 请求体 AEAD（末段 PSK 派生密钥，nonce = 包头[4..16]）。
+        // 3. Body AEAD (key derived from the last PSK segment, nonce = header[4..16]).
         let sk = method.session_key(&hdr[0..8]);
         let aead = method.create_aead(&sk);
         let plain = aead.open(&hdr[4..16], &packet[32..]).unwrap();

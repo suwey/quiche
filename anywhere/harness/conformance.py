@@ -1418,9 +1418,9 @@ def render_html(platform_results: list[dict], params: dict) -> str:
  sites: {', '.join(site_label(u) for u in params['sites'])}</p>
 <p><span class="chip ok">{passed} passed</span><span class="chip bad">{failed} failed</span>
  <span class="chip na">{skipped} skipped</span></p>
-<h2>延迟对比（p50，按站点分组）</h2>
+<h2>Latency comparison (p50, grouped by site)</h2>
 {_svg_bars(platform_results, params)}
-<h2>探测时间线</h2>
+<h2>Probe timeline</h2>
 {''.join(tl_rows)}
 <h2>per-node detail</h2>
 <table><tr><th>platform</th><th>node</th><th>type</th><th>server</th>

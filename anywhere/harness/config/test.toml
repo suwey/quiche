@@ -1,25 +1,32 @@
-# 测试参数 + 平台清单。复制到私有测试目录后填真实值（此文件中的
-# 路径/主机均为占位）。优先级：CLI 参数 > 各平台段 > [test] 全局默认。
+# Test parameters + platform list. Copy to your private test directory and
+# fill in real values (all paths/hosts in this file are placeholders).
+# Precedence: CLI args > per-platform sections > [test] global defaults.
 
 [test]
-count = 4                       # 默认模式：每站点探测次数（回归用，快）
-                                # 持续模式只经 CLI 进入：--duration / -d <秒>
-                                # （按 interval_ms 匀速探测满时长，图表为时间序列）
-probe_timeout_s = 10            # 单次探测超时，独立计时；count 模式不设总时长上限
-interval_ms = 500               # 探测间隔（两种模式共用）
+count = 4                       # Default mode: probes per site (fast, for
+                                # regression). Duration mode is CLI-only:
+                                # --duration / -d <seconds> (probes at
+                                # interval_ms for the full duration; the chart
+                                # becomes a time series)
+probe_timeout_s = 10            # Per-probe timeout, timed independently; no
+                                # total-time cap in count mode
+interval_ms = 500               # Probe interval (shared by both modes)
 connect_timeout_s = 5
-pass_ratio = 0.8                # 节点判定：每站点成功率阈值
+pass_ratio = 0.8                # Node verdict: per-site success-rate threshold
 
-# 平台段：有该段才会被测；arch 决定 -r releases 里取哪个架构的产物。
-# CLI: --platform windows,android-armv7（逗号分隔，可带 -arch 后缀；
-#      CLI 指定的 arch 与下面声明的 arch 冲突时直接报错不跑）。
+# Platform sections: a section means that platform gets tested; arch decides
+# which artifact is picked from -r releases.
+# CLI: --platform windows,android-armv7 (comma separated, optional -arch
+# suffix; a CLI arch that conflicts with the one declared below aborts the
+# run with an error).
 
 [mac]
 arch = "arm64"                          # arm64 | x64
-file = "/absolute/path/to/anywhere"     # 本机二进制（debug 或 releases 解包）
+file = "/absolute/path/to/anywhere"     # Local binary (debug or unpacked from releases)
 
 [windows]
-ssh = "user@windows-box.lan"            # 免密 ssh；部署目录由 <平台>.toml 的 serve_path 决定
+ssh = "user@windows-box.lan"            # Passwordless ssh; deploy dir comes from
+                                        # <platform>.toml's serve_path
 arch = "x64"                            # x64 | arm64
 
 [linux]
@@ -27,6 +34,7 @@ ssh = "user@linux-box.lan"
 arch = "x64"                            # x64 | arm64 | armv7
 
 [android]
-adb = ""                                # 空 = 自动取唯一在线设备，或填 serial/ip
+adb = ""                                # Empty = auto-pick the single online
+                                        # device, or set serial/ip
 arch = "arm64"                          # arm64 | armv7 | x64
-file = "/absolute/path/to/android/anywhere"   # cargo ndk 产出的裸二进制（非 .apk）
+file = "/absolute/path/to/android/anywhere"   # Raw binary from cargo ndk (not the .apk)

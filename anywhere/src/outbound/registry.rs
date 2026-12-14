@@ -218,6 +218,7 @@ impl OutboundRegistry {
     /// - anytls: unconditionally dials `create_tls_stream` — always TLS, no
     ///   plaintext shape, nothing to check.
     /// - reality: TLS by definition.
+    ///
     /// Everything else (shadowsocks SS2022, carrier, ssh, xdns/xicmp,
     /// quic/masque) has its own crypto or is QUIC-based and is
     /// deliberately outside the TLS baseline (docs/pq-tls-audit.md §5).

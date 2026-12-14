@@ -994,10 +994,10 @@ mod tests {
 
         let raw_header = [0xA5u8; 16];
         let eih = method.generate_udp_eih(&raw_header);
-        // (N-1) * 16 = 2 块。
+        // (N-1) * 16 = 2 blocks.
         assert_eq!(eih.len(), 32);
 
-        // 逐块独立验证：block_i = AES_enc(psk_i, h(psk_{i+1}) ⊕ raw_header)。
+        // verify each block independently: block_i = AES_enc(psk_i, h(psk_{i+1}) ^ raw_header).
         let psks = [psk0, psk1, psk2];
         for i in 0..2 {
             let mut expected = psk_identity_hash(&psks[i + 1]);

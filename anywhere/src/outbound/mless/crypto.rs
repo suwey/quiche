@@ -254,12 +254,12 @@ mod crypto_trait_tests {
         let mut obf = Obfuscation::new("00000000-0000-4000-8000-000000000000");
         let payload = b"reset test";
 
-        // 先加密两次（counter 递增，密文不同）
+        // encrypt twice first (counter increments, ciphertext differs)
         let ct1 = CryptoLayer::encrypt(&mut obf, payload).await.unwrap();
         obf.reset();
         let ct2 = CryptoLayer::encrypt(&mut obf, payload).await.unwrap();
 
-        // reset 后 counter 回到 0，应该产生相同的密文
+        // after reset the counter returns to 0 and should produce the same ciphertext
         assert_eq!(ct1, ct2);
     }
 }

@@ -1,14 +1,14 @@
-# Mless 服务端最简配置（VLESS over 多路复用 WebSocket，带 per-frame XOR 混淆）。
+# Minimal Mless server configuration (VLESS over multiplexed WebSocket, per-frame XOR obfuscation).
 #
-# 客户端侧参考 anytls-client.toml / vless-client.toml 的风格，对应的 outbound 写法：
+# For the client side follow anytls-client.toml / vless-client.toml; the matching outbound:
 #   [[outbounds]]
 #   type = "mless"
-#   server = "<本机地址>:8443"
-#   password = "b831381d-6324-4d53-ad4f-8cda48b30811"   # password 即 VLESS UUID，
-#                                                       # 同时派生混淆密钥
-#   sni = "localhost"        # 域名证书填证书域名，IP + insecure = true 可省
-#   insecure = true          # 自签证书时需要
-#   tls_fragment = false     # 服务端同机时建议关闭分片
+#   server = "<local address>:8443"
+#   password = "b831381d-6324-4d53-ad4f-8cda48b30811"   # password is the VLESS UUID,
+#                                                       # also derives the obfuscation key
+#   sni = "localhost"        # for a domain cert use its domain; IP + insecure = true can omit
+#   insecure = true          # needed with a self-signed cert
+#   tls_fragment = false     # recommended when the server is co-located
 #   [outbounds.transport]
 #   type = "ws"
 #   [outbounds.transport.ws]
@@ -16,8 +16,8 @@
 
 [[users]]
 name = "alice"
-# password 直接作为 VLESS UUID（与 outbound 的解析一致），同时用于派生
-# per-frame XOR 混淆密钥：SHA-256(uuid字符串 || "anywhere-obfuscation-v1")。
+# password is used directly as the VLESS UUID (same parsing as the outbound) and also to derive
+# the per-frame XOR key: SHA-256(uuid string || "anywhere-obfuscation-v1").
 password = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 [[inbounds]]
@@ -31,8 +31,8 @@ type = "ws"
 
 [inbounds.transport.ws]
 path = "/ws"
-# 可选：校验客户端请求的 Host 头（与 outbound 的 Host/SNI 一致）；
-# 不配置则接受任意 Host（CDN 回源改写 Host 的场景）。
+# Optional: validate the client's Host header (matching the outbound Host/SNI);
+# when unset, any Host is accepted (CDN origin pulls may rewrite Host).
 # headers = { Host = "localhost" }
 
 [[outbounds]]

@@ -9,9 +9,9 @@ use std::io;
 
 use async_trait::async_trait;
 
-// ========== 传输层 Trait ==========
+// ========== Transport layer traits ==========
 
-/// 上行写入器：把数据写到远端
+/// Uplink writer: writes data to the remote end
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
 pub trait UplinkWriter: Send {
@@ -19,33 +19,33 @@ pub trait UplinkWriter: Send {
     async fn shutdown(&mut self) -> io::Result<()>;
 }
 
-/// 下行读取器：从远端读数据
+/// Downlink reader: reads data from the remote end
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
 pub trait DownlinkReader: Send {
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
-/// 传输会话：一条逻辑连接
+/// Transport session: one logical connection
 ///
-/// 对称传输（WS、stream-one）：uplink 和 downlink 共享同一条连接
-/// 非对称传输（stream-up、packet-up）：uplink 和 downlink 是独立连接
+/// Symmetric transport (WS, stream-one): uplink and downlink share one connection
+/// Asymmetric transport (stream-up, packet-up): uplink and downlink are separate connections
 ///
-/// M0 阶段：仅定义，不创建新实现。WsTransportSession 适配现有 WsStream。
+/// M0 phase: definitions only, no new implementations. WsTransportSession adapts the existing WsStream.
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
 pub trait TransportSession: Send {
-    /// 获取上行写入器
+    /// Get the uplink writer
     async fn uplink(&mut self) -> io::Result<Box<dyn UplinkWriter>>;
-    /// 获取下行读取器
+    /// Get the downlink reader
     async fn downlink(&mut self) -> io::Result<Box<dyn DownlinkReader>>;
-    /// 关闭整个会话
+    /// Close the whole session
     async fn close(&mut self) -> io::Result<()>;
-    /// 传输类型标识（用于日志/诊断）
+    /// Transport type identifier (for logs/diagnostics)
     fn kind(&self) -> &'static str;
 }
 
-/// 传输创建上下文
+/// Transport creation context
 #[derive(Clone)]
 pub struct TransportContext {
     pub server: String,
@@ -66,7 +66,7 @@ pub struct TransportContext {
     pub trust: Option<std::sync::Arc<crate::certpin::TrustConfig>>,
 }
 
-/// 传输层工厂 trait（M0 定义但不使用）
+/// Transport layer factory trait (defined in M0 but unused)
 #[allow(dead_code)]
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
@@ -80,7 +80,7 @@ pub trait TransportFactory: Send + Sync {
     }
 }
 
-/// 传输层错误（M0 定义但不使用）
+/// Transport layer error (defined in M0 but unused)
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum TransportError {

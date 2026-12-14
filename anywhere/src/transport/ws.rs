@@ -1005,7 +1005,7 @@ mod early_data_tests {
         // Valid base64url chars but invalid length.
         assert!(decode_early_data("a").is_none());
         // Non-base64 characters.
-        assert!(decode_early_data("不是base64!").is_none());
+        assert!(decode_early_data("not base64!").is_none());
     }
 
     #[test]
@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn upgrade_error_hint_extracts_edge_error_code() {
-        // Cloudflare's restricted-edge shape (the 优选IP 1034 case): the
+        // Cloudflare's restricted-edge shape (the optimized-IP 1034 case): the
         // body must be anchored at `error code`, not the response preamble.
         assert_eq!(
             compact_error_body(b"error code: 1034\r\n\r\n"),

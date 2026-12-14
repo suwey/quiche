@@ -542,13 +542,14 @@ if [[ "$PACK" == "true" ]]; then
     # as Kotlin's copyUiAssets) for serving.
     UI_SRC="$ANDROID_PROJECT/app/src/main/assets/ui"
     if [[ -d "$UI_SRC" ]]; then
-        rm -rf "$STAGE/ui"
-        cp -R "$UI_SRC" "$STAGE/ui"
-        if [[ -d "$STAGE/ui/nuxt" ]]; then
-            mv "$STAGE/ui/nuxt" "$STAGE/ui/_nuxt"
-        fi
-        COPYFILE_DISABLE=1 tar --exclude='._*' -czf "$REL_DIR/anywhere-v${VERSION}-ui.tgz" -C "$STAGE" ui
-        rm -rf "$STAGE/ui"
+        # Tarred straight out of the assets tree, with tar's own path
+        # substitution (-s, macOS bsdtar) doing the nuxt -> _nuxt rename.
+        # Staging a copy of the ~160-file UI tree and then deleting it again
+        # tripped bulk-delete guards in sandboxed runs, which aborted the pack
+        # step (exit 2) after the archive was already on disk.
+        COPYFILE_DISABLE=1 tar --exclude='._*' -s ',^ui/nuxt,ui/_nuxt,' \
+            -czf "$REL_DIR/anywhere-v${VERSION}-ui.tgz" \
+            -C "$ANDROID_PROJECT/app/src/main/assets" ui
         echo "  ✅ anywhere-v${VERSION}-ui.tgz"
     else
         echo "  ⚠ UI assets not found at $UI_SRC, ui artifact skipped"

@@ -1,6 +1,6 @@
-//! 连接管理层接口
+//! Connection management layer interface
 //!
-//! 职责：创建、池化、回收传输会话
+//! Responsibilities: create, pool, and recycle transport sessions
 //! M6: AsymmetricConnectionManager for stream-up/packet-up.
 pub mod asymmetric;
 pub mod pool;
@@ -9,23 +9,23 @@ use async_trait::async_trait;
 
 use crate::transport::TransportSession;
 
-/// 连接管理器接口
+/// Connection manager interface
 #[allow(clippy::double_must_use)] // async_trait expands to a must_use impl over an already-must_use Result
 #[async_trait]
 pub trait ConnectionManager: Send + Sync {
-    /// 获取一条可用的传输会话（上行）
+    /// Acquire an available transport session (uplink)
     async fn acquire_uplink(
         &self,
     ) -> Result<Box<dyn TransportSession>, ConnError>;
-    /// 获取一条可用的传输会话（下行）
+    /// Acquire an available transport session (downlink)
     async fn acquire_downlink(
         &self,
     ) -> Result<Box<dyn TransportSession>, ConnError>;
-    /// 释放一条传输会话
+    /// Release a transport session
     async fn release(&self, session: Box<dyn TransportSession>);
-    /// 健康检查
+    /// Health check
     fn is_healthy(&self) -> bool;
-    /// 强制关闭所有连接
+    /// Force-close all connections
     async fn shutdown(&self);
 }
 
