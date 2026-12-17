@@ -77,6 +77,9 @@ pub enum StatusEvent {
     Notice { level: NoticeLevel, msg: String },
     NodeChanged { tag: String },
     ModeChanged { mode: String },
+    /// Network snapshot (see `crate::netinfo`); re-emitted whenever the
+    /// watcher sees the uplink change.
+    Net(crate::netinfo::NetInfo),
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +101,11 @@ pub struct EngineStatus {
     pub notices: Vec<Notice>,
     pub selected_node: Option<String>,
     pub mode: String,
+    /// Latest network snapshot (`netinfo`): local v4/v6 + NAT verdict,
+    /// re-probed on uplink change. Absent until the first probe finishes
+    /// (and in Kotlin-written pre-engine status files).
+    #[serde(default)]
+    pub net: Option<crate::netinfo::NetInfo>,
 }
 
 impl Default for EngineStatus {
@@ -109,6 +117,7 @@ impl Default for EngineStatus {
             notices: Vec::new(),
             selected_node: None,
             mode: "rule".into(),
+            net: None,
         }
     }
 }
@@ -402,6 +411,9 @@ impl StatusSink for CacheStore {
                 },
                 StatusEvent::ModeChanged { mode } => {
                     s.mode = mode.clone();
+                },
+                StatusEvent::Net(info) => {
+                    s.net = Some(info.clone());
                 },
             }
         }

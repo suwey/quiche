@@ -1154,7 +1154,7 @@ impl GeoRuleSet {
     /// non-fake-ip A record of the first upstream that answers, in answer
     /// order; tries each upstream in order. Empty means "no bypass answer",
     /// which sends the caller to the system resolver.
-    async fn resolve_bypass(
+    pub(crate) async fn resolve_bypass(
         host: &str, dns_plain: &[std::net::SocketAddr],
     ) -> Vec<std::net::IpAddr> {
         use crate::dns::wire::build_a_query;

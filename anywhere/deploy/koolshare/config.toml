@@ -77,7 +77,7 @@ path = "/"
 headers = { Host = "h.c.c" }
 
 # [outbounds.xmux]
-# pool_size = 5
+# pool_size = 10
 
 [[outbounds]]
 type = "vless"

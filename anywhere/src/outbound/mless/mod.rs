@@ -156,12 +156,12 @@ impl MlessOutboundClient {
         let uuid = parse_uuid(uuid_str)?;
         let uuid_str = uuid_str.to_string();
 
-        // Determine pool size from [outbounds.xmux].pool_size (default: 5).
+        // Determine pool size from [outbounds.xmux].pool_size (default: 10).
         let pool_size = cfg
             .xmux
             .as_ref()
             .and_then(|x| x.pool_size)
-            .unwrap_or(5)
+            .unwrap_or(10)
             .max(1);
         let max_streams = cfg
             .xmux

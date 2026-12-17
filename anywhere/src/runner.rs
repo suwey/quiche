@@ -439,6 +439,31 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
         v
     };
     log::info!("Geo refresh DNS upstreams: {:?}", dns_plain);
+
+    let mut tasks = Vec::new();
+
+    // Network snapshot (local v4/v6 + NAT verdict) for the log and
+    // engine_status.json, re-taken whenever the uplink changes: an Android
+    // Wi-Fi↔cellular switch restarts neither VpnService nor the engine, so a
+    // startup-only probe leaves the app showing the previous network forever.
+    //
+    // Placed here for two reasons: still before any routing work (stale-route
+    // sweep, uplink gate, TUN setup), so a desktop's interface list is the
+    // machine as it was; and after `dns_plain` exists, because the STUN
+    // hostnames must resolve through the bypass path — under our own Android
+    // TUN the system resolver answers fake-ip 198.18.0.0/15 for every name,
+    // which reads as "no STUN server answers". Spawned rather than awaited so
+    // startup is never gated on STUN, and pushed onto `tasks` so the shutdown
+    // abort below takes the watcher with every other background loop (on
+    // Android it dies with the runtime instead — same effect).
+    {
+        let target = crate::netinfo::ProbeTarget::from_config(&config);
+        tasks.push(tokio::spawn(crate::netinfo::watch(
+            target,
+            dns_plain.clone(),
+            sink.clone(),
+        )));
+    }
     log::info!("Loading rules...");
     let rules = Arc::new(
         Rules::from_config(
@@ -463,8 +488,6 @@ pub async fn run(opts: RunOptions) -> Result<(), Box<dyn std::error::Error>> {
     ));
     log::info!("All rules initialized");
     crate::crash_report::set_stage("rules initialized");
-
-    let mut tasks = Vec::new();
 
     // --- Command bus and event bus ---
     let (cmd_tx, mut cmd_rx) =

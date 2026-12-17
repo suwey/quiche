@@ -290,41 +290,45 @@ fn is_unicast_link_local_v6(addr: Ipv6Addr) -> bool {
     (u16::from_be_bytes([octets[0], octets[1]]) & 0xffc0) == 0xfe80
 }
 
+/// One enumerated host address, plus the single interface flag the startup
+/// snapshot needs: whether it sits on a point-to-point link (a tunnel)
+/// rather than a broadcast LAN segment.
+pub(crate) struct HostAddr {
+    pub ip: IpAddr,
+    pub pointopoint: bool,
+}
+
+pub(crate) fn interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
+    interface_hosts(exclude_ifaces).into_iter().map(|host| host.ip).collect()
+}
+
 /// Enumerate usable interface addresses (name-filtered), platform dispatch.
-fn interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
-    #[cfg(all(unix, not(target_os = "android")))]
-    return unix_interface_addrs(exclude_ifaces);
+///
+/// Android included: bionic exposes `getifaddrs`/`freeifaddrs` from API 24
+/// and the `libc` crate declares them for android (they live in
+/// `unix/linux_like/mod.rs`, which android shares with linux), so the same
+/// walk works — the crate's minSdk is 29. The earlier empty-list stub was
+/// written against a stale belief that libc had no binding, which silently
+/// disabled local v4/v6 candidates (and the startup network snapshot) on
+/// every Android run; the real requirement was the NDK API level at LINK
+/// time, fixed in `scripts/build_on_mac.sh` (`--platform`).
+pub(crate) fn interface_hosts(exclude_ifaces: &[String]) -> Vec<HostAddr> {
+    #[cfg(unix)]
+    return unix_interface_hosts(exclude_ifaces);
 
     #[cfg(target_os = "windows")]
-    return windows_interface_addrs(exclude_ifaces);
+    return windows_interface_hosts(exclude_ifaces);
 
-    #[cfg(target_os = "android")]
-    {
-        // bionic only exposes getifaddrs from API 24 and the libc crate does
-        // not declare it for android; interface enumeration belongs in the
-        // JNI layer there. Reflexive candidates still work via STUN.
-        if !exclude_ifaces.is_empty() {
-            log::debug!(
-                "p2p: interface candidate gathering not implemented on \
-                 android; relying on STUN reflexive candidates"
-            );
-        }
-        return Vec::new();
-    }
-
-    #[cfg(not(any(
-        all(unix, not(target_os = "android")),
-        target_os = "windows",
-        target_os = "android"
-    )))]
+    #[cfg(not(any(unix, target_os = "windows")))]
     return Vec::new();
 }
 
-/// macOS/Linux/BSD: walk getifaddrs and collect (name-filtered) v4/v6
-/// addresses. libc is already a workspace dependency (IP_BOUND_IF, TCP
-/// keepalive in outbound/common.rs), so no new interface-listing crate.
-#[cfg(all(unix, not(target_os = "android")))]
-fn unix_interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
+/// Unix (incl. Android/bionic): walk getifaddrs and collect (name-filtered)
+/// addresses with their point-to-point flag. libc is already a workspace
+/// dependency (IP_BOUND_IF, TCP keepalive in outbound/common.rs), so no new
+/// interface-listing crate.
+#[cfg(unix)]
+fn unix_interface_hosts(exclude_ifaces: &[String]) -> Vec<HostAddr> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `ifap` is the documented out-parameter; on failure it stays
     // untouched and we bail out before ever freeing.
@@ -372,7 +376,14 @@ fn unix_interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
                     continue;
                 },
             };
-            out.push(ip);
+            // TUN/tap/utun/VpnService interfaces are point-to-point; a
+            // broadcast flag would mean a real LAN segment. The snapshot uses
+            // this to keep a third-party tunnel's address from being reported
+            // as the device address.
+            let pointopoint = ((ifa.ifa_flags as u32)
+                & (libc::IFF_POINTOPOINT as u32))
+                != 0;
+            out.push(HostAddr { ip, pointopoint });
         }
         cursor = ifa.ifa_next;
     }
@@ -383,8 +394,15 @@ fn unix_interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
 
 /// Windows: reuse the pure-iphlpapi adapter enumeration from the TUN
 /// platform layer; name exclusions map through `adapter_index_by_name`.
+///
+/// `AdapterAddresses` carries only `ifindex` + `addrs`, no `IfType`, so the
+/// point-to-point signal is unavailable here (every host reports `false`).
+/// Anywhere's own tunnel is still excluded on Windows — `netinfo` drops the
+/// resolved `TunConfig` addresses, which covers default and configured
+/// alike. Third-party adapters would need `IF_TYPE_TUNNEL` plumbed through
+/// `windows_route::collect_adapter_addresses` first.
 #[cfg(target_os = "windows")]
-fn windows_interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
+fn windows_interface_hosts(exclude_ifaces: &[String]) -> Vec<HostAddr> {
     use crate::inbound::tun::platform::windows_route;
 
     let excluded_indexes: HashSet<u32> = exclude_ifaces
@@ -395,6 +413,7 @@ fn windows_interface_addrs(exclude_ifaces: &[String]) -> Vec<IpAddr> {
         .into_iter()
         .filter(|adapter| !excluded_indexes.contains(&adapter.ifindex))
         .flat_map(|adapter| adapter.addrs)
+        .map(|ip| HostAddr { ip, pointopoint: false })
         .collect()
 }
 
@@ -593,7 +612,11 @@ mod tests {
         // enumerator with a bogus name filter still finds the same addrs.
         #[cfg(all(unix, not(target_os = "android")))]
         {
-            let bogus = unix_interface_addrs(&["definitely-not-an-iface".into()]);
+            let bogus: Vec<IpAddr> =
+                unix_interface_hosts(&["definitely-not-an-iface".into()])
+                    .into_iter()
+                    .map(|host| host.ip)
+                    .collect();
             let bogus_set: HashSet<IpAddr> = bogus.into_iter().collect();
             for addr in all_addrs {
                 assert!(

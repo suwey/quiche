@@ -19,6 +19,7 @@ pub mod ech;
 pub mod fingerprint;
 pub mod http_client;
 pub mod inbound;
+pub mod netinfo;
 pub mod obfuscation;
 pub mod openrung;
 pub mod outbound;

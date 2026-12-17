@@ -333,18 +333,24 @@ for target in "${TARGETS[@]}"; do
 
     cd "$RUST_PROJECT"
 
+    # Android API level for the NDK stub libc. Must be explicit: cargo-ndk
+    # defaults to 21, and the API-21 stub has no getifaddrs/freeifaddrs
+    # (bionic added them in 24), so p2p::candidate::interface_addrs compiles
+    # (libc declares them) and then fails at LINK. 29 matches the app's
+    # minSdk, so the stub exposes everything the APK can actually call.
+    ANDROID_API="${ANDROID_API:-29}"
     # cargo-ndk simplifies Android cross-compilation (installs with: cargo install cargo-ndk)
     # It handles setting CC, CXX, and linker for the NDK automatically.
     if command -v cargo-ndk &>/dev/null; then
-        cargo ndk -t "$target" rustc $PROFILE_FLAG -p anywhere --lib \
-            --crate-type cdylib
-        cargo ndk -t "$target" rustc $PROFILE_FLAG -p anywhere \
-            --bin anywhere
+        cargo ndk -t "$target" --platform "$ANDROID_API" rustc $PROFILE_FLAG \
+            -p anywhere --lib --crate-type cdylib
+        cargo ndk -t "$target" --platform "$ANDROID_API" rustc $PROFILE_FLAG \
+            -p anywhere --bin anywhere
     else
         # Fallback: manual cargo build with NDK linker
-        export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang"
-        export CC_armv7_linux_androideabi="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi24-clang"
-        export CC_x86_64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/x86_64-linux-android24-clang"
+        export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android$ANDROID_API-clang"
+        export CC_armv7_linux_androideabi="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi$ANDROID_API-clang"
+        export CC_x86_64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/x86_64-linux-android$ANDROID_API-clang"
 
         cargo build --target "$target" $PROFILE_FLAG -p anywhere
     fi

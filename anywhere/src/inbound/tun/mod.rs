@@ -180,8 +180,8 @@ pub struct TunConfig {
 /// (`default_direct` / `default_direct_v6`). UDP `connect()` is a pure
 /// kernel route lookup: no packets are sent, no reply is awaited, so the
 /// probe generates no traffic and returns instantly with the verdict.
-const UPLINK_PROBE_V4: (&str, &str) = ("IPv4", "223.5.5.5:53");
-const UPLINK_PROBE_V6: (&str, &str) = ("IPv6", "[2400:3200::1]:53");
+pub(crate) const UPLINK_PROBE_V4: (&str, &str) = ("IPv4", "223.5.5.5:53");
+pub(crate) const UPLINK_PROBE_V6: (&str, &str) = ("IPv6", "[2400:3200::1]:53");
 
 /// A boxed route-probe future: `Ok` = the family has a route on the
 /// physical uplink, `Err` = the reason it does not.
@@ -287,6 +287,24 @@ async fn probe_uplink_family(target: String) -> Result<(), String> {
     sock.connect(addr)
         .await
         .map_err(|e| format!("connect: {e}"))
+}
+
+/// The source address the kernel picks for `target`, using the same bypass
+/// route lookup as [`probe_uplink_family`] (a connected UDP socket triggers a
+/// route decision and sends nothing, so this is instant).
+///
+/// This is the only dependable answer to "what is this host's address": on
+/// Android a mobile interface (`rmnet_dataN`, flags just `UP,LOWER_UP`, a /32)
+/// stays up beside WLAN and outranks it in any enumeration order, and the
+/// VPN's own `tun0` outranks both. `None` when that family has no route.
+pub(crate) async fn uplink_source_addr(target: SocketAddr) -> Option<IpAddr> {
+    let sock = crate::outbound::common::bind_udp_bypass(
+        crate::outbound::common::wildcard_bind_addr_for(target),
+    )
+    .await
+    .ok()?;
+    sock.connect(target).await.ok()?;
+    sock.local_addr().ok().map(|local| local.ip())
 }
 
 impl TunConfig {

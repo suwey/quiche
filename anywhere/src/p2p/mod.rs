@@ -72,6 +72,24 @@ pub use sock::PunchSocket;
 /// each unresolvable server is skipped with a warning — because STUN
 /// discovery is never fatal (v6-direct punching needs none).
 pub async fn resolve_stun_servers(servers: &[String]) -> Vec<SocketAddr> {
+    resolve_stun_servers_via(servers, &[]).await
+}
+
+/// `resolve_stun_servers` with the engine's plain DNS upstreams.
+///
+/// The hostname branch then resolves the way the geo refresh does: a bypass
+/// UDP query first (which is fake-ip-rejected by construction), system
+/// resolver only as fallback. Without `dns_plain` a hostname goes straight to
+/// getaddrinfo — and under our own Android TUN that query is hijacked into
+/// `198.18.0.0/15`, i.e. an address no STUN server lives at, so discovery
+/// answers nothing and the failure looks like a dead server. Callers that run
+/// once the DNS plane exists (hub, leaf, startup snapshot) should pass the
+/// same list the runner builds for geo refresh. The bypass path is
+/// A-records only, so an IPv6-only STUN hostname still lands on the system
+/// resolver.
+pub async fn resolve_stun_servers_via(
+    servers: &[String], dns_plain: &[SocketAddr],
+) -> Vec<SocketAddr> {
     use std::net::ToSocketAddrs;
     const DEFAULT_STUN_PORT: u16 = 3478;
 
@@ -93,9 +111,26 @@ pub async fn resolve_stun_servers(servers: &[String]) -> Vec<SocketAddr> {
             out.push(addr);
             continue;
         }
+        // Split back into host + port: the bypass resolver takes a name and
+        // the port is ours to reattach.
+        let (host, port_str) = normalized
+            .rsplit_once(':')
+            .unwrap_or((normalized.as_str(), ""));
+        let port =
+            port_str.parse::<u16>().unwrap_or(DEFAULT_STUN_PORT);
+        if !dns_plain.is_empty() {
+            let bypass =
+                crate::rules::geo::GeoRuleSet::resolve_bypass(host, dns_plain)
+                    .await;
+            if let Some(ip) = bypass.first() {
+                out.push(SocketAddr::new(*ip, port));
+                continue;
+            }
+        }
+        let lookup = normalized.clone();
         let lookup =
             tokio::task::spawn_blocking(move || {
-                normalized.to_socket_addrs()
+                lookup.to_socket_addrs()
                     .map(|it| it.collect::<Vec<SocketAddr>>())
             })
             .await;

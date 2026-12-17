@@ -40,6 +40,16 @@ class ProxyVpnService : VpnService() {
         const val ACTION_STOP = "com.anywhere.android.STOP"
         private const val PREFS_NAME = "anywhere_state"
         private const val KEY_SHOULD_RUN = "should_run"
+
+        /**
+         * Wall clock of the most recent `startEngine` call, i.e. of the run
+         * whose `started_at` the engine writes into engine_status.json. The
+         * file outlives a restart, so without this the Activity can display
+         * the previous run's network probe (observed: a stale `10.0.0.1`
+         * staying on screen after a build that reports a different address).
+         */
+        @Volatile
+        var engineLaunchedAt = 0L
     }
 
     private var tunFd: ParcelFileDescriptor? = null
@@ -167,6 +177,8 @@ class ProxyVpnService : VpnService() {
         java.io.File(cacheDir, "rule_set").mkdirs()
         // Copy bundled UI assets to filesDir/ui (for ServeDir)
         copyUiAssets()
+        // Covers every start path (first start and web-UI restart alike).
+        engineLaunchedAt = System.currentTimeMillis()
         val ret = EngineBridge.startEngine(config, fd, cacheDir, this)
 
         if (ret == 0) {
@@ -374,6 +386,33 @@ class ProxyVpnService : VpnService() {
         return VPN_ADDRESS  // fallback to 10.0.0.1
     }
 
+    /**
+     * Global-unicast IPv6 on a non-VPN interface, or null when the network
+     * has none. Link-local and ULA are skipped because a peer cannot route to
+     * either — the same rule the engine's candidate gathering applies
+     * (`p2p::candidate::classify_v6`).
+     */
+    private fun getLocalIpv6(): String? {
+        return try {
+            for (intf in java.net.NetworkInterface.getNetworkInterfaces()) {
+                if (!intf.isUp || intf.isLoopback) continue
+                val name = intf.name.lowercase()
+                if (name.contains("tun") || name.contains("ppp")) continue
+                for (addr in intf.inetAddresses) {
+                    if (addr !is java.net.Inet6Address || addr.isLoopbackAddress
+                        || addr.isLinkLocalAddress) continue
+                    val first = addr.address[0].toInt() and 0xff
+                    if (first and 0xfe == 0xfc) continue  // fc00::/7 ULA
+                    return addr.hostAddress?.substringBefore('%')
+                }
+            }
+            null
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to get local IPv6: ${e.message}")
+            null
+        }
+    }
+
     private fun createNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
@@ -391,7 +430,9 @@ class ProxyVpnService : VpnService() {
     private fun createUiNotification(): Notification {
         val ip = getLocalIpAddress()
         val url = "http://$ip:$uiPort"
-        Log.i(TAG, "UI URL: $url")
+        // Both families, not just the v4 the URL uses: the global v6 is the
+        // address a peer reaches this device by when the network has a prefix.
+        Log.i(TAG, "UI URL: $url  IPv6: ${getLocalIpv6() ?: "none"}")
 
         val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
         val pendingIntent = PendingIntent.getActivity(

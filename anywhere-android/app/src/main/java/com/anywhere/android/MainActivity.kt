@@ -41,6 +41,14 @@ class MainActivity : ComponentActivity() {
     private var uiReady = mutableStateOf(false)
     private var startCountdown = mutableStateOf(0) // 0=idle, 1-30=counting, -1=failed
     private var notices = mutableStateOf<List<Pair<String, String>>>(emptyList()) // (level, msg)
+    // Engine startup network probe summary (v4 / v6 / NAT type), read from
+    // engine_status.json — shown under the UI URL once the probe completes.
+    private var netInfo = mutableStateOf<String?>(null)
+    // Probe IPv4 last pushed into the URL line. The poller runs every 1.5s;
+    // this keeps it from re-reading the port out of anywhere.toml on a tick
+    // where the address did not move.
+    private var probeV4: String? = null
+    private var netWatchThread: Thread? = null
     private var uiPollThread: Thread? = null
 
     // Full version (semver + engine git hash, e.g. "1.2.2+6085147f") straight
@@ -76,6 +84,7 @@ class MainActivity : ComponentActivity() {
                         uiReady = uiReady.value,
                         startCountdown = startCountdown.value,
                         notices = notices.value,
+                        netInfo = netInfo.value,
                         versionName = appVersion,
                         onStart = { startVpn() },
                         onStop = { stopVpn() },
@@ -92,6 +101,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Read engine status JSON for notices (always refresh).
         notices.value = readEngineNotices()
+        watchNetInfo()
 
         // If a readiness poll is already running (started by startVpnService,
         // e.g. just after returning from the VPN permission dialog), do NOT
@@ -144,6 +154,106 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
+     * Read the engine's startup network probe (`net` in engine_status.json).
+     *
+     * One file read feeds both lines: `ipv6` + `nat` become the compact
+     * `240e:… · NAT` line, `ipv4` becomes the Web UI URL. Both therefore come
+     * from the same source — the kernel's route-selected uplink address —
+     * which is why the URL now follows a network switch instead of sticking
+     * to the Wi-Fi address.
+     *
+     * Null when the probe has not written yet **or** when the file still
+     * carries a previous run's snapshot: engine_status.json outlives a restart
+     * and the new `net` lands a second or two after `started_at`, so an
+     * unguarded read shows last session's data (observed).
+     */
+    private fun readEngineNet(): org.json.JSONObject? {
+        return try {
+            val file = java.io.File(filesDir, "engine_status.json")
+            if (!file.exists()) return null
+            val json = org.json.JSONObject(file.readText())
+            val launched = ProxyVpnService.engineLaunchedAt
+            if (launched > 0) {
+                val startedAt = json.optString("started_at")
+                    .takeIf { it.isNotEmpty() }
+                    ?.let {
+                        java.time.OffsetDateTime.parse(it).toInstant().toEpochMilli()
+                    }
+                    ?: return null
+                if (startedAt < launched) return null
+            }
+            json.optJSONObject("net")
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * One-token NAT label. `NAT` is single-layer and endpoint-independent
+     * (hole punching works); `NAT-S` is endpoint-dependent (expect fallback);
+     * `DNAT` is a second NAT in front, e.g. a routed ONT.
+     */
+    private fun natShort(nat: String) = when (nat) {
+        "public" -> "PUBLIC"
+        "endpoint-independent" -> "NAT"
+        "endpoint-dependent" -> "NAT-S"
+        "double-nat" -> "DNAT"
+        else -> "NAT?"
+    }
+
+    /**
+     * The probe is spawned at config load and caps itself at ~6s, so it lands
+     * just after the UI port opens. Poll the whole window and let the newest
+     * read win: exiting at the first value latches whatever the previous run
+     * left behind, and a restart mid-window must be able to replace the line.
+     */
+    /**
+     * Poll engine_status.json while the screen is visible.
+     *
+     * Not a fixed window: the engine re-takes its snapshot when the uplink
+     * changes (Wi-Fi ↔ cellular), so stopping after ~10s would leave a stale
+     * line on screen forever — exactly what the field test reported. Writing
+     * an unchanged string into the state is free (Compose skips it), so no
+     * dedupe is needed here.
+     */
+    private fun watchNetInfo() {
+        if (netWatchThread?.isAlive == true) return
+        val thread = Thread {
+            while (!Thread.currentThread().isInterrupted) {
+                readEngineNet()?.let { net ->
+                    val v6 = net.optString("ipv6")
+                    val nat = natShort(net.optString("nat"))
+                    netInfo.value = if (v6.isEmpty()) nat else "$v6 · $nat"
+                    // The URL line follows the same snapshot. Until this
+                    // arrives, startVpnService's getLanIp() placeholder stands
+                    // in; it reads WifiManager, which keeps serving the last
+                    // associated address after the uplink moves.
+                    val v4 = net.optString("ipv4")
+                    if (v4.isNotEmpty() && v4 != probeV4) {
+                        probeV4 = v4
+                        uiUrl.value = "http://$v4:${getUiPort()}"
+                    }
+                }
+                try {
+                    Thread.sleep(1500)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+        }
+        netWatchThread = thread
+        thread.isDaemon = true
+        thread.start()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Stop reading the file while hidden; onResume re-arms the poller.
+        netWatchThread?.interrupt()
+        netWatchThread = null
+    }
+
+    /**
      * Check whether ProxyVpnService is currently running by querying
      * ActivityManager. This survives Activity recreation.
      */
@@ -172,7 +282,13 @@ class MainActivity : ComponentActivity() {
         }
         startForegroundService(intent)
         isRunning.value = true
+        // Drop last run's line; the watcher only accepts a snapshot whose
+        // started_at belongs to the engine this call launches.
+        netInfo.value = null
+        probeV4 = null
         val port = getUiPort()
+        // Placeholder only: the probe's ipv4 replaces it as soon as the first
+        // snapshot lands (~2s), and it is the authority from then on.
         uiUrl.value = "http://${getLanIp()}:$port"
         startUiPolling(port)
     }
@@ -184,6 +300,9 @@ class MainActivity : ComponentActivity() {
         startService(intent)
         isRunning.value = false
         uiPollThread?.interrupt()
+        netWatchThread?.interrupt()
+        netInfo.value = null
+        probeV4 = null
         uiReady.value = false
         startCountdown.value = 0
     }
@@ -215,6 +334,7 @@ class MainActivity : ComponentActivity() {
                     }
                     uiReady.value = true
                     startCountdown.value = 0
+                    watchNetInfo()
                     return@Thread
                 } catch (_: Exception) {}
                 elapsed++
@@ -310,6 +430,7 @@ private fun MainScreen(
     uiReady: Boolean,
     startCountdown: Int, // 0=idle, 1-30=counting, -1=failed
     notices: List<Pair<String, String>>, // (level, msg)
+    netInfo: String?, // engine network probe, one line
     versionName: String,
     onStart: () -> Unit,
     onStop: () -> Unit,
@@ -475,11 +596,21 @@ private fun MainScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            Text(
-                text = "Password: admin",
-                style = MaterialTheme.typography.bodySmall,
-                color = AnywhereWhite.copy(alpha = 0.3f)
-            )
+            // Engine network probe: egress IPv6 plus the NAT verdict, e.g.
+            // "240e:…:eb76 · NAT". No IPv4 here — the URL above is the same
+            // snapshot's ipv4 — and the full record (both families, detail)
+            // stays in engine_status.json and the log.
+            netInfo?.let {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    textAlign = TextAlign.Center,
+                    color = AnywhereWhite.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
             Spacer(modifier = Modifier.height(14.dp))
 

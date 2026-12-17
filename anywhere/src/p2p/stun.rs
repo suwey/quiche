@@ -180,7 +180,7 @@ pub fn parse_binding_response(
     }
 
     if let Some(value) = xor {
-        return parse_xor_mapped_address(value);
+        return parse_xor_mapped_address(value, txid);
     }
     if let Some(value) = mapped {
         return parse_mapped_address(value);
@@ -205,9 +205,16 @@ fn parse_error_code(value: &[u8]) -> io::Error {
 
 /// XOR-MAPPED-ADDRESS: family(1) + xport(2) + xaddr(4 or 16), with the port
 /// XORed against the cookie's high 16 bits and the address XORed against
-/// the cookie bytes (repeated for v6) so NATs can't rewrite addresses
-/// through intermediate boxes that parse the packet.
-fn parse_xor_mapped_address(value: &[u8]) -> io::Result<SocketAddr> {
+/// `MAGIC_COOKIE ++ transaction_id` (RFC 8489 §14.4) so NATs can't rewrite
+/// addresses through intermediate boxes that parse the packet. For IPv4 the
+/// key is just the 4 cookie bytes; for IPv6 it is the cookie **followed by
+/// the full 12-byte transaction id** — repeating the cookie instead decodes
+/// the first 32 bits correctly and scrambles the rest into a value that
+/// drifts with every transaction id, which looks like a real (and
+/// nonsensical) address rather than a failure.
+fn parse_xor_mapped_address(
+    value: &[u8], txid: &[u8; 12],
+) -> io::Result<SocketAddr> {
     let port = u16::from_be_bytes([value[2], value[3]])
         ^ u16::try_from(MAGIC_COOKIE >> 16).expect("cookie high half fits u16");
     match value[1] {
@@ -224,10 +231,13 @@ fn parse_xor_mapped_address(value: &[u8]) -> io::Result<SocketAddr> {
         },
         0x02 if value.len() >= 20 => {
             let cookie = MAGIC_COOKIE.to_be_bytes();
+            let mut key = [0u8; 16];
+            key[..4].copy_from_slice(&cookie);
+            key[4..].copy_from_slice(txid);
             let octets: [u8; 16] = value[4..20]
                 .iter()
                 .enumerate()
-                .map(|(i, o)| o ^ cookie[i % 4])
+                .map(|(i, o)| o ^ key[i])
                 .collect::<Vec<u8>>()
                 .try_into()
                 .expect("16 bytes from a 16-byte slice");
@@ -493,12 +503,19 @@ mod tests {
         let ip: Ipv6Addr = "2001:db8::7".parse().unwrap();
         let port = 4242u16;
         let xport = port ^ (MAGIC_COOKIE >> 16) as u16;
+        // RFC 8489 §14.4 key: cookie then the transaction id. Encoding it
+        // here (rather than reusing the decoder's arithmetic) is what makes
+        // this a real regression guard — a decoder that repeats the cookie
+        // still passes if the test does the same.
         let cookie = MAGIC_COOKIE.to_be_bytes();
+        let mut key = [0u8; 16];
+        key[..4].copy_from_slice(&cookie);
+        key[4..].copy_from_slice(&txid);
         let xaddr: Vec<u8> = ip
             .octets()
             .iter()
             .enumerate()
-            .map(|(i, o)| o ^ cookie[i % 4])
+            .map(|(i, o)| o ^ key[i])
             .collect();
         let value = [0u8, 0x02]
             .into_iter()

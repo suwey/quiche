@@ -66,7 +66,7 @@ headers = { Host = "custom.domain.not.blocked" }
 # default 5 connections is enough for 4k 60fps video
 # since cloudflare's network keep changing, may need adjust this
 [outbounds.xmux]
-pool_size = 5
+pool_size = 10
 ```
 Recommend to deploy `openclaw` and `hermes` both, one for `vless/ss/trojan` one for `mless` then cloudflare's free plan will be very enough to use. Many thanks to @cmliu for [edgetunnel](https://github.com/cmliu/edgetunnel), see it for more info.
 
