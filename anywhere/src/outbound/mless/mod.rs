@@ -51,7 +51,8 @@ pub struct MlessOutboundClient {
     pool: tokio::sync::Mutex<Vec<MuxSlot>>,
     /// Round-robin index for stream distribution.
     next: AtomicUsize,
-    /// Pool size (cached for reconnection logic).
+    /// Configured target pool size. The live pool may be shorter while
+    /// slots that failed to connect are awaiting background refill.
     pool_size: usize,
     /// Pool-side wiring shared by every slot: stream capacity, retire gate,
     /// and the pool-wide death signal.
@@ -94,16 +95,38 @@ const RECONNECT_STUCK_AFTER: std::time::Duration =
     std::time::Duration::from_secs(120);
 
 /// How long a written-but-unanswered dial may sit before the keepalive
-/// declares the tunnel's path collapsed and recycles the slot.
+/// quarantines the slot: no fresh dials are routed to it, but its tunnel is
+/// not torn down yet.
 ///
 /// Healthy tunnels answer dials in 0-3 s (2026-11-15/16 Foker logs). When a
 /// tunnel's TCP path collapses under congestion (prime-time international
 /// loss), its dial frames reach the edge but the worker never processes
 /// them — the multiplexer shows no EOF, no decrypt error, and the
 /// streak-based retire only accumulates as fast as the BROWSER gives up
-/// (30 s per stream), so yesterday's melt lasted 65 s end to end. Recycling
-/// at the dial-age threshold turns that into a ~10 s blip.
+/// (30 s per stream), so yesterday's melt lasted 65 s end to end.
+///
+/// Quarantine first, recycle only if the stall outlives
+/// [`PENDING_DIAL_RECYCLE_GRACE`]: a stalled dial is not proof of death, and
+/// an immediate recycle EOFs every stream still transferring on the tunnel.
+/// A late answer clears the pending timestamp and lifts the quarantine, so a
+/// merely slow tunnel heals without ever being torn down.
 const PENDING_DIAL_STALL: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Grace window a quarantined slot gets for its pending dial to clear before
+/// the keepalive recycles it (marks it `dead`).
+const PENDING_DIAL_RECYCLE_GRACE: std::time::Duration =
+    std::time::Duration::from_secs(4);
+
+/// Total unanswered-dial age at which the keepalive recycles the slot:
+/// `PENDING_DIAL_STALL + PENDING_DIAL_RECYCLE_GRACE` (8 s + 4 s = 12 s).
+const PENDING_DIAL_RECYCLE: std::time::Duration =
+    std::time::Duration::from_secs(12);
+
+const _: () = assert!(
+    PENDING_DIAL_RECYCLE.as_secs()
+        == PENDING_DIAL_STALL.as_secs() + PENDING_DIAL_RECYCLE_GRACE.as_secs(),
+    "PENDING_DIAL_RECYCLE must equal PENDING_DIAL_STALL + PENDING_DIAL_RECYCLE_GRACE"
+);
 
 /// A dial pending this long makes a slot "suspect": `try_register_stream`
 /// still uses it (a stalled dial is not proof of death), but only after
@@ -133,6 +156,15 @@ impl Drop for ReconnectGuard {
         self.mux.reconnecting.store(false, Ordering::Release);
         *self.mux.reconnecting_since.lock() = None;
     }
+}
+
+/// Logical 1-based pool slots in `1..=pool_size` absent from `present`.
+/// Duplicates and out-of-range entries in `present` are ignored. Missing
+/// slots are refilled in the background by the pool keepalive task.
+fn missing_pool_slots(present: &[usize], pool_size: usize) -> Vec<usize> {
+    (1..=pool_size)
+        .filter(|slot| !present.contains(slot))
+        .collect()
 }
 
 impl MlessOutboundClient {
@@ -323,10 +355,11 @@ impl MlessOutboundClient {
         // its own independent crypto state, so there is no ordering
         // dependency between them: serializing them costs one full round trip
         // per slot (~2s each in the field) before any traffic is proxied.
-        // `try_join_all` preserves slot order — the round-robin index `next`
-        // indexes into this Vec — and propagates the first error, so any slot
-        // failing still fails construction as before.
-        let muxes = futures_util::future::try_join_all(
+        // `join_all` preserves slot order — the round-robin index `next`
+        // indexes into this Vec — and keeps every slot that succeeded: one
+        // unreachable slot must not discard the healthy tunnels. The keepalive
+        // task refills the missing logical slots later.
+        let results = futures_util::future::join_all(
             (0..pool_size).map(|i| {
                 let conn_mgr = build_conn_mgr();
                 let crypto_factory = crypto_factory.clone();
@@ -334,7 +367,7 @@ impl MlessOutboundClient {
                 let uuid_str = uuid_str.clone();
                 let slot = i + 1;
                 async move {
-                    let mux = MlessMultiplexer::connect_pluggable(
+                    let result = MlessMultiplexer::connect_pluggable(
                         conn_mgr,
                         crypto_factory,
                         &uuid_str,
@@ -345,28 +378,52 @@ impl MlessOutboundClient {
                     // `Box<dyn Error>` is not `Send`, and that would make this
                     // future non-Send — which only bites on Android, where the
                     // engine is spawned on a multi-thread runtime.
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string());
                     // Completion lines may interleave now that the slots
                     // connect in parallel; the slot number is what matters.
-                    if pool_size > 1 {
+                    if result.is_ok() && pool_size > 1 {
                         log::info!(
                             "mless: [slot {slot}] pool connected ({slot}/{pool_size})",
                         );
                     }
-                    Ok::<_, String>(mux)
+                    (slot, result)
                 }
             }),
         )
-        .await?;
+        .await;
 
-        let slots: Vec<MuxSlot> = muxes
-            .into_iter()
-            .map(|mux| MuxSlot {
-                mux,
-                consecutive_fails: AtomicU32::new(0),
-                conn_mgr: build_conn_mgr(),
-            })
-            .collect();
+        let mut slots: Vec<MuxSlot> = Vec::with_capacity(pool_size);
+        let mut first_err: Option<String> = None;
+        for (slot, result) in results {
+            match result {
+                Ok(mux) => {
+                    slots.push(MuxSlot {
+                        mux,
+                        consecutive_fails: AtomicU32::new(0),
+                        conn_mgr: build_conn_mgr(),
+                    });
+                },
+                Err(e) => {
+                    log::warn!("mless: [slot {slot}] init failed: {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                },
+            }
+        }
+        if slots.is_empty() {
+            let first_err =
+                first_err.unwrap_or_else(|| "unknown error".to_string());
+            return Err(format!(
+                "mless: all {pool_size} pool slots failed to connect (first: {first_err})"
+            )
+            .into());
+        }
+        slots.sort_by_key(|slot| slot.mux.slot);
+        let live = slots.len();
+        if live < pool_size {
+            log::warn!("mless: pool initialized with {live}/{pool_size} slots");
+        }
 
         let client = Arc::new(Self {
             wiring,
@@ -396,13 +453,18 @@ impl MlessOutboundClient {
         &self,
     ) -> Option<(Arc<MlessMultiplexer>, u64, mpsc::UnboundedReceiver<Vec<u8>>)>
     {
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.pool_size;
         let pool = self.pool.lock().await;
+        // The live pool can be shorter than `pool_size` while missing slots
+        // await background refill, and is never empty once constructed.
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % pool.len();
         // A slot with a dial hanging longer than PENDING_DIAL_SUSPECT is
         // "suspect" — its path may be collapsing. Suspect slots are still
         // usable (a stalled dial alone is not proof of death), but only
         // after every clean slot had a turn, so a melting tunnel stops
         // attracting fresh dials while the keepalive watchdog decides.
+        // Dead and quarantined slots are never used at all: quarantine is
+        // the watchdog's "no fresh dials" hold while it waits for the grace
+        // window.
         let suspect = |slot: &MuxSlot| {
             slot.mux
                 .pending_dial_since
@@ -410,9 +472,13 @@ impl MlessOutboundClient {
                 .map(|t| t.elapsed() >= PENDING_DIAL_SUSPECT)
                 .unwrap_or(false)
         };
+        let unusable = |slot: &MuxSlot| {
+            slot.mux.dead.load(Ordering::Relaxed)
+                || slot.mux.quarantined.load(Ordering::Acquire)
+        };
         for offset in 0..pool.len() {
             let slot = &pool[(start + offset) % pool.len()];
-            if slot.mux.dead.load(Ordering::Relaxed) || suspect(slot) {
+            if unusable(slot) || suspect(slot) {
                 continue;
             }
             if let Some((stream_id, rx)) = slot.mux.try_register_stream() {
@@ -421,7 +487,7 @@ impl MlessOutboundClient {
         }
         for offset in 0..pool.len() {
             let slot = &pool[(start + offset) % pool.len()];
-            if slot.mux.dead.load(Ordering::Relaxed) {
+            if unusable(slot) {
                 continue;
             }
             if let Some((stream_id, rx)) = slot.mux.try_register_stream() {
@@ -465,7 +531,10 @@ impl MlessOutboundClient {
             )
         };
         let delay_secs = (2u64).pow(fails.min(5)).min(30);
-        let slot = idx + 1;
+        // The logical slot comes from the claimed mux itself: the pool is
+        // shorter than `pool_size` while missing slots await refill, so
+        // `idx + 1` is not necessarily the logical slot number.
+        let slot = claimed_mux.slot;
         log::info!(
             "{}: [slot {slot}] pool reconnecting... (attempt {}, backoff {}s)",
             self.log_tag(),
@@ -485,24 +554,29 @@ impl MlessOutboundClient {
 
         // Extract the result before locking the pool to avoid holding
         // a non-Send `Box<dyn StdError>` across an await boundary.
-        let new_mux = result.ok();
+        let new_mux = result.map_err(|e| e.to_string());
 
         let mut pool = self.pool.lock().await;
         // Install only if the slot still holds the mux this reconnect was
         // claimed against: a stale claim (force-released by the keepalive
         // stuck-claim watchdog, then re-claimed) must not clobber a newer
-        // tunnel with an older one.
-        if !Arc::ptr_eq(&pool[idx].mux, &claimed_mux) {
+        // tunnel with an older one. Refill inserts can shift pool indices
+        // while the reconnect dial is in flight, so locate the entry by the
+        // claimed mux itself.
+        let Some(entry_idx) = pool
+            .iter()
+            .position(|s| Arc::ptr_eq(&s.mux, &claimed_mux))
+        else {
             log::debug!(
                 "{}: [slot {slot}] reconnect attempt stale, slot already revived",
                 self.log_tag(),
             );
             return None;
-        }
+        };
         match new_mux {
-            Some(new_mux) => {
-                pool[idx].consecutive_fails.store(0, Ordering::Relaxed);
-                pool[idx].mux = new_mux.clone();
+            Ok(new_mux) => {
+                pool[entry_idx].consecutive_fails.store(0, Ordering::Relaxed);
+                pool[entry_idx].mux = new_mux.clone();
                 drop(pool);
                 log::info!(
                     "{}: [slot {slot}] pool reconnected",
@@ -510,9 +584,9 @@ impl MlessOutboundClient {
                 );
                 Some(new_mux)
             },
-            None => {
+            Err(e) => {
                 log::warn!(
-                    "{}: [slot {slot}] pool reconnect failed",
+                    "{}: [slot {slot}] pool reconnect failed: {e}",
                     self.log_tag()
                 );
                 None
@@ -520,33 +594,72 @@ impl MlessOutboundClient {
         }
     }
 
-    /// Dial-stall watchdog, run by the keepalive sweep: mark any slot whose
-    /// oldest unanswered dial exceeds `PENDING_DIAL_STALL` as dead so the
-    /// claim/reconnect machinery replaces its tunnel.
+    /// Dial-stall watchdog, run by the keepalive sweep: a slot whose oldest
+    /// unanswered dial exceeds `PENDING_DIAL_STALL` is quarantined (no fresh
+    /// dials, tunnel kept alive), and only a stall that persists through
+    /// `PENDING_DIAL_RECYCLE_GRACE` (reaching `PENDING_DIAL_RECYCLE`) is
+    /// marked dead so the claim/reconnect machinery replaces its tunnel.
     async fn recycle_dial_stalled_slots(&self) {
         let pool = self.pool.lock().await;
-        for (idx, slot) in pool.iter().enumerate() {
+        for slot in pool.iter() {
             if slot.mux.dead.load(Ordering::Relaxed)
                 || slot.mux.reconnecting.load(Ordering::Acquire)
             {
                 continue;
             }
-            let Some(since) = *slot.mux.pending_dial_since.lock() else {
+            let pending = *slot.mux.pending_dial_since.lock();
+            let Some(since) = pending else {
+                // Nothing unanswered: defensively lift any stale quarantine.
+                slot.mux.clear_quarantine();
                 continue;
             };
             let age = since.elapsed();
-            if age < PENDING_DIAL_STALL {
-                continue;
+            if age >= PENDING_DIAL_RECYCLE {
+                log::warn!(
+                    "{}: [slot {}] dial unanswered for {:.1}s, quarantine grace expired — recycling slot",
+                    self.log_tag(),
+                    slot.mux.slot,
+                    age.as_secs_f32(),
+                );
+                slot.mux.dead.store(true, Ordering::Relaxed);
+                slot.mux.quarantined.store(false, Ordering::Release);
+                slot.mux.disconnect_signal.notify_waiters();
+            } else if age >= PENDING_DIAL_STALL
+                && !slot.mux.quarantined.swap(true, Ordering::AcqRel)
+            {
+                log::warn!(
+                    "{}: [slot {}] dial unanswered for {:.1}s — quarantining slot (no fresh dials; recycling after {:.0}s grace)",
+                    self.log_tag(),
+                    slot.mux.slot,
+                    age.as_secs_f32(),
+                    PENDING_DIAL_RECYCLE_GRACE.as_secs_f32(),
+                );
             }
-            log::warn!(
-                "{}: [slot {}] dial unanswered for {:.1}s, tunnel path collapsed — recycling slot",
-                self.log_tag(),
-                idx + 1,
-                age.as_secs_f32(),
-            );
-            slot.mux.dead.store(true, Ordering::Relaxed);
-            slot.mux.disconnect_signal.notify_waiters();
         }
+    }
+
+    /// Compact pool snapshot for the give-up warnings: live (non-dead),
+    /// dead, reconnecting and quarantined slot counts under the pool lock.
+    async fn pool_state_summary(&self) -> String {
+        let pool = self.pool.lock().await;
+        let (mut live, mut dead, mut reconnecting, mut quarantined) =
+            (0usize, 0usize, 0usize, 0usize);
+        for slot in pool.iter() {
+            if slot.mux.dead.load(Ordering::Relaxed) {
+                dead += 1;
+            } else {
+                live += 1;
+            }
+            if slot.mux.reconnecting.load(Ordering::Acquire) {
+                reconnecting += 1;
+            }
+            if slot.mux.quarantined.load(Ordering::Acquire) {
+                quarantined += 1;
+            }
+        }
+        format!(
+            "live={live} dead={dead} reconnecting={reconnecting} quarantined={quarantined}"
+        )
     }
 
     /// Spawns the pool keepalive task: wakes on any tunnel-death signal and
@@ -565,6 +678,11 @@ impl MlessOutboundClient {
         client: Arc<Self>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            // Refill backoff state (keepalive-task local): after a sweep in
+            // which any missing slot failed to connect, wait
+            // min(2^(fails-1) * 2s, 30s) before the next refill sweep.
+            let mut refill_fails: u32 = 0;
+            let mut refill_next_at = Instant::now();
             loop {
                 // Event-driven wake (transport EOF / tunnel retirement) with
                 // the 5 s sweep as a backstop for any missed signal — and as
@@ -583,7 +701,7 @@ impl MlessOutboundClient {
                 // unclaimable forever.
                 {
                     let pool = client.pool.lock().await;
-                    for (idx, slot) in pool.iter().enumerate() {
+                    for slot in pool.iter() {
                         if !slot.mux.reconnecting.load(Ordering::Acquire) {
                             continue;
                         }
@@ -598,24 +716,30 @@ impl MlessOutboundClient {
                         log::warn!(
                             "{}: [slot {}] reconnecting claim held for {held:?}, force-releasing (stuck claim?)",
                             client.log_tag(),
-                            idx + 1,
+                            slot.mux.slot,
                         );
                         slot.mux.reconnecting.store(false, Ordering::Release);
                         *slot.mux.reconnecting_since.lock() = None;
                     }
                 }
                 // Dial-stall watchdog: a written dial with no response head
-                // after PENDING_DIAL_STALL means the tunnel's path has
+                // after PENDING_DIAL_STALL means the tunnel's path may have
                 // collapsed (congestion melt: frames leave the client but
                 // the worker never sees them — no EOF, no error, just
-                // silence). Recycle the slot so the dial path and the
-                // round-robin stop feeding it; the claim/reconnect machinery
-                // below replaces the tunnel. Idempotent with the
+                // silence). The slot is quarantined first — the dial path
+                // and the round-robin stop feeding it, but its in-flight
+                // streams live on — and recycled only if the stall outlives
+                // the grace window (PENDING_DIAL_RECYCLE). A late answer
+                // lifts the quarantine instead. Idempotent with the
                 // streak-based retire (`note_dial_outcome`), which may set
                 // `dead` independently for the same tunnel.
                 client.recycle_dial_stalled_slots().await;
+                let pool_len = {
+                    let pool = client.pool.lock().await;
+                    pool.len()
+                };
                 let mut dead: Vec<(usize, ReconnectGuard)> = Vec::new();
-                while dead.len() < client.pool_size {
+                while dead.len() < pool_len {
                     match client.claim_dead_slot().await.0 {
                         Some(claimed) => dead.push(claimed),
                         None => break,
@@ -648,6 +772,114 @@ impl MlessOutboundClient {
                     },
                 ))
                 .await;
+
+                // Refill logical slots missing from the pool (failed at
+                // construction or on an earlier refill attempt). Missing
+                // slots are not in the pool, so this never overlaps the
+                // dead-slot reconnect batch above.
+                let present: Vec<usize> = {
+                    let pool = client.pool.lock().await;
+                    pool.iter().map(|s| s.mux.slot).collect()
+                };
+                let missing = missing_pool_slots(&present, client.pool_size);
+                if missing.is_empty() || Instant::now() < refill_next_at {
+                    continue;
+                }
+                // SingleConnectionManager is stateless and the xhttp manager
+                // is shared across slots, so cloning an existing slot's
+                // manager is safe.
+                let conn_mgr = {
+                    let pool = client.pool.lock().await;
+                    pool.first().map(|s| s.conn_mgr.clone())
+                };
+                let Some(conn_mgr) = conn_mgr else {
+                    continue;
+                };
+                let results = futures_util::future::join_all(
+                    missing.into_iter().map(|slot| {
+                        let conn_mgr = conn_mgr.clone();
+                        let client = Arc::clone(&client);
+                        async move {
+                            let jitter =
+                                crate::obfuscation::range::rand_range(0, 4_000);
+                            tokio::time::sleep(
+                                std::time::Duration::from_millis(
+                                    jitter as u64,
+                                ),
+                            )
+                            .await;
+                            let result = MlessMultiplexer::connect_pluggable(
+                                conn_mgr,
+                                client.crypto_factory.clone(),
+                                &client.uuid_str,
+                                client.wiring.clone(),
+                                slot,
+                            )
+                            .await
+                            // `Box<dyn Error>` is not `Send`, so convert it
+                            // inside the future as in `from_config`.
+                            .map_err(|e| e.to_string());
+                            (slot, result)
+                        }
+                    }),
+                )
+                .await;
+                let mut refilled: Vec<usize> = Vec::new();
+                let mut failed: u32 = 0;
+                let (live, errors) = {
+                    let mut pool = client.pool.lock().await;
+                    let mut errors: Vec<(usize, String)> = Vec::new();
+                    for (slot, result) in results {
+                        match result {
+                            Ok(mux) => {
+                                // Defensive: never duplicate a slot that
+                                // appeared while the connects ran.
+                                if pool.iter().any(|s| s.mux.slot == slot) {
+                                    continue;
+                                }
+                                pool.push(MuxSlot {
+                                    mux,
+                                    consecutive_fails: AtomicU32::new(0),
+                                    conn_mgr: conn_mgr.clone(),
+                                });
+                                refilled.push(slot);
+                            },
+                            Err(e) => {
+                                failed = failed.saturating_add(1);
+                                errors.push((slot, e));
+                            },
+                        }
+                    }
+                    if !refilled.is_empty() {
+                        pool.sort_by_key(|s| s.mux.slot);
+                    }
+                    (pool.len(), errors)
+                };
+                for (slot, e) in errors {
+                    log::warn!(
+                        "{}: [slot {slot}] refill failed: {e}",
+                        client.log_tag()
+                    );
+                }
+                for slot in refilled {
+                    log::info!(
+                        "{}: [slot {slot}] pool refilled ({live}/{})",
+                        client.log_tag(),
+                        client.pool_size,
+                    );
+                }
+                if failed > 0 {
+                    refill_fails = refill_fails.saturating_add(1);
+                    let backoff_secs = (1u64
+                        << refill_fails.saturating_sub(1).min(5))
+                        * 2;
+                    let backoff_secs = backoff_secs.min(30);
+                    refill_next_at = Instant::now()
+                        + std::time::Duration::from_secs(backoff_secs);
+                } else {
+                    refill_fails = 0;
+                    refill_next_at = Instant::now();
+                }
             }
         })
     }
@@ -668,10 +900,10 @@ impl MlessOutboundClient {
 
             let (claimed, has_reconnecting) = self.claim_dead_slot().await;
             if let Some((idx, guard)) = claimed {
-                let mux = self
-                    .reconnect_slot(idx)
-                    .await
-                    .ok_or("mless: connection unavailable")?;
+                let Some(mux) = self.reconnect_slot(idx).await else {
+                    log::warn!("mless: dial gave up: slot reconnect failed");
+                    return Err("mless: connection unavailable".into());
+                };
                 drop(guard);
                 if let Some((stream_id, rx)) = mux.try_register_stream() {
                     return Ok((mux, stream_id, rx));
@@ -680,8 +912,9 @@ impl MlessOutboundClient {
             }
             if has_reconnecting {
                 if tokio::time::Instant::now() >= deadline {
+                    let state = self.pool_state_summary().await;
                     log::warn!(
-                        "mless: dial gave up after {OPEN_STREAM_MAX_WAIT:?}: pool reconnect still in flight"
+                        "mless: dial gave up after {OPEN_STREAM_MAX_WAIT:?}: pool reconnect still in flight ({state})"
                     );
                     return Err(
                         "mless: connection unavailable (reconnect still in progress)"
@@ -697,11 +930,21 @@ impl MlessOutboundClient {
             if let Some(stream) = self.try_register_stream().await {
                 return Ok(stream);
             }
+            // Wake on: capacity freed, any tunnel death/recycle (keepalive
+            // fires `disconnect_signal` when a slot is marked dead), or the
+            // retry tick. The tick bounds how long a dial spins when every
+            // live slot is merely quarantined (not dead): quarantine lift
+            // fires `capacity_notify`, and a quarantine that expires into a
+            // recycle fires `disconnect_signal`, so the tick only covers
+            // missed notifications and keeps the loop re-checking.
             tokio::select! {
                 _ = &mut notified => {},
+                _ = self.wiring.disconnect_signal.notified() => {},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {},
                 _ = tokio::time::sleep_until(deadline) => {
+                    let state = self.pool_state_summary().await;
                     log::warn!(
-                        "mless: dial gave up after {OPEN_STREAM_MAX_WAIT:?}: pool at stream capacity"
+                        "mless: dial gave up after {OPEN_STREAM_MAX_WAIT:?}: pool at stream capacity ({state})"
                     );
                     return Err(
                         "mless: connection unavailable (pool at stream capacity)"
@@ -1045,6 +1288,7 @@ impl PacketRelay for MlessPacketRelay {
 mod tests {
     use super::*;
 
+    use super::frame::FLAG_DATA;
     use crate::connection::ConnError;
     use crate::crypto::{CryptoLayer, NoCrypto};
     use crate::transport::TransportSession;
@@ -1093,6 +1337,12 @@ mod tests {
         slots: Vec<Arc<MlessMultiplexer>>,
     ) -> Arc<MlessOutboundClient> {
         let pool_size = slots.len();
+        test_client_with_pool_size(slots, pool_size)
+    }
+
+    fn test_client_with_pool_size(
+        slots: Vec<Arc<MlessMultiplexer>>, pool_size: usize,
+    ) -> Arc<MlessOutboundClient> {
         Arc::new(MlessOutboundClient {
             pool: tokio::sync::Mutex::new(
                 slots
@@ -1253,9 +1503,11 @@ mod tests {
     // — dial frames left the client but the worker never processed them —
     // and the pool kept round-robining fresh dials into the black hole for
     // minutes (browser-perceived: every page hang for 30-65 s). The watchdog
-    // recycles a slot once its oldest unanswered dial exceeds
-    // PENDING_DIAL_STALL, and the dial path deprioritises suspect slots
-    // before that threshold hits.
+    // first quarantines a slot whose oldest unanswered dial exceeds
+    // PENDING_DIAL_STALL (no fresh dials; the tunnel keeps its streams), and
+    // recycles it only when the stall outlives PENDING_DIAL_RECYCLE_GRACE.
+    // The dial path deprioritises suspect slots before that threshold hits,
+    // while quarantined slots are skipped outright.
 
     #[tokio::test]
     async fn suspect_slot_skipped_for_fresh_dials() {
@@ -1299,19 +1551,284 @@ mod tests {
             Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
         );
 
+        // First sweep: past the stall threshold but inside the grace window,
+        // so the slot is only quarantined, never marked dead.
+        client.recycle_dial_stalled_slots().await;
+        assert!(
+            stalled.quarantined.load(Ordering::Acquire),
+            "a dial hung past the stall threshold must quarantine the slot"
+        );
+        assert!(
+            !stalled.dead.load(Ordering::Relaxed),
+            "quarantine must not tear the tunnel down before the grace expires"
+        );
+        assert!(
+            !healthy.dead.load(Ordering::Relaxed),
+            "a freshly dialed slot must never be recycled"
+        );
+        assert!(!healthy.quarantined.load(Ordering::Acquire));
+
+        // A second sweep inside the grace window still must not recycle.
+        client.recycle_dial_stalled_slots().await;
+        assert!(!stalled.dead.load(Ordering::Relaxed));
+
+        // Once the stall persists through the grace window, recycle.
+        *stalled.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_RECYCLE - std::time::Duration::from_secs(1),
+        );
         client.recycle_dial_stalled_slots().await;
         assert!(
             stalled.dead.load(Ordering::Relaxed),
-            "a dial hung past the stall threshold must recycle the slot"
+            "a stall past stall + grace must recycle the slot"
+        );
+        assert!(
+            !stalled.quarantined.load(Ordering::Acquire),
+            "a recycled slot is dead, no longer merely quarantined"
         );
         assert!(
             !healthy.dead.load(Ordering::Relaxed),
             "a freshly dialed slot must never be recycled"
         );
 
-        // The healthy slot's dial is what keeps the timestamp armed; the
-        // stalled slot's bookkeeping clears when its dial leaves the table.
+        // The stalled slot's bookkeeping clears when its dial leaves the
+        // table.
         stalled.close_stream(1);
         assert!(stalled.pending_dial_since.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn quarantined_slot_skipped_for_fresh_dials() {
+        let (m1, _ws1) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let (m2, _ws2) = MlessMultiplexer::test_mux(2, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&m1), Arc::clone(&m2)]);
+
+        // Drive slot 1 into quarantine through the watchdog (9 s-old dial).
+        let (_sid1, _rx1) = m1.try_register_stream().unwrap();
+        *m1.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
+        );
+        client.recycle_dial_stalled_slots().await;
+        assert!(m1.quarantined.load(Ordering::Acquire));
+        assert!(!m1.dead.load(Ordering::Relaxed));
+
+        // Fresh dials land on the clean slot 2.
+        let (picked, _sid2, _rx2) = client.try_register_stream().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&picked, &m2),
+            "a quarantined slot must not attract fresh dials"
+        );
+
+        // With slot 2 dead, a quarantined slot is not a last resort either:
+        // unlike a merely suspect slot it serves no fresh dials at all.
+        m2.dead.store(true, Ordering::Relaxed);
+        assert!(
+            client.try_register_stream().await.is_none(),
+            "a quarantined slot must never serve fresh dials"
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_cleared_when_pending_dial_answered() {
+        let (mux, _ws) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&mux)]);
+
+        let (sid, _rx) = mux.try_register_stream().unwrap();
+        *mux.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
+        );
+        client.recycle_dial_stalled_slots().await;
+        assert!(mux.quarantined.load(Ordering::Acquire));
+        assert!(!mux.dead.load(Ordering::Relaxed));
+
+        // The late answer arrives: pending clears and the quarantine lifts.
+        mux.on_frame(sid, FLAG_DATA, b"\x00\x00".to_vec());
+        assert!(mux.pending_dial_since.lock().is_none());
+        assert!(
+            !mux.quarantined.load(Ordering::Acquire),
+            "an answered dial must lift the quarantine"
+        );
+
+        // The next sweep finds nothing pending and must not recycle it, and
+        // the healed slot serves fresh dials again.
+        client.recycle_dial_stalled_slots().await;
+        assert!(!mux.dead.load(Ordering::Relaxed));
+        let (picked, _sid2, _rx2) = client.try_register_stream().await.unwrap();
+        assert!(Arc::ptr_eq(&picked, &mux));
+    }
+
+    /// A quarantined slot whose stream is still open (and whose dialog never
+    /// answers) is recycled once the grace expires — the recycle marks the
+    /// slot dead without touching the live stream table.
+    #[tokio::test]
+    async fn quarantined_slot_with_open_stream_recycled_after_grace() {
+        let (mux, _ws) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&mux)]);
+
+        let (_sid, _rx) = mux.try_register_stream().unwrap();
+        *mux.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
+        );
+        client.recycle_dial_stalled_slots().await;
+        assert!(mux.quarantined.load(Ordering::Acquire));
+        assert!(!mux.dead.load(Ordering::Relaxed));
+        assert_eq!(mux.inner.lock().streams.len(), 1);
+
+        *mux.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_RECYCLE - std::time::Duration::from_secs(1),
+        );
+        client.recycle_dial_stalled_slots().await;
+        assert!(
+            mux.dead.load(Ordering::Relaxed),
+            "grace expiry recycles the slot even with its stream still open"
+        );
+        assert!(!mux.quarantined.load(Ordering::Acquire));
+        assert_eq!(mux.inner.lock().streams.len(), 1);
+    }
+
+    /// `open_stream` must wake and succeed when a quarantined slot heals
+    /// (pending dial answered) instead of sleeping until its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn open_stream_wakes_when_quarantined_slot_heals() {
+        let (mux, _ws) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&mux)]);
+
+        let (sid, _rx) = mux.try_register_stream().unwrap();
+        *mux.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
+        );
+        client.recycle_dial_stalled_slots().await;
+        assert!(mux.quarantined.load(Ordering::Acquire));
+
+        let dialer = tokio::spawn({
+            let client = Arc::clone(&client);
+            // `Box<dyn Error>` is not `Send`, so map inside the future.
+            async move {
+                client
+                    .open_stream()
+                    .await
+                    .map(|(m, _, _)| m.slot)
+                    .map_err(|e| e.to_string())
+            }
+        });
+        // Let `open_stream` reach its wait, then heal the slot.
+        tokio::task::yield_now().await;
+        mux.on_frame(sid, FLAG_DATA, b"\x00\x00".to_vec());
+        let result = dialer.await.unwrap();
+        assert!(
+            result.is_ok(),
+            "an answered dial must wake open_stream and serve the slot"
+        );
+    }
+
+    /// With every live slot quarantined and none healing, `open_stream` still
+    /// gives up at its deadline (never hangs) and logs the pool snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn open_stream_gives_up_when_all_slots_quarantined() {
+        let (mux, _ws) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let client = test_client(vec![Arc::clone(&mux)]);
+
+        let (_sid, _rx) = mux.try_register_stream().unwrap();
+        *mux.pending_dial_since.lock() = Some(
+            Instant::now() - PENDING_DIAL_STALL - std::time::Duration::from_secs(1),
+        );
+        client.recycle_dial_stalled_slots().await;
+        assert!(mux.quarantined.load(Ordering::Acquire));
+
+        let result = client.open_stream().await;
+        assert!(
+            result.is_err(),
+            "all slots quarantined must not hang past the deadline"
+        );
+        let summary = client.pool_state_summary().await;
+        assert_eq!(summary, "live=1 dead=0 reconnecting=0 quarantined=1");
+    }
+
+    // ---- partial pool initialization + background refill -------------------
+
+    /// Missing slots are exactly the configured logical slots absent from
+    /// the pool; duplicates and out-of-range entries in `present` are
+    /// ignored.
+    #[test]
+    fn missing_pool_slots_reports_gaps() {
+        assert_eq!(
+            missing_pool_slots(&[1, 2, 3, 4, 5], 5),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            missing_pool_slots(&[5, 3, 1, 2, 4], 5),
+            Vec::<usize>::new()
+        );
+        assert_eq!(missing_pool_slots(&[1, 3], 5), vec![2, 4, 5]);
+        assert_eq!(
+            missing_pool_slots(&[1, 1, 0, 7], 5),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(missing_pool_slots(&[], 3), vec![1, 2, 3]);
+        assert_eq!(missing_pool_slots(&[1], 0), Vec::<usize>::new());
+    }
+
+    /// A pool shorter than the configured `pool_size` (some slots failed to
+    /// connect at construction) must keep round-robining streams across the
+    /// surviving slots without panicking.
+    #[tokio::test]
+    async fn partial_pool_serves_streams_round_robin() {
+        let (m1, _ws1) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let (m3, _ws3) = MlessMultiplexer::test_mux(3, 0, PoolRetireGate::new());
+        let client = test_client_with_pool_size(
+            vec![Arc::clone(&m1), Arc::clone(&m3)],
+            5,
+        );
+
+        let mut from_slot_1 = Vec::new();
+        for _ in 0..6 {
+            let (mux, _sid, _rx) = client
+                .try_register_stream()
+                .await
+                .expect("a partial pool must still yield streams");
+            assert!(
+                mux.slot == 1 || mux.slot == 3,
+                "only live logical slots may serve streams"
+            );
+            from_slot_1.push(Arc::ptr_eq(&mux, &m1));
+        }
+        assert_eq!(
+            from_slot_1,
+            vec![true, false, true, false, true, false],
+            "round-robin must index modulo the live pool length"
+        );
+    }
+
+    /// `reconnect_slot` must key on the claimed mux's logical slot, not the
+    /// pool index: with slot 2 missing, pool index 1 is logical slot 3.
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_slot_keeps_logical_slot_on_partial_pool() {
+        let (m1, _ws1) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let (m3, _ws3) = MlessMultiplexer::test_mux(3, 0, PoolRetireGate::new());
+        let client = test_client_with_pool_size(
+            vec![Arc::clone(&m1), Arc::clone(&m3)],
+            5,
+        );
+
+        m3.dead.store(true, Ordering::Relaxed);
+        let (claimed, _) = client.claim_dead_slot().await;
+        let (idx, guard) = claimed.expect("dead slot claimable");
+        assert_eq!(idx, 1, "logical slot 3 sits at pool index 1");
+
+        // DeadConnMgr fails the dial; the failed reconnect must leave the
+        // slot's mux in place and report the logical slot (exercised for
+        // absence of panics/indexing errors).
+        let revived = client.reconnect_slot(idx).await;
+        assert!(revived.is_none(), "DeadConnMgr cannot revive a slot");
+        assert!(m3.dead.load(Ordering::Relaxed));
+        {
+            let pool = client.pool.lock().await;
+            assert!(
+                Arc::ptr_eq(&pool[1].mux, &m3),
+                "failed reconnect must not replace the slot's mux"
+            );
+            assert!(Arc::ptr_eq(&pool[0].mux, &m1));
+        }
+        drop(guard);
+        assert!(!m3.reconnecting.load(Ordering::Acquire));
     }
 }

@@ -243,9 +243,16 @@ pub struct MlessMultiplexer {
     /// tunnels starved dials for 30-78 s while every other slot answered in
     /// 0-3 s) the multiplexer looks perfectly alive — no EOF, no decrypt
     /// error — and the streak-based retire only trips after the browser
-    /// itself times out at 30 s per stream. A dial-age watchdog recycles the
-    /// tunnel while the collapse is still young.
+    /// itself times out at 30 s per stream. A dial-age watchdog first
+    /// quarantines the tunnel (no fresh dials) and recycles it only if the
+    /// stall outlives the grace window.
     pub(crate) pending_dial_since: Mutex<Option<Instant>>,
+    /// Set while the slot's oldest unanswered dial is past the stall
+    /// threshold but still inside the recycle grace window: no fresh dials
+    /// are routed here, yet the tunnel is not torn down. A late answer that
+    /// clears `pending_dial_since` lifts the quarantine; only a stall that
+    /// outlives the grace recycles the slot.
+    pub(crate) quarantined: AtomicBool,
 }
 
 /// Dials on one tunnel that go unanswered back to back before it is recycled.
@@ -323,6 +330,7 @@ impl MlessMultiplexer {
             unanswered_recent: Mutex::new(VecDeque::new()),
             self_closed_recent: Mutex::new(VecDeque::new()),
             pending_dial_since: Mutex::new(None),
+            quarantined: AtomicBool::new(false),
         });
 
         log::debug!("mless: [slot {slot}] spawning async io_loop...");
@@ -388,10 +396,21 @@ impl MlessMultiplexer {
     fn refresh_pending_dial(&self, inner: &MlessMultiplexerInner) {
         let mut since = self.pending_dial_since.lock();
         if since.is_none() {
+            self.clear_quarantine();
             return;
         }
         if !inner.streams.values().any(|e| !e.answered) {
             *since = None;
+            self.clear_quarantine();
+        }
+    }
+
+    /// Lift a dial-stall quarantine and wake capacity waiters so an
+    /// `open_stream` blocked on the pool retries this slot. Only the
+    /// transition out of quarantine notifies.
+    pub(crate) fn clear_quarantine(&self) {
+        if self.quarantined.swap(false, Ordering::AcqRel) {
+            self.capacity_notify.notify_waiters();
         }
     }
 
@@ -425,6 +444,7 @@ impl MlessMultiplexer {
             unanswered_recent: Mutex::new(VecDeque::new()),
             self_closed_recent: Mutex::new(VecDeque::new()),
             pending_dial_since: Mutex::new(None),
+            quarantined: AtomicBool::new(false),
         });
         (mux, ws_rx)
     }
@@ -576,7 +596,7 @@ impl MlessMultiplexer {
     }
 
     /// Called by the io_loop with **already-decrypted** payload.
-    fn on_frame(&self, stream_id: u64, flags: u8, payload: Vec<u8>) {
+    pub(crate) fn on_frame(&self, stream_id: u64, flags: u8, payload: Vec<u8>) {
         if stream_id == 0 {
             return;
         }

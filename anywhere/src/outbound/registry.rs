@@ -1038,13 +1038,60 @@ impl OutboundRegistry {
     }
 }
 
+/// Exponential retry gate for [`DeferredOutboundClient`]: counts consecutive
+/// construction failures and records the earliest instant the next attempt
+/// may run. Without it, a urltest probe cycle every few seconds turned one
+/// failing outbound into an unthrottled stream of fresh TLS connections.
+#[derive(Default)]
+struct RetryGate {
+    fails: u32,
+    next_at: Option<std::time::Instant>,
+}
+
+impl RetryGate {
+    /// Allow an attempt at `now`, or return the remaining cooldown.
+    fn check(
+        &self, now: std::time::Instant,
+    ) -> Result<(), std::time::Duration> {
+        match self.next_at {
+            Some(at) if at > now => Err(at - now),
+            _ => Ok(()),
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.fails = 0;
+        self.next_at = None;
+    }
+
+    /// Count a failed attempt and return the cooldown just scheduled.
+    fn record_failure(
+        &mut self, now: std::time::Instant,
+    ) -> std::time::Duration {
+        self.fails = self.fails.saturating_add(1);
+        let delay = deferred_retry_backoff(self.fails);
+        self.next_at = Some(now + delay);
+        delay
+    }
+}
+
+/// Backoff after `fails` consecutive construction failures:
+/// `min(2^(fails-1) * 2s, 30s)` -> 2s, 4s, 8s, 16s, 30s, 30s, ...
+fn deferred_retry_backoff(fails: u32) -> std::time::Duration {
+    let exp = fails.saturating_sub(1).min(4);
+    let secs = 2u64.saturating_mul(1u64 << exp).min(30);
+    std::time::Duration::from_secs(secs)
+}
+
 /// An outbound that is defined in the config but whose construction failed
 /// at startup (the placeholder server in the Android template, transient
 /// DNS on one node of many). The registry holds it so urltest groups keep
 /// referencing the node; **every dial or latency probe retries
 /// construction** — the first success replaces the inner client
 /// permanently, which makes the urltest probe cycle the fault-recovery
-/// mechanism the user asked for.
+/// mechanism the user asked for. Failed attempts are backed off
+/// exponentially (see [`RetryGate`]) so a probe loop cannot amplify an
+/// outage.
 struct DeferredOutboundClient {
     cfg: OutboundConfig,
     /// `dns.direct` upstreams, needed by ECH resolution for
@@ -1057,6 +1104,9 @@ struct DeferredOutboundClient {
     /// Serializes construction retries (DNS/TLS take seconds — a tokio
     /// mutex, so probes don't block the executor while waiting).
     constructing: tokio::sync::Mutex<()>,
+    /// Consecutive-failure backoff gate (std mutex: never held across an
+    /// await).
+    retry_gate: std::sync::Mutex<RetryGate>,
     inner: std::sync::RwLock<Option<Arc<dyn OutboundClient>>>,
 }
 
@@ -1075,8 +1125,18 @@ impl DeferredOutboundClient {
             loop_handles,
             fallback_map,
             constructing: tokio::sync::Mutex::new(()),
+            retry_gate: std::sync::Mutex::new(RetryGate::default()),
             inner: std::sync::RwLock::new(None),
         }
+    }
+
+    fn cooldown_error(&self, remaining: std::time::Duration) -> String {
+        format!(
+            "outbound '{}' ({}) deferred init backing off: retry in {}s",
+            self.cfg.tag.as_deref().unwrap_or("?"),
+            self.cfg.type_,
+            remaining.as_secs().max(1),
+        )
     }
 
     async fn ensure(
@@ -1085,27 +1145,56 @@ impl DeferredOutboundClient {
         if let Some(client) = self.inner.read().unwrap().clone() {
             return Ok(client);
         }
+        // Fast path before the async lock: during cooldown, probes and dials
+        // are rejected without constructing or queueing on the lock.
+        if let Err(remaining) =
+            self.retry_gate.lock().unwrap().check(std::time::Instant::now())
+        {
+            let msg = self.cooldown_error(remaining);
+            log::debug!("{msg}");
+            return Err(msg);
+        }
         let _guard = self.constructing.lock().await;
         // Double-check: another task may have constructed while we waited.
         if let Some(client) = self.inner.read().unwrap().clone() {
             return Ok(client);
         }
-        let client = OutboundRegistry::construct_outbound(
+        // Re-check after acquiring the lock: a concurrent caller may have
+        // failed and started the cooldown while we waited.
+        if let Err(remaining) =
+            self.retry_gate.lock().unwrap().check(std::time::Instant::now())
+        {
+            let msg = self.cooldown_error(remaining);
+            log::debug!("{msg}");
+            return Err(msg);
+        }
+        let result = OutboundRegistry::construct_outbound(
             &self.cfg,
             &self.dns_direct,
             self.tls_fragment.clone(),
             &self.loop_handles,
             &self.fallback_map,
         )
-        .await
-        .map_err(|e| {
-            log::warn!(
-                "outbound '{}' ({}): deferred init retry failed: {e}",
-                self.cfg.tag.as_deref().unwrap_or("?"),
-                self.cfg.type_,
-            );
-            e.to_string()
-        })?;
+        .await;
+        let client = match result {
+            Ok(client) => client,
+            Err(e) => {
+                let delay = self
+                    .retry_gate
+                    .lock()
+                    .unwrap()
+                    .record_failure(std::time::Instant::now());
+                log::warn!(
+                    "outbound '{}' ({}): deferred init retry failed: {e} \
+                     (next retry in {}s)",
+                    self.cfg.tag.as_deref().unwrap_or("?"),
+                    self.cfg.type_,
+                    delay.as_secs(),
+                );
+                return Err(e.to_string());
+            },
+        };
+        self.retry_gate.lock().unwrap().record_success();
         log::info!(
             "outbound '{}' ({}) initialized on retry",
             self.cfg.tag.as_deref().unwrap_or("?"),
@@ -1947,5 +2036,85 @@ mod tests {
         let explicit = &explicit.outbounds[0];
         assert!(explicit.pq_tls);
         assert!(explicit.insecure, "the two knobs stay independent");
+    }
+
+    #[test]
+    fn deferred_retry_backoff_schedule_is_exponential_capped() {
+        let schedule: Vec<u64> = (1..=6)
+            .map(|fails| deferred_retry_backoff(fails).as_secs())
+            .collect();
+        assert_eq!(schedule, vec![2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn retry_gate_blocks_until_next_at_and_resets_on_success() {
+        let t0 = std::time::Instant::now();
+        let mut gate = RetryGate::default();
+
+        assert!(gate.check(t0).is_ok());
+        assert_eq!(
+            gate.record_failure(t0),
+            std::time::Duration::from_secs(2)
+        );
+        // Still inside the 2s cooldown: rejected with the remaining time.
+        assert_eq!(
+            gate.check(t0 + std::time::Duration::from_millis(500))
+                .unwrap_err(),
+            std::time::Duration::from_millis(1500)
+        );
+        // Cooldown elapsed: allowed again, and a second failure escalates.
+        assert!(gate.check(t0 + std::time::Duration::from_secs(2)).is_ok());
+        assert_eq!(
+            gate.record_failure(t0 + std::time::Duration::from_secs(2)),
+            std::time::Duration::from_secs(4)
+        );
+
+        gate.record_success();
+        assert!(gate.check(t0).is_ok());
+        assert_eq!(gate.fails, 0);
+        assert!(gate.next_at.is_none());
+    }
+
+    /// A failing deferred client must reject a second `ensure()` during the
+    /// cooldown without constructing again (no lock wait, no network). The
+    /// unknown outbound type fails construction deterministically and
+    /// instantly, isolating the gate behavior.
+    #[tokio::test]
+    async fn deferred_retry_during_cooldown_fails_fast_without_constructing() {
+        let deferred = DeferredOutboundClient::new(
+            outbound("nonexistent-type", Some("flaky")),
+            Vec::new(),
+            None,
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            Arc::new(std::sync::OnceLock::new()),
+        );
+
+        let first = deferred.ensure().await.err().expect("first attempt fails");
+        assert!(
+            first.contains("unknown outbound type 'nonexistent-type'"),
+            "first attempt should surface the construction error: {first}"
+        );
+        {
+            let gate = deferred.retry_gate.lock().unwrap();
+            assert_eq!(gate.fails, 1);
+            assert!(gate.next_at.is_some());
+        }
+
+        let started = std::time::Instant::now();
+        let second =
+            deferred.ensure().await.err().expect("second attempt fails");
+        let elapsed = started.elapsed();
+        assert!(
+            second.contains("backing off") && second.contains("retry in"),
+            "second attempt should report the cooldown: {second}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "cooldown rejection must not construct: {elapsed:?}"
+        );
+        // A rejected probe is not a new failure: the schedule must not
+        // advance until the cooldown expires.
+        assert_eq!(deferred.retry_gate.lock().unwrap().fails, 1);
+        assert!(deferred.inner.read().unwrap().is_none());
     }
 }

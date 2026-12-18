@@ -1456,7 +1456,8 @@ async fn run_inbound(mut inbound: impl Inbound + 'static, ctx: AppContext) {
                         client.dial_udp(&initial_destination).await.map_err(|e| {
                             format!(
                                 "Failed to dial_udp {initial_destination} \
-                                     via {tag}: {e}"
+                                 via {tag} (rule: {}): {e}",
+                                rule_match.description
                             )
                         })
                     };
@@ -1591,7 +1592,10 @@ async fn run_inbound(mut inbound: impl Inbound + 'static, ctx: AppContext) {
 
             let dial_result = {
                 client.dial(&destination).await.map_err(|e| {
-                    format!("Failed to dial {destination} via {tag}: {e}")
+                    format!(
+                        "Failed to dial {destination} via {tag} (rule: {}): {e}",
+                        rule_match.description
+                    )
                 })
             };
             let out = match dial_result {
