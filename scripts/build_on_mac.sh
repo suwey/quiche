@@ -198,17 +198,12 @@ echo "NDK:      ${ANDROID_NDK_HOME:-${NDK_HOME:-not set}}"
 echo ""
 
 # ============================================================
-# 1. Strip local user paths from release artifacts
+# 1. Path sanitization for release artifacts
 # ============================================================
-# rustc embeds absolute source paths (panic/tracing strings from registry
-# deps, build-script OUT_DIR, std toolchain paths) and BoringSSL embeds
-# __FILE__; remap $HOME to "" so artifacts carry no /Users/<user> strings.
-# Must happen here, not in config files: only the shell expands $HOME.
-# Note the spelling: --remap-path-prefix is its own rustc flag, NOT a -C
-# codegen option (-C remap-path-prefix fails with "unknown codegen option").
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${HOME}/="
-export CFLAGS="${CFLAGS:-} -ffile-prefix-map=${HOME}/="
-export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=${HOME}/="
+# [profile.release] trim-paths = "object" (workspace Cargo.toml, Cargo 1.101+)
+# remaps workspace sources to ./, registry deps to /cargo/registry/<id>,
+# sysroot to /rustc/<hash> and OUT_DIR to /cargo/build-dir. cc-rs and cmake
+# forward the same remap to C/C++ compilers. No env flags needed here.
 
 # ============================================================
 # 1. Desktop build (native)
@@ -258,13 +253,6 @@ if wants windows-x64-gnu && [[ -n "$(command -v x86_64-w64-mingw32-gcc 2>/dev/nu
     if [[ -d "$MINGW_SYSROOT" ]]; then
         export BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-pc-windows-gnu -isystem $MINGW_SYSROOT"
     fi
-    # The global RUSTFLAGS (path remapping above) overrides the
-    # [target.x86_64-pc-windows-gnu] rustflags in anywhere/.cargo/config.toml
-    # (cargo precedence: env > config) — which is where
-    # -Wl,--exclude-all-symbols lives. Without it a debug cdylib auto-exports
-    # 140k+ symbols and mingw ld dies with "export ordinal too large"
-    # (>65535). Re-add it here; host build units never receive RUSTFLAGS, so
-    # the flag stays on windows-target compilations only.
     # Ship the Windows exe UNSTRIPPED only for --win-crash builds: crash.log
     # reports carry module+0xrva frames (see anywhere/src/crash_report.rs)
     # that must symbolize against the deployed exe itself. cargo's
@@ -286,8 +274,12 @@ if wants windows-x64-gnu && [[ -n "$(command -v x86_64-w64-mingw32-gcc 2>/dev/nu
     echo "$WANT_STATE" > "$WIN_STATE_FILE"
     STRIP_ENV=""
     if $WIN_CRASH; then STRIP_ENV="CARGO_PROFILE_RELEASE_STRIP=false"; fi
-    env $STRIP_ENV RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--exclude-all-symbols" \
-        cargo build --target x86_64-pc-windows-gnu $PROFILE_FLAG --bin anywhere
+    # Do not set RUSTFLAGS here: an env value would override the
+    # [target.x86_64-pc-windows-gnu] rustflags in anywhere/.cargo/config.toml,
+    # which supplies -Wl,--exclude-all-symbols (without it a debug cdylib
+    # auto-exports 140k+ symbols and mingw ld dies with "export ordinal too
+    # large" >65535).
+    env $STRIP_ENV cargo build --target x86_64-pc-windows-gnu $PROFILE_FLAG --bin anywhere
     cd "$SCRIPT_DIR/.."
     echo "  Product: target/x86_64-pc-windows-gnu/$PROFILE_DIR/anywhere.exe"
 elif wants windows-x64-gnu; then
@@ -321,9 +313,7 @@ fi
 
 # --- Rust targets to build ---
 TARGETS=(
-    "aarch64-linux-android"   # arm64-v8a (most modern devices)
-    # "armv7-linux-androideabi"  # armeabi-v7a (older devices, uncomment if needed)
-    # "x86_64-linux-android"     # x86_64 (emulator, uncomment if needed)
+    "aarch64-linux-android"   # arm64-v8a (the only ABI shipped)
 )
 
 # --- Build each target ---
@@ -349,8 +339,6 @@ for target in "${TARGETS[@]}"; do
     else
         # Fallback: manual cargo build with NDK linker
         export CC_aarch64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android$ANDROID_API-clang"
-        export CC_armv7_linux_androideabi="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/armv7a-linux-androideabi$ANDROID_API-clang"
-        export CC_x86_64_linux_android="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/x86_64-linux-android$ANDROID_API-clang"
 
         cargo build --target "$target" $PROFILE_FLAG -p anywhere
     fi
@@ -359,8 +347,6 @@ for target in "${TARGETS[@]}"; do
     ABI_DIR=""
     case "$target" in
         aarch64-linux-android)      ABI_DIR="arm64-v8a" ;;
-        armv7-linux-androideabi)    ABI_DIR="armeabi-v7a" ;;
-        x86_64-linux-android)       ABI_DIR="x86_64" ;;
         *) echo "Unknown ABI for $target"; exit 1 ;;
     esac
 

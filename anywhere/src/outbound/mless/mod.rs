@@ -11,6 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::config::OutboundConfig;
 use crate::connection::ConnectionManager;
@@ -156,6 +157,18 @@ impl Drop for ReconnectGuard {
         self.mux.reconnecting.store(false, Ordering::Release);
         *self.mux.reconnecting_since.lock() = None;
     }
+}
+
+/// Refill backoff state shared between the keepalive sweep and the spawned
+/// refill task (keepalive-task local). Refill connects run off the sweep
+/// loop so a slow dial cannot delay the dial-stall watchdog.
+struct RefillState {
+    /// Consecutive sweeps in which any missing slot failed to connect.
+    fails: u32,
+    /// Earliest instant the next refill attempt may start.
+    next_at: Instant,
+    /// A spawned refill task is currently connecting missing slots.
+    in_flight: bool,
 }
 
 /// Logical 1-based pool slots in `1..=pool_size` absent from `present`.
@@ -674,15 +687,26 @@ impl MlessOutboundClient {
     /// Goes through `claim_dead_slot`, so it cannot double-reconnect a slot
     /// the dial path is already reviving, and `reconnect_slot` keeps its
     /// exponential backoff when the server itself is down.
+    ///
+    /// Reconnects and refills run as spawned tasks tracked by a `JoinSet`:
+    /// awaiting them inline froze this loop for the whole dial timeout, which
+    /// delayed the 5 s dial-stall watchdog sweep past its 12 s recycle bound
+    /// (observed 29.9 s unanswered dials in the 2026-12-18 log). Dropping the
+    /// keepalive task drops the `JoinSet`, aborting every in-flight task and
+    /// releasing its claim guard.
     fn spawn_pool_keepalive(
         client: Arc<Self>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            // Refill backoff state (keepalive-task local): after a sweep in
-            // which any missing slot failed to connect, wait
+            let mut tasks: JoinSet<()> = JoinSet::new();
+            // Shared with spawned refill tasks: after a sweep in which any
+            // missing slot failed to connect, wait
             // min(2^(fails-1) * 2s, 30s) before the next refill sweep.
-            let mut refill_fails: u32 = 0;
-            let mut refill_next_at = Instant::now();
+            let refill_state = Arc::new(std::sync::Mutex::new(RefillState {
+                fails: 0,
+                next_at: Instant::now(),
+                in_flight: false,
+            }));
             loop {
                 // Event-driven wake (transport EOF / tunnel retirement) with
                 // the 5 s sweep as a backstop for any missed signal — and as
@@ -692,6 +716,15 @@ impl MlessOutboundClient {
                         std::time::Duration::from_secs(5),
                     ) => {},
                     _ = client.wiring.disconnect_signal.notified() => {},
+                }
+                // Reap completed background tasks (and surface panics).
+                while let Some(result) = tasks.try_join_next() {
+                    if let Err(e) = result {
+                        log::warn!(
+                            "{}: pool background task failed: {e}",
+                            client.log_tag(),
+                        );
+                    }
                 }
                 // Defense in depth: the claim guard makes a leaked
                 // `reconnecting` flag unreachable, but if some future change
@@ -745,44 +778,47 @@ impl MlessOutboundClient {
                         None => break,
                     }
                 }
-                // Revive concurrently and at staggered times: a peer that
-                // recycles tunnels kills several slots at once, and a serial
-                // loop left the last slot down for ~20 s. The jitter also
-                // stops the replacements from sharing a birth time, which is
-                // what made them all get recycled together again.
-                futures_util::future::join_all(dead.into_iter().map(
-                    |(idx, guard)| {
-                        let client = Arc::clone(&client);
-                        async move {
-                            // The claim guard rides with this future: whether
-                            // the reconnect completes, fails, or the whole
-                            // task is torn down, the flag is released exactly
-                            // once.
-                            let _guard = guard;
-                            let jitter =
-                                crate::obfuscation::range::rand_range(0, 4_000);
-                            tokio::time::sleep(
-                                std::time::Duration::from_millis(
-                                    jitter as u64,
-                                ),
-                            )
-                            .await;
-                            client.reconnect_slot(idx).await;
-                        }
-                    },
-                ))
-                .await;
+                // Revive concurrently, at staggered times, and OFF this loop:
+                // a peer that recycles tunnels kills several slots at once,
+                // and awaiting the batch here froze the dial-stall watchdog
+                // for the whole connect timeout. The jitter also stops the
+                // replacements from sharing a birth time, which is what made
+                // them all get recycled together again.
+                for (idx, guard) in dead {
+                    let client = Arc::clone(&client);
+                    tasks.spawn(async move {
+                        // The claim guard rides with this task: whether the
+                        // reconnect completes, fails, or the task is aborted
+                        // (the JoinSet is dropped with the keepalive), the
+                        // flag is released exactly once.
+                        let _guard = guard;
+                        let jitter =
+                            crate::obfuscation::range::rand_range(0, 4_000);
+                        tokio::time::sleep(
+                            std::time::Duration::from_millis(jitter as u64),
+                        )
+                        .await;
+                        client.reconnect_slot(idx).await;
+                    });
+                }
 
                 // Refill logical slots missing from the pool (failed at
                 // construction or on an earlier refill attempt). Missing
                 // slots are not in the pool, so this never overlaps the
-                // dead-slot reconnect batch above.
+                // dead-slot reconnect tasks above. The connects themselves
+                // run in a spawned task so they cannot stall the sweep.
                 let present: Vec<usize> = {
                     let pool = client.pool.lock().await;
                     pool.iter().map(|s| s.mux.slot).collect()
                 };
                 let missing = missing_pool_slots(&present, client.pool_size);
-                if missing.is_empty() || Instant::now() < refill_next_at {
+                let refill_ready = {
+                    let st = refill_state.lock().unwrap();
+                    !missing.is_empty()
+                        && !st.in_flight
+                        && Instant::now() >= st.next_at
+                };
+                if !refill_ready {
                     continue;
                 }
                 // SingleConnectionManager is stateless and the xhttp manager
@@ -795,91 +831,108 @@ impl MlessOutboundClient {
                 let Some(conn_mgr) = conn_mgr else {
                     continue;
                 };
-                let results = futures_util::future::join_all(
-                    missing.into_iter().map(|slot| {
-                        let conn_mgr = conn_mgr.clone();
-                        let client = Arc::clone(&client);
-                        async move {
-                            let jitter =
-                                crate::obfuscation::range::rand_range(0, 4_000);
-                            tokio::time::sleep(
-                                std::time::Duration::from_millis(
-                                    jitter as u64,
-                                ),
-                            )
-                            .await;
-                            let result = MlessMultiplexer::connect_pluggable(
-                                conn_mgr,
-                                client.crypto_factory.clone(),
-                                &client.uuid_str,
-                                client.wiring.clone(),
-                                slot,
-                            )
-                            .await
-                            // `Box<dyn Error>` is not `Send`, so convert it
-                            // inside the future as in `from_config`.
-                            .map_err(|e| e.to_string());
-                            (slot, result)
-                        }
-                    }),
-                )
-                .await;
-                let mut refilled: Vec<usize> = Vec::new();
-                let mut failed: u32 = 0;
-                let (live, errors) = {
-                    let mut pool = client.pool.lock().await;
-                    let mut errors: Vec<(usize, String)> = Vec::new();
-                    for (slot, result) in results {
-                        match result {
-                            Ok(mux) => {
-                                // Defensive: never duplicate a slot that
-                                // appeared while the connects ran.
-                                if pool.iter().any(|s| s.mux.slot == slot) {
-                                    continue;
-                                }
-                                pool.push(MuxSlot {
-                                    mux,
-                                    consecutive_fails: AtomicU32::new(0),
-                                    conn_mgr: conn_mgr.clone(),
-                                });
-                                refilled.push(slot);
-                            },
-                            Err(e) => {
-                                failed = failed.saturating_add(1);
-                                errors.push((slot, e));
-                            },
-                        }
+                {
+                    let mut st = refill_state.lock().unwrap();
+                    if st.in_flight {
+                        continue;
                     }
-                    if !refilled.is_empty() {
-                        pool.sort_by_key(|s| s.mux.slot);
+                    st.in_flight = true;
+                }
+                let client = Arc::clone(&client);
+                let refill_state = Arc::clone(&refill_state);
+                tasks.spawn(async move {
+                    let results = futures_util::future::join_all(
+                        missing.into_iter().map(|slot| {
+                            let conn_mgr = conn_mgr.clone();
+                            let client = Arc::clone(&client);
+                            async move {
+                                let jitter =
+                                    crate::obfuscation::range::rand_range(
+                                        0, 4_000,
+                                    );
+                                tokio::time::sleep(
+                                    std::time::Duration::from_millis(
+                                        jitter as u64,
+                                    ),
+                                )
+                                .await;
+                                let result =
+                                    MlessMultiplexer::connect_pluggable(
+                                        conn_mgr,
+                                        client.crypto_factory.clone(),
+                                        &client.uuid_str,
+                                        client.wiring.clone(),
+                                        slot,
+                                    )
+                                    .await
+                                    // `Box<dyn Error>` is not `Send`, so
+                                    // convert it inside the future as in
+                                    // `from_config`.
+                                    .map_err(|e| e.to_string());
+                                (slot, result)
+                            }
+                        }),
+                    )
+                    .await;
+                    let mut refilled: Vec<usize> = Vec::new();
+                    let mut failed: u32 = 0;
+                    let (live, errors) = {
+                        let mut pool = client.pool.lock().await;
+                        let mut errors: Vec<(usize, String)> = Vec::new();
+                        for (slot, result) in results {
+                            match result {
+                                Ok(mux) => {
+                                    // Defensive: never duplicate a slot that
+                                    // appeared while the connects ran.
+                                    if pool.iter().any(|s| s.mux.slot == slot) {
+                                        continue;
+                                    }
+                                    pool.push(MuxSlot {
+                                        mux,
+                                        consecutive_fails: AtomicU32::new(0),
+                                        conn_mgr: conn_mgr.clone(),
+                                    });
+                                    refilled.push(slot);
+                                },
+                                Err(e) => {
+                                    failed = failed.saturating_add(1);
+                                    errors.push((slot, e));
+                                },
+                            }
+                        }
+                        if !refilled.is_empty() {
+                            pool.sort_by_key(|s| s.mux.slot);
+                        }
+                        (pool.len(), errors)
+                    };
+                    for (slot, e) in errors {
+                        log::warn!(
+                            "{}: [slot {slot}] refill failed: {e}",
+                            client.log_tag()
+                        );
                     }
-                    (pool.len(), errors)
-                };
-                for (slot, e) in errors {
-                    log::warn!(
-                        "{}: [slot {slot}] refill failed: {e}",
-                        client.log_tag()
-                    );
-                }
-                for slot in refilled {
-                    log::info!(
-                        "{}: [slot {slot}] pool refilled ({live}/{})",
-                        client.log_tag(),
-                        client.pool_size,
-                    );
-                }
-                if failed > 0 {
-                    refill_fails = refill_fails.saturating_add(1);
-                    let backoff_secs = (1u64
-                        << refill_fails.saturating_sub(1).min(5))
-                        * 2;
-                    let backoff_secs = backoff_secs.min(30);
-                    refill_next_at = Instant::now()
-                        + std::time::Duration::from_secs(backoff_secs);
-                } else {
-                    refill_fails = 0;
-                    refill_next_at = Instant::now();
-                }
+                    for slot in refilled {
+                        log::info!(
+                            "{}: [slot {slot}] pool refilled ({live}/{})",
+                            client.log_tag(),
+                            client.pool_size,
+                        );
+                    }
+                    let mut st = refill_state.lock().unwrap();
+                    st.in_flight = false;
+                    if failed > 0 {
+                        st.fails = st.fails.saturating_add(1);
+                        let backoff_secs = (1u64
+                            << st.fails.saturating_sub(1).min(5))
+                            * 2;
+                        let backoff_secs = backoff_secs.min(30);
+                        st.next_at = Instant::now()
+                            + std::time::Duration::from_secs(backoff_secs);
+                    } else {
+                        st.fails = 0;
+                        st.next_at = Instant::now();
+                    }
+                });
             }
         })
     }
@@ -1333,6 +1386,35 @@ mod tests {
         }
     }
 
+    /// Connection manager whose acquire never completes quickly — stands in
+    /// for a slow TLS/WS reconnect that must not block the keepalive sweep.
+    struct SlowConnMgr;
+
+    #[async_trait]
+    impl ConnectionManager for SlowConnMgr {
+        async fn acquire_uplink(
+            &self,
+        ) -> Result<Box<dyn TransportSession>, ConnError> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Err(ConnError::Closed)
+        }
+
+        async fn acquire_downlink(
+            &self,
+        ) -> Result<Box<dyn TransportSession>, ConnError> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Err(ConnError::Closed)
+        }
+
+        async fn release(&self, _session: Box<dyn TransportSession>) {}
+
+        fn is_healthy(&self) -> bool {
+            false
+        }
+
+        async fn shutdown(&self) {}
+    }
+
     fn test_client(
         slots: Vec<Arc<MlessMultiplexer>>,
     ) -> Arc<MlessOutboundClient> {
@@ -1343,6 +1425,14 @@ mod tests {
     fn test_client_with_pool_size(
         slots: Vec<Arc<MlessMultiplexer>>, pool_size: usize,
     ) -> Arc<MlessOutboundClient> {
+        test_client_with_conn_mgr(slots, pool_size, Arc::new(DeadConnMgr))
+    }
+
+    fn test_client_with_conn_mgr(
+        slots: Vec<Arc<MlessMultiplexer>>,
+        pool_size: usize,
+        conn_mgr: Arc<dyn ConnectionManager>,
+    ) -> Arc<MlessOutboundClient> {
         Arc::new(MlessOutboundClient {
             pool: tokio::sync::Mutex::new(
                 slots
@@ -1350,7 +1440,7 @@ mod tests {
                     .map(|mux| MuxSlot {
                         mux,
                         consecutive_fails: AtomicU32::new(0),
-                        conn_mgr: Arc::new(DeadConnMgr),
+                        conn_mgr: Arc::clone(&conn_mgr),
                     })
                     .collect(),
             ),
@@ -1830,5 +1920,78 @@ mod tests {
         }
         drop(guard);
         assert!(!m3.reconnecting.load(Ordering::Acquire));
+    }
+
+    /// Regression test for the 2026-12-18 log (slot 6 unanswered 29.6 s):
+    /// a slow reconnect in flight must not block the keepalive sweep, so the
+    /// dial-stall watchdog still recycles a stalled slot on the next tick.
+    #[tokio::test]
+    async fn keepalive_watchdog_sweeps_while_reconnect_in_flight() {
+        let (m1, _ws1) = MlessMultiplexer::test_mux(1, 0, PoolRetireGate::new());
+        let (m2, _ws2) = MlessMultiplexer::test_mux(2, 0, PoolRetireGate::new());
+        let client = test_client_with_conn_mgr(
+            vec![Arc::clone(&m1), Arc::clone(&m2)],
+            2,
+            Arc::new(SlowConnMgr),
+        );
+        m1.dead.store(true, Ordering::Relaxed);
+
+        let keepalive =
+            MlessOutboundClient::spawn_pool_keepalive(Arc::clone(&client));
+
+        // Kick the first sweep: it must claim slot 1 and spawn its reconnect
+        // off the loop, leaving the loop free for the next sweep.
+        let mut claimed = false;
+        for _ in 0..50 {
+            client.wiring.disconnect_signal.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if m1.reconnecting.load(Ordering::Acquire) {
+                claimed = true;
+                break;
+            }
+        }
+        assert!(claimed, "keepalive sweep must claim the dead slot");
+
+        // Slot 2 has a dial stalled past the recycle threshold. A sweep must
+        // recycle it even though slot 1's reconnect is still in flight.
+        *m2.pending_dial_since.lock() = Some(
+            Instant::now()
+                - PENDING_DIAL_RECYCLE
+                - std::time::Duration::from_secs(1),
+        );
+        let mut recycled = false;
+        for _ in 0..50 {
+            client.wiring.disconnect_signal.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            if m2.dead.load(Ordering::Relaxed) {
+                recycled = true;
+                break;
+            }
+        }
+        assert!(
+            recycled,
+            "watchdog must recycle the stalled slot while a reconnect runs"
+        );
+        assert!(
+            m1.reconnecting.load(Ordering::Acquire),
+            "the slow reconnect must still be in flight when the watchdog ran"
+        );
+
+        // Aborting the keepalive drops its JoinSet, which must abort the
+        // spawned reconnects and release their claim guards.
+        keepalive.abort();
+        let _ = keepalive.await;
+        let mut released = false;
+        for _ in 0..100 {
+            if !m1.reconnecting.load(Ordering::Acquire) {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            released,
+            "dropping the keepalive must abort spawned reconnects and release their claims"
+        );
     }
 }

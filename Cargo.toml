@@ -89,6 +89,10 @@ debug = true
 
 [profile.release]
 strip = true
+# Sanitize absolute paths in shipped binaries: workspace sources -> ./,
+# registry deps -> /cargo/registry/<id>, sysroot std -> /rustc/<hash>,
+# OUT_DIR -> /cargo/build-dir. Stable since Cargo 1.101 (RFC 3127).
+trim-paths = "object"
 
 # Vendored boring-sys 4.22.0 (crates.io package contents) carrying the REALITY
 # client session-id-override patch:
